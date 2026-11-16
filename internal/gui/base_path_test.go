@@ -22,7 +22,7 @@ func TestWebBasePathLoginAndAssets(t *testing.T) {
 	old, oldWeb := served.Load(), webPage.Load()
 	t.Cleanup(func() { served.Store(old); webPage.Store(oldWeb) })
 	const key = "0123456789abcdef"
-	h := webServed("3430", key, webCookieAge, Handler(webHost{}, gateway.New()))
+	h := webServed("3430", key, webCookieAge, nil, webPageHandler(t, webHost{}, gateway.New()))
 	request := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "http://public.example"+path, strings.NewReader(body))
@@ -97,7 +97,7 @@ func TestPluginPageUnderBasePath(t *testing.T) {
 	p := pages[0]
 	// JSON links are already usable by a client; the browser helper must
 	// leave these mounted URLs unchanged.
-	listed := webServed("3430", "0123456789abcdef", 0, pageMux())
+	listed := webServed("3430", "0123456789abcdef", 0, nil, pageMux())
 	req := httptest.NewRequest("GET", "/magpie/api/plugin-pages", nil)
 	req.AddCookie(&http.Cookie{Name: "magpie_web_3430", Value: "0123456789abcdef"})
 	res := httptest.NewRecorder()
@@ -106,7 +106,7 @@ func TestPluginPageUnderBasePath(t *testing.T) {
 	if err := json.Unmarshal(res.Body.Bytes(), &links); err != nil || res.Code != 200 || len(links) != 1 || links[0].URL != "/magpie"+pages[0].URL || links[0].Icon != "/magpie"+pages[0].Icon {
 		t.Fatalf("mounted plugin links: %d %s (%v)", res.Code, res.Body, err)
 	}
-	h := webServed("3430", "0123456789abcdef", 0, pageMux())
+	h := webServed("3430", "0123456789abcdef", 0, nil, pageMux())
 	r := httptest.NewRequest("GET", "http://public.example/magpie"+p.URL, nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -148,7 +148,7 @@ func TestWebBasePathForwardedGateway(t *testing.T) {
 	t.Setenv("MAGPIE_ADDR", u.Host)
 	old := served.Swap(nil)
 	t.Cleanup(func() { served.Store(old) })
-	h := webServed("3430", "0123456789abcdef", 0, http.NotFoundHandler())
+	h := webServed("3430", "0123456789abcdef", 0, nil, http.NotFoundHandler())
 	w := onePortCall(t, h, "GET", "/magpie/v1/models/a%2Fb?x=a%2Fb", "127.0.0.1:4567", "public.example", "", "Authorization", "Bearer caller")
 	var got map[string]string
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || got["base"] != "/magpie" || got["path"] != "/v1/models/a%2Fb" || got["query"] != "x=a%2Fb" || got["key"] != "Bearer caller" || got["page"] == "" {
@@ -184,5 +184,22 @@ func TestAppPageBasePathLink(t *testing.T) {
 	p.apply()
 	if state := p.state(); state.Serving || state.Error == "" {
 		t.Fatalf("invalid mount still serving: %+v", state)
+	}
+}
+
+// Appearance URLs embedded in CSS must stay inside the same mount as the API.
+func TestWallpaperUnderBasePath(t *testing.T) {
+	srv := appearanceHome(t)
+	t.Setenv("MAGPIE_BASE_PATH", "/magpie")
+	srv = gateway.MountBasePath("/magpie", srv, false)
+	body, _ := json.Marshal(map[string][]byte{"data": tinyPNG(t)})
+	if rec := lookServe(srv, "POST", "/magpie/api/appearance/wallpaper", string(body)); rec.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+	}
+	for _, path := range []string{"/magpie/boot.js", "/magpie/api/appearance/css"} {
+		rec := lookServe(srv, "GET", path, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/magpie/api/appearance/wallpaper?v=") {
+			t.Fatalf("mounted wallpaper in %s: %d %s", path, rec.Code, rec.Body)
+		}
 	}
 }

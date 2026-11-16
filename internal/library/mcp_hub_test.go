@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -460,7 +461,7 @@ func TestHubEntryFromAnotherMachine(t *testing.T) {
 	hubSandbox(t)
 	const there = "http://172.20.0.1:3425"
 	at := func(gw string) *Server {
-		return hubServerFor(&Target{Agent: &agent.Agent{ID: "claude", Gateway: func() string { return gw }}})
+		return (&Library{}).hubServerFor(&Target{Agent: &agent.Agent{ID: "claude", Gateway: func() string { return gw }}})
 	}
 	if s := at(there); s.URL != there+gateway.HubMCPPath+"claude" || len(s.Headers) != 0 {
 		t.Errorf("nothing shared: %+v", s)
@@ -610,6 +611,66 @@ func TestHubDirectServer(t *testing.T) {
 // agent's roots and name in _meta, an empty list when it has none here,
 // so it saves into that agent's project. The agent's file has the hub's
 // entry and not the server's own.
+// An agent is told what each server behind the hub is for, from the
+// market: the featured server it is by its address whatever it is named,
+// the featured one it is named after, and nothing made up for the rest.
+func TestHubSaysWhatServersAreFor(t *testing.T) {
+	hubSandbox(t)
+	ok(t)(SaveServer("", Server{Name: "wiki", Transport: "http", URL: "https://mcp.deepwiki.com/mcp/", Agents: []string{"pi"}}))
+	c7 := fakeStdio(t, "ok", nil)
+	c7.Name, c7.Agents = "context7", []string{"pi"}
+	ok(t)(SaveServer("", *c7))
+	notes := fakeStdio(t, "ok", nil)
+	notes.Name, notes.Agents = "notes", []string{"pi", "claude"}
+	ok(t)(SaveServer("", *notes))
+	ok(t)(SetMCPHub(true))
+	m, _ := marketServer("deepwiki")
+	c, _ := marketServer("context7")
+	want := []gateway.HubServer{{Name: "context7", About: c.Description, Program: true}, {Name: "notes", Program: true}, {Name: "wiki", About: m.Description}}
+	if got := (theHub{}).Servers("pi"); !reflect.DeepEqual(got, want) || m.Description == "" || c.Description == "" {
+		t.Fatalf("pi's servers %+v, want %+v", got, want)
+	}
+	if got := (theHub{}).Servers("claude"); !reflect.DeepEqual(got, []gateway.HubServer{{Name: "notes", Program: true}}) {
+		t.Fatalf("claude's servers %+v", got)
+	}
+}
+
+// Pi writes its first prompt before it has connected to the hub (it waits
+// for no codemode server), so the hub entry in its mcp.json says what the
+// hub serves as its description, the line Pi shows of a server, and the
+// line follows the servers ticked. Another entry's description is the
+// user's.
+func TestHubPiDescription(t *testing.T) {
+	h := hubSandbox(t)
+	setPiVersion(t, "1.4.0")
+	file := filepath.Join(h, ".pi/agent/mcp.json")
+	write(t, file, `{"mcpServers": {"theirs": {"command": "t", "description": "My own."}}}`)
+	ok(t)(SaveServer("", Server{Name: "wiki", Transport: "http", URL: "https://mcp.deepwiki.com/mcp", Agents: []string{"pi"}}))
+	ok(t)(SetMCPHub(true))
+	about := func() string {
+		t.Helper()
+		d, _ := piServers(t, file)[HubEntry]["description"].(string)
+		return d
+	}
+	wiki, _ := marketServer("deepwiki")
+	if d := about(); d != gateway.HubLine([]gateway.HubServer{{Name: "wiki", About: wiki.Description}}) || !strings.Contains(d, "GitHub repository") {
+		t.Fatalf("the hub entry's description %q:\n%s", d, read(t, file))
+	}
+	ok(t)(SaveServer("", Server{Name: "context7", Transport: "http", URL: "https://mcp.context7.com/mcp", Agents: []string{"pi"}}))
+	if d := about(); !strings.Contains(d, "context7 (") || !strings.Contains(d, "wiki (") {
+		t.Fatalf("context7 ticked: %q", d)
+	}
+	// one edited by hand is magpie's again on the next sync
+	write(t, file, strings.Replace(read(t, file), "Tools of", "Tools from", 1))
+	ok(t)(Sync())
+	if d := about(); !strings.HasPrefix(d, "Tools of context7") {
+		t.Fatalf("after a sync: %q", d)
+	}
+	if d, _ := piServers(t, file)["theirs"]["description"].(string); d != "My own." {
+		t.Fatalf("the user's description: %q", d)
+	}
+}
+
 func TestHubGivesMagpieImage(t *testing.T) {
 	h := hubSandbox(t)
 	claude := filepath.Join(h, ".claude.json")
@@ -651,5 +712,184 @@ func TestHubGivesMagpieImage(t *testing.T) {
 	}
 	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/roots":[]}`) {
 		t.Errorf("no roots: called as %q", got)
+	}
+}
+
+// magpie's memory server is told the calling agent's roots and name, as
+// the image server is, so a memory is kept for the agent's project and
+// the agent; another server is told neither.
+func TestHubTellsMagpieMemoryItsCaller(t *testing.T) {
+	h := hubSandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers": {}}`)
+	mem := fakeStdio(t, "ok", nil)
+	mem.Name, mem.Args, mem.Agents = memoryServerName, []string{"mcp", "memory"}, []string{"claude"}
+	ok(t)(SaveServer("", *mem))
+	other := fakeStdio(t, "ok", nil)
+	other.Agents = []string{"claude"}
+	ok(t)(SaveServer("", *other))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	ctx := context.Background()
+
+	for _, x := range hub.Tools(ctx, "claude") {
+		if x.Roots != (x.Server == memoryServerName) {
+			t.Errorf("%s/%s: roots asked %v", x.Server, x.Tool, x.Roots)
+		}
+	}
+	caller := gateway.WithHubCaller(ctx, gateway.HubCaller{Roots: []string{"file:///work/proj"}, Client: "codex-mcp-client"})
+	res, err := hub.Call(caller, "claude", memoryServerName, "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/client":"codex-mcp-client","magpie/roots":["file:///work/proj"]}`) {
+		t.Errorf("memory called as %q", got)
+	}
+	res, err = hub.Call(caller, "claude", "fake", "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); strings.Contains(got, "meta=") {
+		t.Errorf("another server was told the caller: %q", got)
+	}
+}
+
+// The router runs one Magpie Browser for every agent behind it, so each
+// call names its caller's session in _meta, for the browser to keep each
+// caller in a tab of its own; another server is sent no session, and a
+// call with none (a caller not told apart) is sent none.
+func TestHubTellsMagpieBrowserItsCaller(t *testing.T) {
+	h := hubSandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers": {}}`)
+	br := fakeStdio(t, "ok", nil)
+	br.Name, br.Args, br.Agents = browserServerName, []string{"mcp", "browser"}, []string{"claude"}
+	ok(t)(SaveServer("", *br))
+	other := fakeStdio(t, "ok", nil)
+	other.Agents = []string{"claude"}
+	ok(t)(SaveServer("", *other))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	ctx := context.Background()
+
+	for _, s := range []string{"hub-claude-one", "hub-claude-two"} {
+		res, err := hub.Call(gateway.WithHubCaller(ctx, gateway.HubCaller{Session: s}), "claude", browserServerName, "a", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/session":"`+s+`"}`) {
+			t.Errorf("browser called as %q, want session %s", got, s)
+		}
+	}
+	res, err := hub.Call(gateway.WithHubCaller(ctx, gateway.HubCaller{Session: "hub-claude-one"}), "claude", "fake", "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); strings.Contains(got, "meta=") {
+		t.Errorf("another server was sent the session: %q", got)
+	}
+	res, err = hub.Call(ctx, "claude", browserServerName, "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); strings.Contains(got, "meta=") {
+		t.Errorf("no session: called as %q", got)
+	}
+}
+
+// Another magpie's router is sent the session too, to pass on to its
+// Magpie Browser; any other URL isn't.
+func TestKeepsSession(t *testing.T) {
+	for _, c := range []struct {
+		s    Server
+		want bool
+	}{
+		{Server{Transport: "stdio", Command: "/Applications/Magpie.app/Contents/MacOS/magpie", Args: []string{"mcp", "browser"}}, true},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "image"}}, false},
+		{Server{Transport: "http", URL: "http://10.0.0.2:3425/mcp/magpie/hub"}, true},
+		{Server{Transport: "http", URL: "http://10.0.0.2:3425/mcp/magpie/hub/claude"}, true},
+		{Server{Transport: "http", URL: "https://mcp.example.com/mcp"}, false},
+		{Server{Transport: "http", URL: "https://example.com/x/mcp/magpie/hub"}, false},
+	} {
+		if got := keepsSession(&c.s); got != c.want {
+			t.Errorf("%+v: %v, want %v", c.s, got, c.want)
+		}
+	}
+}
+
+// The hub runs Magpie Browser and magpie's image server for this
+// computer's callers only, and a program of this computer for no caller
+// from elsewhere by a held key; a call from elsewhere starts neither, and
+// neither is listed for it. The gateway leaves them out too
+// (TestHubKeepsThisComputersOwnServersHere); this holds when it doesn't.
+func TestHubKeepsThisComputersOwnServersHere(t *testing.T) {
+	h := hubSandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers": {}}`)
+	br := fakeStdio(t, "ok", nil)
+	br.Name, br.Args, br.Agents = browserServerName, []string{"mcp", "browser"}, []string{"claude"}
+	ok(t)(SaveServer("", *br))
+	other := fakeStdio(t, "ok", nil)
+	other.Agents = []string{"claude"}
+	ok(t)(SaveServer("", *other))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	here := context.Background()
+	away := gateway.WithHubVisitor(here, gateway.HubVisitor{Away: true})
+	held := gateway.WithHubVisitor(here, gateway.HubVisitor{Away: true, Held: true})
+
+	servers := func(ctx context.Context) []string {
+		var out []string
+		for _, t := range hub.Tools(ctx, "claude") {
+			if !slices.Contains(out, t.Server) {
+				out = append(out, t.Server)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := servers(here); !slices.Equal(got, []string{"fake", browserServerName}) && !slices.Equal(got, []string{browserServerName, "fake"}) {
+		t.Errorf("listed here: %v", got)
+	}
+	if got := servers(away); !slices.Equal(got, []string{"fake"}) {
+		t.Errorf("listed from elsewhere: %v", got)
+	}
+	if got := servers(held); len(got) != 0 {
+		t.Errorf("listed for a held key from elsewhere: %v", got)
+	}
+	for _, c := range []struct {
+		ctx    context.Context
+		server string
+	}{{away, browserServerName}, {held, browserServerName}, {held, "fake"}} {
+		if _, err := hub.Call(c.ctx, "claude", c.server, "a", json.RawMessage(`{}`)); err == nil {
+			t.Errorf("%s ran for %+v", c.server, gateway.HubVisitorOf(c.ctx))
+		}
+	}
+	if _, err := hub.Call(away, "claude", "fake", "a", json.RawMessage(`{}`)); err != nil {
+		t.Errorf("a command server for a full key from elsewhere: %v", err)
+	}
+	if _, err := hub.Call(here, "claude", browserServerName, "a", json.RawMessage(`{}`)); err != nil {
+		t.Errorf("Magpie Browser here: %v", err)
+	}
+	for _, c := range []struct {
+		s             Server
+		here, program bool
+	}{
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "browser"}}, true, true},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "image"}}, true, true},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "memory"}}, true, true},
+		{Server{Transport: "http", URL: "http://10.0.0.2:3425/mcp/magpie/hub"}, true, false},
+		{Server{Transport: "stdio", Command: "npx", Args: []string{"server-filesystem"}}, false, true},
+		{Server{Transport: "http", URL: "https://mcp.example.com/mcp"}, false, false},
+		{Server{Plugin: "notes", Transport: "http", URL: "http://127.0.0.1:1/x"}, false, true},
+	} {
+		if got := hubServerOf(&c.s); got.HereOnly != c.here || got.Program != c.program {
+			t.Errorf("%+v: here-only %v program %v, want %v %v", c.s, got.HereOnly, got.Program, c.here, c.program)
+		}
+		// only Magpie Browser's browsers are a gateway key's (gateway.HubServer's Keyed)
+		if got, want := hubServerOf(&c.s).Keyed, len(c.s.Args) > 1 && c.s.Args[1] == "browser"; got != want {
+			t.Errorf("%+v: keyed %v, want %v", c.s, got, want)
+		}
+	}
+	keyed := gateway.WithHubVisitor(here, gateway.HubVisitor{Away: true, Key: "k1"})
+	if got := servers(keyed); !slices.Equal(got, []string{"fake", browserServerName}) && !slices.Equal(got, []string{browserServerName, "fake"}) {
+		t.Errorf("listed for a key from elsewhere: %v", got)
 	}
 }

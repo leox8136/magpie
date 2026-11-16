@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -30,7 +32,7 @@ import (
 // this one tells it not to.
 const skipSignature = "skip_thought_signature_validator"
 
-var unsafeToolID = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+var unsafeToolID = lazyre.New(`[^a-zA-Z0-9_-]`)
 
 // antigravityBaseOf is the model an id of Antigravity's own is one level
 // of; a var so tests can stand in for it.
@@ -50,15 +52,15 @@ func accountAgent(p provider.Provider) string {
 // antigravityTurnsAway: a system prompt Antigravity answers with a 429
 // "Resource has been exhausted (e.g. check quota)" whatever the quota left:
 // one that carries a line of agTurnedAway anywhere in the system
-// instruction, in any case, is turned away on every model, while the same
-// words in a message go through (#666). magpie breaks those lines up before
-// they go (antigravityCloak); this still tells the refusal for what it is
-// when the user has the prompt sent as written, or Google turns away one
-// that was broken up, so no one chases a quota that isn't spent.
+// instruction, in any case, is turned away on every model (#666), and since
+// 11-14 Codex's GPT-5 line in a user's turn too. magpie rewords those lines
+// before they go (antigravityCloak, antigravityCloakMessages); this still tells the refusal for what it is
+// when the user has the prompt sent as written, or Google turns away a copy
+// someone broke up with invisible characters, so no one chases a quota that
+// isn't spent.
 func antigravityTurnsAway(system string) bool {
-	low := strings.ToLower(system)
-	for _, line := range agTurnedAway {
-		if strings.Contains(low, line) {
+	for _, re := range agTurnedAwayRes {
+		if re.MatchString(system) {
 			return true
 		}
 	}
@@ -75,100 +77,289 @@ func antigravityTurnsAway(system string) bool {
 //     conversation's first developer message, and a thread begun on a GPT
 //     model keeps it when it is switched to another (/model, resume -m) or
 //     forked as an agent's thread, so such a thread on an Antigravity model
-//     never got an answer (Jodiezzzzzz on X, 10-27). magpie's own Codex
-//     prompt for other models ("You are Codex, based on GPT-5."), "an AI
-//     agent based on GPT-5" and GPT-6's prompt go through;
+//     never got an answer (Jodiezzzzzz on X, 10-27). The prompt magpie
+//     handed other models until 11-01 ("You are Codex, based on GPT-5."),
+//     "an AI agent based on GPT-5" and GPT-6's prompt go through. Codex's
+//     prompt for a model it doesn't know, which other models carry since
+//     ("You are a coding agent running in the Codex CLI"), has not been
+//     tried on a real account;
 //   - Hermes Agent's earlier default persona (its SOUL.md until Hermes
 //     replaced it: "You are Hermes Agent, an intelligent AI assistant
 //     created by Nous Research. …"), which a SOUL.md the user edited keeps
-//     (zgoodz on X, 10-27). The line without "Research", "AI" or "Hermes"
-//     goes through, and so does today's "You are Hermes Agent, built by
-//     Nous Research."
+//     (zgoodz on X, 10-27). Since 11-14 it is turned away with "built by"
+//     too, and as "You're Hermes Agent, …" with "created by", 3 of 3 each;
+//   - since the evening of 11-14 (Lmohn39 and ZhouYimingsjtu on X), 3 of 3
+//     or 5 of 5 each on a real account, on gemini-3-flash and
+//     claude-sonnet-4-6 alike: "You are Hermes Agent" (today's persona,
+//     "You are Hermes Agent, built by Nous Research.", and the earlier
+//     one), "You are OpenCode" (each of OpenCode 2.0.25's prompts), "You
+//     are a coding agent running in the Codex CLI" (Codex 0.165's prompt for
+//     a model it has none of its own for) and "a coding assistant running
+//     inside pi" (pi 1.5.0's default prompt). Codex's prompt for GPT-6,
+//     Claude Code's, Gemini CLI's, Qwen Code's, Cline's, Kilo's, goose's,
+//     Amp's, Droid's, Kimi CLI's, Aider's and Cursor's went through as
+//     written.
 //
-// Each is broken up before it goes by a zero-width space after its first
-// letter (antigravityCloak), which Google lets through: each line so
-// broken ("Y", U+200B, "ou are Codex, an agent based on GPT-5"; "b",
-// U+200B, "uilt on Anthropic's Claude Agent SDK"; and so on) was answered
-// on a real account where the line as written was turned away. A mention
-// of the Claude Agent SDK elsewhere ("running within the Claude Agent
-// SDK") goes through as written, and is sent so.
+// Each goes reworded with the same meaning (agSaidAs). Until 11-14 they
+// went broken up by zero-width spaces, which Google let through; since then
+// its check reads past invisible characters: two U+200B in each word, one
+// after every character, or U+2060 instead, every line here was turned away
+// 5 of 5 on a real account, and Claude Desktop's Code tab, which sends the
+// billing line and whose subagents send the Agent SDK's line, got nothing
+// but the refusal (hc295971796 on X, 11-14). Each rewording went through 5
+// of 5. A mention of the Claude Agent SDK elsewhere ("running within the
+// Claude Agent SDK") goes through as written, and is sent so.
 var agTurnedAway = []string{
-	"x-anthropic-billing-header:",
+	agBillingLine,
 	"built on anthropic's claude agent sdk",
 	"you are codex, an agent based on gpt-5",
 	"you are codex, a coding agent based on gpt-5",
-	"hermes agent, an intelligent ai assistant created by nous research",
+	"an intelligent ai assistant created by nous research",
+	agRFCLine,
+	"you are hermes agent",
+	"you are opencode",
+	"you are a coding agent running in the codex cli",
+	"a coding assistant running inside pi",
+}
+
+// agRFCLine is the line oh-my-pi (omp) starts its system prompt with, and
+// its advisor's and live mode's (omp 18.20.0), which Antigravity turns away
+// as it does the others (eric_li8983 on X, 11-14).
+const agRFCLine = "rfc 2119 keywords: must, required, should, recommended, may, optional."
+
+// agSaidAs is how each line of agTurnedAway goes, in the same order, given
+// the line as it was matched with its invisible characters taken out and
+// its white space as it was:
+//   - Claude Code's billing line not at all, to the end of its line: it is
+//     Anthropic's, and no Antigravity model reads anything in it;
+//   - the Agent SDK's "built on Anthropic's Claude Agent SDK" as "built on
+//     the Claude Agent SDK by Anthropic";
+//   - Codex's "based on GPT-5" as "built on GPT-5";
+//   - Hermes' "created by Nous Research" as "built by Nous Research", as
+//     Hermes' current persona says it;
+//   - omp's "keywords" as "key words", RFC 2119's own term (10 of 10 on
+//     11-14, eric_li8983 on X, while a broken-up copy was turned away 1 to
+//     3 times in 10);
+//   - "You are Hermes Agent", "You are OpenCode" and Codex CLI's line as
+//     "You're …" (5 of 5 each; Hermes' earlier persona with "built by" as
+//     well, 5 of 5);
+//   - pi's "running inside pi" as "running within pi" (5 of 5 on both
+//     models).
+var agSaidAs = []func(string) string{
+	func(string) string { return "" },
+	func(m string) string { return agSDKSaidAs.ReplaceAllString(m, "${1}the${2}${3} by Anthropic") },
+	func(m string) string { return agBasedOn.ReplaceAllString(m, "built${1}on") },
+	func(m string) string { return agBasedOn.ReplaceAllString(m, "built${1}on") },
+	func(m string) string { return agCreatedBy.ReplaceAllString(m, "built${1}by") },
+	func(m string) string { return agRFCSaidAs.ReplaceAllString(m, "$1 $2") },
+	agYoure,
+	agYoure,
+	agYoure,
+	func(m string) string { return agInside.ReplaceAllString(m, "within") },
+}
+
+// agYoure is m, which starts "You are", starting "You're" instead.
+func agYoure(m string) string { return agYouAre.ReplaceAllString(m, "${1}'re") }
+
+// each white space as agSpace has it, which Go's \s is not
+var (
+	agSDKSaidAs = lazyre.New(`(?i)^(built` + agSpace + `on` + agSpace + `)anthropic's(` + agSpace + `)(claude` + agSpace + `agent` + agSpace + `sdk)$`)
+	agBasedOn   = lazyre.New(`(?i)based(` + agSpace + `)on`)
+	agCreatedBy = lazyre.New(`(?i)created(` + agSpace + `)by`)
+	agRFCSaidAs = lazyre.New(`(?i)(key)(words)`)
+	agYouAre    = lazyre.New(`(?i)^(you)` + agSpace + `are`)
+	agInside    = lazyre.New(`(?i)inside`)
+)
+
+// agSpace is a run of white space as Google's check reads it: on a real
+// account on 11-14 omp's line was turned away just as well wrapped after
+// any comma, with CRLF, a tab, two spaces or a no-break space between two
+// of its words, so only a match that allows these finds every copy. Go's
+// \s is ASCII only; this is JavaScript's \s, which the antigravity plugin
+// matches with.
+const agSpace = `[\s\v\p{Zs}\x{2028}\x{2029}\x{feff}]+`
+
+// agInvisible are the characters Google's check reads past since 11-14:
+// a line broken up by them is turned away as the line itself.
+const agInvisible = `[\x{00ad}\x{180e}\x{200b}-\x{200f}\x{2060}-\x{2064}\x{feff}]`
+
+var agInvisibleRe = lazyre.New(agInvisible)
+
+// agLineRe matches line in any case, with any run of white space between
+// its words and any invisible characters inside them, so a copy someone
+// broke up (an older magpie, the antigravity-cloak middleware before 0.1.7)
+// is found as the line. Claude Code's billing line is matched to the end of
+// its line, since it goes whole.
+func agLineRe(line string) *lazyre.RE {
+	words := strings.Split(line, " ")
+	for i, w := range words {
+		var cs []string
+		for _, c := range w {
+			cs = append(cs, regexp.QuoteMeta(string(c)))
+		}
+		words[i] = strings.Join(cs, agInvisible+"*")
+	}
+	src := "(?i)" + strings.Join(words, agInvisible+"*"+agSpace+agInvisible+"*")
+	if line == agBillingLine {
+		src += `[^\n]*\n?`
+	}
+	return lazyre.New(src)
+}
+
+// agBillingLine is Claude Code's billing line, as agTurnedAway has it.
+const agBillingLine = "x-anthropic-billing-header:"
+
+// agTurnedAwayRes are agTurnedAway's lines as agLineRe matches them, in
+// the same order.
+var agTurnedAwayRes = func() []*lazyre.RE {
+	res := make([]*lazyre.RE, len(agTurnedAway))
+	for i, line := range agTurnedAway {
+		res[i] = agLineRe(line)
+	}
+	return res
+}()
+
+// agSays says whether system carries line, one of agTurnedAway's.
+func agSays(system, line string) bool {
+	return agSaysRe(line).MatchString(system)
+}
+
+// agSaysRe is line's agTurnedAwayRes; line is one of agTurnedAway's.
+func agSaysRe(line string) *lazyre.RE {
+	return agTurnedAwayRes[slices.Index(agTurnedAway, line)]
 }
 
 // antigravityTurnsCodexAway says whether system carries Codex's GPT-5
 // identity line that Antigravity turns away.
 func antigravityTurnsCodexAway(system string) bool {
-	low := strings.ToLower(system)
-	return strings.Contains(low, "you are codex, an agent based on gpt-5") ||
-		strings.Contains(low, "you are codex, a coding agent based on gpt-5")
+	return agSays(system, "you are codex, an agent based on gpt-5") ||
+		agSays(system, "you are codex, a coding agent based on gpt-5")
 }
 
 // antigravityTurnsHermesAway says whether system carries Hermes Agent's
-// earlier default persona that Antigravity turns away.
+// persona, today's or the earlier one, that Antigravity turns away.
 func antigravityTurnsHermesAway(system string) bool {
-	return strings.Contains(strings.ToLower(system), "hermes agent, an intelligent ai assistant created by nous research")
+	return agSays(system, "you are hermes agent") || agSays(system, "an intelligent ai assistant created by nous research")
 }
 
-// zeroWidth is what antigravityCloak puts inside a line Antigravity turns
-// away: U+200B, which the model reads past and Google's check doesn't.
-const zeroWidth = "\u200b"
+// antigravityTurnsRFCAway says whether system carries omp's RFC 2119 line.
+func antigravityTurnsRFCAway(system string) bool {
+	return agSays(system, agRFCLine)
+}
 
-// antigravityCloak is system with each line of agTurnedAway in it broken up
-// by a zero-width space after its first letter, wherever and in whatever
-// case it is, and every other word as the agent wrote it: what an
-// Antigravity account's system instruction is sent as, unless the user has
-// it sent as written (Provider.PromptAsWritten). A line already broken up
-// (the antigravity-cloak plugin's) isn't one any more and is left alone.
+// agReworded are paragraphs Antigravity takes but answers badly, each with
+// a rewording that says the same. DeepSeek Harness's desktop app puts the
+// first in every system prompt: with it word for word, gemini-4-argon
+// answered most requests in about 3s at about 300 tok/s with no thinking,
+// and ended after one shallow step. With only it removed, or reworded, a
+// recorded DSH request was answered normally 20 of 20 times
+// (magpie-community/plugins#1028, whose antigravity plugin does the same).
+var agReworded = [][2]string{{
+	`Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @"..." quotes a path containing spaces.`,
+	`When the user writes @ followed by a path, they are pointing at that file or folder. Relative paths start at the workspace root; absolute paths are host paths. A path ending in a slash is a folder, so list it if its contents matter; otherwise it is a file, so open it with the read tool before relying on it. Paths with spaces appear as @"...".`,
+}}
+
+// antigravityReword is system with each paragraph of agReworded in it, word
+// for word, said as its rewording, and everything else as written.
+func antigravityReword(system string) string {
+	for _, w := range agReworded {
+		system = strings.ReplaceAll(system, w[0], w[1])
+	}
+	return system
+}
+
+// antigravityCloak is system with each line of agTurnedAway in it said as
+// agSaidAs says, wherever and in whatever case it is, broken up by
+// invisible characters or not, and every other word as the agent wrote it:
+// what an Antigravity account's system instruction is sent as, unless the
+// user has it sent as written (Provider.PromptAsWritten).
 func antigravityCloak(system string) string {
 	if !antigravityTurnsAway(system) {
 		return system
 	}
-	// lower-casing keeps every byte offset here: each line is ASCII, and
-	// a match is found in low at the offset it has in system only while
-	// the two are the same length, which ToLower can change outside ASCII
-	low := strings.ToLower(system)
-	if len(low) != len(system) {
-		low = asciiLower(system)
+	return agCloakLines(system, nil)
+}
+
+// agUserTurnedAway are the lines of agTurnedAway Antigravity also turns
+// away in a user's turn: since 11-14 Codex's GPT-5 lines there got a bare
+// 429 "Resource has been exhausted" 3 of 3 on a real account, where a
+// pasted AGENTS.md or a developer message told after a reply
+// (<system-reminder>) puts them, and went through reworded. The others went
+// through as written there, 3 of 3 each, and so did all of them in the
+// model's turns and in tool results.
+var agUserTurnedAway = func() []bool {
+	only := make([]bool, len(agTurnedAway))
+	for i, line := range agTurnedAway {
+		only[i] = strings.HasPrefix(line, "you are codex, ")
 	}
-	var at []int
-	for _, line := range agTurnedAway {
-		for i := 0; ; {
-			j := strings.Index(low[i:], line)
-			if j < 0 {
-				break
-			}
-			at = append(at, i+j+1)
-			i += j + len(line)
+	return only
+}()
+
+// agCloakLines is antigravityCloak over the lines of agTurnedAway only says
+// to reword, or over all of them when only is nil.
+func agCloakLines(system string, only []bool) string {
+	type match struct {
+		from, to int
+		as       func(string) string
+	}
+	var at []match
+	for i, re := range agTurnedAwayRes {
+		if only != nil && !only[i] {
+			continue
+		}
+		for _, m := range re.Regexp().FindAllStringIndex(system, -1) {
+			at = append(at, match{m[0], m[1], agSaidAs[i]})
 		}
 	}
-	slices.Sort(at)
-	at = slices.Compact(at)
+	slices.SortFunc(at, func(a, b match) int { return a.from - b.from })
 	var b strings.Builder
-	b.Grow(len(system) + len(at)*len(zeroWidth))
+	b.Grow(len(system))
 	prev := 0
-	for _, i := range at {
-		b.WriteString(system[prev:i])
-		b.WriteString(zeroWidth)
-		prev = i
+	for _, m := range at {
+		if m.from < prev {
+			continue
+		}
+		b.WriteString(system[prev:m.from])
+		b.WriteString(m.as(agInvisibleRe.Regexp().ReplaceAllString(system[m.from:m.to], "")))
+		prev = m.to
 	}
 	b.WriteString(system[prev:])
 	return b.String()
 }
 
-// asciiLower lower-cases only ASCII letters, keeping every byte where it is.
-func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if 'A' <= c && c <= 'Z' {
-			b[i] = c + 'a' - 'A'
+// antigravityCloakMessages is msgs with each line of agUserTurnedAway in
+// the text of a user's turn said as agSaidAs says, and whether any was. The
+// model's own turns, tool results and every other line are left as they
+// are, and msgs itself is never changed.
+func antigravityCloakMessages(msgs []Message) ([]Message, bool) {
+	var out []Message
+	for i, m := range msgs {
+		if m.Role == "assistant" {
+			continue
 		}
+		var parts []Part
+		for j, pt := range m.Parts {
+			if pt.Kind != Text {
+				continue
+			}
+			t := agCloakLines(pt.Text, agUserTurnedAway)
+			if t == pt.Text {
+				continue
+			}
+			if parts == nil {
+				parts = slices.Clone(m.Parts)
+			}
+			parts[j].Text = t
+		}
+		if parts == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(msgs)
+		}
+		out[i].Parts = parts
 	}
-	return string(b)
+	return out, out != nil
 }
 
 // antigravityRefuses is what Antigravity says when it turns such a request
@@ -227,9 +418,26 @@ const antigravityTurnedAwayHint = "Antigravity answers this 429 to the system pr
 // and a new one on the Antigravity model is sent magpie's own.
 const antigravityCodexHint = "Antigravity answers this 429 to Codex's own system prompt for GPT-5 models whatever quota is left, so it is not a quota and waiting won't help; a Codex chat begun on a GPT model keeps that prompt after a model switch or a fork, so start a new chat on this model"
 
-// antigravityHermesHint is the hint for Hermes Agent's earlier default
-// persona (routing/client.js AG_HERMES).
-const antigravityHermesHint = "Antigravity answers this 429 to Hermes Agent's earlier default persona (its SOUL.md) whatever quota is left, so it is not a quota and waiting won't help; Hermes' current default persona goes through, so put it in SOUL.md, or use another provider for these chats"
+// antigravityHermesHint is the hint for Hermes Agent's persona, today's or
+// the earlier one, word for word what the antigravity plugin says
+// (HERMES_HINT; routing/client.js AG_HERMES).
+const antigravityHermesHint = "Antigravity answers this 429 to Hermes Agent's default persona (\"You are Hermes Agent, …\" in its SOUL.md), the current one and the earlier one alike, whatever quota is left, so it is not a quota and waiting won't help; magpie sends it as \"You're Hermes Agent, …\", which goes through, so start SOUL.md another way, or use another provider for these chats"
+
+// antigravityOpenCodeHint is the hint for OpenCode's prompts (OPENCODE_HINT;
+// routing/client.js AG_OPENCODE).
+const antigravityOpenCodeHint = "Antigravity answers this 429 to OpenCode's system prompt (\"You are OpenCode, …\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"You're OpenCode, …\", which goes through, so use another provider for these chats, or put one after Antigravity in a routing group"
+
+// antigravityCodexCLIHint is the hint for Codex's prompt for a model it has
+// none of its own for (CODEX_CLI_HINT; routing/client.js AG_CODEX_CLI).
+const antigravityCodexCLIHint = "Antigravity answers this 429 to Codex's prompt for a model it has none of its own for (\"You are a coding agent running in the Codex CLI\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"You're …\", which goes through, so use another provider for these chats, or put one after Antigravity in a routing group"
+
+// antigravityPiHint is the hint for pi's default prompt (PI_HINT;
+// routing/client.js AG_PI).
+const antigravityPiHint = "Antigravity answers this 429 to pi's default system prompt (\"You are a coding assistant running inside pi\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"running within pi\", which goes through, so give pi a system prompt of your own (--system-prompt) or use another provider for these chats"
+
+// antigravityRFCHint is the hint for omp's RFC 2119 line, word for word
+// what the antigravity plugin says (RFC_HINT; routing/client.js AG_RFC).
+const antigravityRFCHint = "Antigravity answers this 429 to the line \"RFC 2119 keywords: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.\" that starts oh-my-pi (omp)'s system prompt, and to any prompt that has it, whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"RFC 2119 key words: …\", which goes through, so this one came from a copy of it that was worded another way"
 
 // antigravityHint is the hint for what Antigravity turned away with system
 // as its system instruction.
@@ -237,8 +445,20 @@ func antigravityHint(system string) string {
 	if antigravityTurnsCodexAway(system) {
 		return antigravityCodexHint
 	}
+	if agSays(system, "you are a coding agent running in the codex cli") {
+		return antigravityCodexCLIHint
+	}
 	if antigravityTurnsHermesAway(system) {
 		return antigravityHermesHint
+	}
+	if agSays(system, "you are opencode") {
+		return antigravityOpenCodeHint
+	}
+	if agSays(system, "a coding assistant running inside pi") {
+		return antigravityPiHint
+	}
+	if antigravityTurnsRFCAway(system) {
+		return antigravityRFCHint
 	}
 	return antigravityTurnedAwayHint
 }
@@ -282,14 +502,24 @@ func codeAssistID(model, effort, agent string) string {
 // in force is looked up against the very id the envelope is addressed to:
 // asking twice reads the vendor's catalogue twice over for one answer.
 func codeAssistBody(p provider.Provider, r *Request, model string, wires map[string]string) []byte {
+	// a model the user lists by an id of theirs (SetModelID) is the
+	// account's own model: its envelope, the variant the effort picks and
+	// a name for the whole provider are of the vendor's id
+	model = p.OwnModelID(model)
 	sent := codeAssistID(model, r.Effort, p.Account.Agent)
 	if p.Account.Agent == "antigravity" && !p.PromptAsWritten {
-		// the lines Google turns away, broken up; the request the
+		// the lines Google turns away, and the paragraphs
+		// it answers badly, reworded; the request the
 		// caller holds keeps the system prompt as written, which the
 		// refusal is told against (antigravityTurnedAway)
-		if cloaked := antigravityCloak(r.System); cloaked != r.System {
+		if cloaked := antigravityReword(antigravityCloak(r.System)); cloaked != r.System {
 			rc := *r
 			rc.System = cloaked
+			r = &rc
+		}
+		if msgs, ok := antigravityCloakMessages(r.Messages); ok {
+			rc := *r
+			rc.Messages = msgs
 			r = &rc
 		}
 	}
@@ -333,7 +563,13 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	}
 	names := map[string]string{}
 	var contents []map[string]any
-	for _, m := range dropSecondAnswers(r.Messages) {
+	msgs := dropSecondAnswers(r.Messages)
+	if ag {
+		// a model turn that carried its call written out in the text goes
+		// as the answer it repeated (dropPseudoCalls)
+		msgs = dropPseudoCalls(msgs, r.Tools)
+	}
+	for _, m := range msgs {
 		role := "user"
 		if m.Role == "assistant" {
 			role = "model"
@@ -361,13 +597,13 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				}
 			case Image, File:
 				if p.Data != "" {
-					parts = append(parts, map[string]any{"inlineData": map[string]any{"mimeType": p.MediaType, "data": p.Data}})
+					parts = append(parts, geminiInline(p.MediaType, p.Data))
 				} else if p.URL != "" {
 					parts = append(parts, map[string]any{"fileData": map[string]any{"mimeType": p.MediaType, "fileUri": p.URL}})
 				}
 			case ToolCall:
 				names[p.ID] = p.Name
-				call := map[string]any{"name": p.Name, "args": json.RawMessage(argsOf(p))}
+				call := map[string]any{"name": geminiFuncName(p.Name), "args": json.RawMessage(argsOf(p))}
 				if id := toolID(p.ID); id != "" {
 					call["id"] = id
 				}
@@ -383,7 +619,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				}
 				parts = append(parts, part)
 			case ToolResult:
-				name := names[p.CallID]
+				name := geminiFuncName(names[p.CallID])
 				if name == "" {
 					name = "tool"
 				}
@@ -409,7 +645,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				var ims []map[string]any
 				for _, im := range p.Images {
 					if im.Data != "" {
-						ims = append(ims, map[string]any{"inlineData": map[string]any{"mimeType": im.MediaType, "data": im.Data}})
+						ims = append(ims, geminiInline(im.MediaType, im.Data))
 					} else if im.URL != "" {
 						ims = append(ims, map[string]any{"fileData": map[string]any{"mimeType": im.MediaType, "fileUri": im.URL}})
 					}
@@ -425,6 +661,17 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 					for _, im := range ims {
 						toolImage[len(parts)] = true
 						parts = append(parts, im)
+					}
+				}
+				// the recordings it returned follow as its images do; a
+				// Claude model on Antigravity hears none, and has the
+				// note toolOutput ended the text with
+				if !(ag && claude) {
+					for _, a := range p.Audio {
+						if a.Data != "" {
+							toolImage[len(parts)] = true
+							parts = append(parts, geminiInline(a.MediaType, a.Data))
+						}
 					}
 				}
 			}
@@ -452,14 +699,24 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		// in one, the tool_result turn Anthropic reads them as.
 		var said []map[string]any
 		if role == "user" && !(ag && claude) && hasResponse(parts) {
-			var tools []map[string]any
+			var tools, images []map[string]any
 			for i, part := range parts {
-				if part["functionResponse"] != nil || toolImage[i] {
+				switch {
+				case part["functionResponse"] != nil:
 					tools = append(tools, part)
-				} else {
+				case toolImage[i] && !vx:
+					tools = append(tools, part)
+				case toolImage[i]:
+					// Vertex AI turns a response turn with an image in
+					// it away the same way (Codex's view_image: "Viewed
+					// an image", then the 400; Voo_Ler on X): the image
+					// goes in the user turn after the response
+					images = append(images, part)
+				default:
 					said = append(said, part)
 				}
 			}
+			said = append(images, said...)
 			parts = tools
 		}
 		for _, ps := range [][]map[string]any{parts, said} {
@@ -496,7 +753,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	if len(r.Tools) > 0 && r.ToolChoice != "none" {
 		var decls []map[string]any
 		for _, t := range r.Tools {
-			d := map[string]any{"name": t.Name}
+			d := map[string]any{"name": geminiFuncName(t.Name)}
 			if t.Description != "" {
 				d["description"] = t.Description
 			}
@@ -519,17 +776,25 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 			mode = "ANY"
 		case strings.HasPrefix(r.ToolChoice, "name:"):
 			mode = "ANY"
-			fc["allowedFunctionNames"] = []string{strings.TrimPrefix(r.ToolChoice, "name:")}
+			fc["allowedFunctionNames"] = []string{geminiFuncName(strings.TrimPrefix(r.ToolChoice, "name:"))}
 		case ag && claude:
 			// Antigravity's Claude wants its calls checked against the schema
 			mode = "VALIDATED"
 		}
 		fc["mode"] = mode
 		req["toolConfig"] = map[string]any{"functionCallingConfig": fc}
-	} else if r.WebSearch {
+	} else if google := googleToolsFor(r, sent); r.WebSearch || len(google) > 0 {
 		// Google's own search, which Code Assist runs on Gemini as long as
-		// no function is declared beside it (codeAssistSearches)
-		req["tools"] = []map[string]any{{"googleSearch": map[string]any{}}}
+		// no function is declared beside it (codeAssistSearches), and the
+		// client's other Google tools (URL context, code execution)
+		var tools []any
+		if r.WebSearch {
+			tools = append(tools, map[string]any{"googleSearch": map[string]any{}})
+		}
+		for _, t := range google {
+			tools = append(tools, t)
+		}
+		req["tools"] = tools
 	}
 
 	gen := map[string]any{}
@@ -579,6 +844,16 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	}
 	b, _ := json.Marshal(map[string]any{"model": sent, "request": req})
 	return b
+}
+
+// googleToolsFor are the client's Google tools (GoogleTools) the model
+// sent is given: Gemini's, not Claude's or GPT-OSS's on Antigravity nor an
+// image model's, which turn Google's tools away (searchModel).
+func googleToolsFor(r *Request, sent string) []json.RawMessage {
+	if len(r.GoogleTools) == 0 || !searchModel(sent) {
+		return nil
+	}
+	return r.GoogleTools
 }
 
 // dropSecondAnswers leaves out a tool result whose call an earlier result
@@ -757,6 +1032,11 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3):
 				level = "medium"
 			}
+			// a variant at xhigh (Gemini 4 Hydrogen) is asked at xhigh, which
+			// Google lists for it; a model with no such variant stays at high
+			if at == "xhigh" {
+				level = "xhigh"
+			}
 			tc["thinkingLevel"] = level
 		}
 		return tc
@@ -782,7 +1062,7 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 
 // geminiVersion is the major version in a Gemini model's id, as the id
 // names it: gemini-4-argon, models/gemini-3.8-flash, gemini-2.5-pro.
-var geminiVersion = regexp.MustCompile(`(?:^|/)gemini-(\d+)`)
+var geminiVersion = lazyre.New(`(?:^|/)gemini-(\d+)`)
 
 // geminiGeneration is the generation of Gemini model names, 0 for an id
 // that names none (a non-Gemini model, or an alias such as
@@ -815,17 +1095,118 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 			}
 		}
 	}
+	// localRef is the schema a local $ref names in root: a JSON pointer
+	// ("#", "#/properties/func/properties/triggers/items", as dsh's tool
+	// parameters carry one, #4561) or, when it is none, a $defs or
+	// definitions name; ok false where it names nothing here
+	localRef := func(ref string) (any, bool) {
+		if rest, ok := strings.CutPrefix(ref, "#/"); ok {
+			cur := any(root)
+			for _, tok := range strings.Split(rest, "/") {
+				tok = strings.ReplaceAll(strings.ReplaceAll(tok, "~1", "/"), "~0", "~")
+				switch m := cur.(type) {
+				case map[string]any:
+					cur = m[tok]
+				case []any:
+					n, err := strconv.Atoi(tok)
+					if err != nil || n < 0 || n >= len(m) {
+						return nil, false
+					}
+					cur = m[n]
+				default:
+					return nil, false
+				}
+				if cur == nil {
+					// named nowhere the pointer says: its last
+					// segment as a $defs or definitions name, as
+					// before pointers were walked
+					d, ok := defs[ref[strings.LastIndex(ref, "/")+1:]]
+					return d, ok
+				}
+			}
+			return cur, true
+		}
+		if ref == "#" {
+			return root, true
+		}
+		d, ok := defs[ref[strings.LastIndex(ref, "/")+1:]]
+		return d, ok
+	}
 	// resolve is a member as its local $ref names it, nil when it is no
 	// schema
 	resolve := func(v any) map[string]any {
 		m, _ := v.(map[string]any)
 		if ref, ok := m["$ref"].(string); ok {
-			m, _ = defs[ref[strings.LastIndex(ref, "/")+1:]].(map[string]any)
+			if d, ok := localRef(ref); ok {
+				m, _ = d.(map[string]any)
+			} else {
+				m = nil
+			}
 		}
 		return m
 	}
-	var walk func(v any, depth int) any
-	walk = func(v any, depth int) any {
+	// selfRef is whether a local $ref names the site it sits at or one
+	// of its containers: in a tree, a reference to an ancestor is a
+	// self-reference
+	selfRef := func(ref, path string) bool {
+		if strings.HasPrefix(ref, "#") {
+			// whole segments: "#/properties/a" is no container of
+			// /properties/ab
+			r := ref[1:]
+			return r == "" || path == r || strings.HasPrefix(path, r+"/")
+		}
+		return false
+	}
+	// refPath is the path a $ref's target is walked at: its own pointer
+	// where the ref is a JSON pointer, the site's where it is none (a
+	// $defs name, whose place the pointer doesn't say)
+	refPath := func(ref, path string) string {
+		if strings.HasPrefix(ref, "#") {
+			return ref[1:]
+		}
+		return path
+	}
+	// expanding is the $ref chain being walked, a self-reference caught
+	// before it recurses
+	expanding := map[string]bool{}
+	// schemaTypeOf is the type a schema's own shape says, what a
+	// self-reference stops at: the target's type alone
+	schemaTypeOf := func(m map[string]any) string {
+		if t, ok := m["type"].(string); ok {
+			return t
+		}
+		if m["properties"] != nil {
+			return "object"
+		}
+		if m["items"] != nil {
+			return "array"
+		}
+		return "object"
+	}
+	// oneSays is the schema every member of a tuple that says anything
+	// says alike ({} and whatever isn't an object say nothing), or nil when
+	// they differ or none says anything: one member's schema would tell the
+	// model every item is that kind, and a [field, op, value] is not three
+	// fields
+	oneSays := func(members []any) any {
+		var one map[string]any
+		for _, m := range members {
+			s, ok := m.(map[string]any)
+			if !ok || len(s) == 0 {
+				continue
+			}
+			if one != nil && !reflect.DeepEqual(one, s) {
+				return nil
+			}
+			one = s
+		}
+		if one == nil {
+			return nil
+		}
+		return one
+	}
+	var walk func(v any, depth int, path string) any
+	walk = func(v any, depth int, path string) any {
 		switch x := v.(type) {
 		case bool:
 			// a boolean schema, which JSON Schema has wherever a schema
@@ -842,7 +1223,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 		case []any:
 			out := make([]any, len(x))
 			for i, e := range x {
-				out[i] = walk(e, depth)
+				out[i] = walk(e, depth, path)
 			}
 			return out
 		case map[string]any:
@@ -850,9 +1231,19 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 				return map[string]any{"type": "object"}
 			}
 			if ref, ok := x["$ref"].(string); ok {
-				name := ref[strings.LastIndex(ref, "/")+1:]
-				if d, ok := defs[name]; ok {
-					return walk(d, depth+1)
+				if d, found := localRef(ref); found {
+					if expanding[ref] || selfRef(ref, path) {
+						// a self-reference stops at the target's
+						// type alone
+						if m, ok := d.(map[string]any); ok {
+							return map[string]any{"type": schemaTypeOf(m)}
+						}
+						return map[string]any{"type": "object"}
+					}
+					expanding[ref] = true
+					out := walk(d, depth+1, refPath(ref, path))
+					delete(expanding, ref)
+					return out
 				}
 				return map[string]any{"type": "object"}
 			}
@@ -871,7 +1262,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 					// alone, a member that only requires ({"required":["a"]})
 					// has no properties to keep its names for
 					required = append(required, requiredNames(resolve(e)["required"])...)
-					if m, ok := walk(e, depth+1).(map[string]any); ok {
+					if m, ok := walk(e, depth+1, path+"/allOf").(map[string]any); ok {
 						for k, v := range m {
 							if k == "required" {
 								continue
@@ -894,7 +1285,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 				if len(required) > 0 {
 					merged["required"] = distinctNames(required)
 				}
-				return walk(merged, depth+1)
+				return walk(merged, depth+1, path)
 			}
 			if (x["anyOf"] != nil || x["oneOf"] != nil) && ownShape(x) {
 				// a schema with its own type or properties beside an anyOf
@@ -904,7 +1295,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 				// for the whole, sent it as {"type":"string"}; Claude on
 				// Antigravity answered 400 "input_schema.type: Input should
 				// be 'object'" (#4046, imuxin)
-				return walk(foldUnion(x, resolve), depth+1)
+				return walk(foldUnion(x, resolve), depth+1, path)
 			}
 			// anyOf / oneOf with nothing of its own beside it: the first
 			// member that isn't null, nullable
@@ -922,7 +1313,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 					}
 					out := map[string]any{}
 					if pick != nil {
-						if m, ok := walk(pick, depth+1).(map[string]any); ok {
+						if m, ok := walk(pick, depth+1, path+"/"+k).(map[string]any); ok {
 							out = m
 						}
 					}
@@ -975,17 +1366,24 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 					props := map[string]any{}
 					if m, ok := v.(map[string]any); ok {
 						for pk, pv := range m {
+							if pk == "" {
+								// Google turns a request away over a property
+								// with no name ("Request contains an invalid
+								// argument", fwxkogaia on X)
+								continue
+							}
 							// a property whose schema is false is one the
 							// call may not have: it is left out, and so is
 							// its name in required
-							if w := walk(pv, depth+1); w != nil {
+							at := strings.ReplaceAll(strings.ReplaceAll(pk, "~", "~0"), "/", "~1")
+							if w := walk(pv, depth+1, path+"/properties/"+at); w != nil {
 								props[pk] = w
 							}
 						}
 					}
 					out[k] = props
 				case "items":
-					if w := walk(v, depth+1); w != nil {
+					if w := walk(v, depth+1, path+"/items"); w != nil {
 						out[k] = w
 					} else if x["maxItems"] == nil {
 						// items false: an array with nothing in it
@@ -993,15 +1391,25 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 						out["maxItems"] = 0
 					}
 				case "enum":
-					// Google takes string enums only
+					// Google takes string enums only, and none of them
+					// blank: Portainer's "" (no operation running) turned
+					// the whole turn away ("enum[3]: cannot be empty",
+					// #5235). A blank value is left out; an enum with
+					// nothing else in it is left out whole.
 					if es, ok := v.([]any); ok {
 						strs := make([]any, 0, len(es))
+						all := true
 						for _, e := range es {
-							if s, ok := e.(string); ok {
+							s, ok := e.(string)
+							if !ok {
+								all = false
+								break
+							}
+							if strings.TrimSpace(s) != "" {
 								strs = append(strs, s)
 							}
 						}
-						if len(strs) == len(es) {
+						if all && len(strs) > 0 {
 							out[k] = strs
 						}
 					}
@@ -1012,8 +1420,16 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 				}
 			}
 			if c, ok := x["const"]; ok {
-				if s, ok := c.(string); ok {
+				if s, ok := c.(string); ok && strings.TrimSpace(s) != "" {
 					out["enum"] = []any{s}
+				}
+			}
+			if es, ok := out["enum"]; ok && out["type"] == "array" {
+				// an enum on an array is its items' values; Google takes enum on a string
+				delete(out, "enum")
+				if it, ok := out["items"].(map[string]any); ok && it["enum"] == nil && (it["type"] == nil || it["type"] == "string") {
+					it["type"] = "string"
+					it["enum"] = es
 				}
 			}
 			if out["type"] == nil {
@@ -1024,12 +1440,30 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 					out["type"] = "array"
 				}
 			}
-			if out["type"] == "array" && out["items"] == nil {
-				// Google wants items on every array, and turns the whole
-				// request away over one with none ("…properties[batch].
-				// items: missing field", Claude Desktop's own MCP tools,
-				// plugins#375): any item is what JSON Schema means by none
-				out["items"] = map[string]any{}
+			if out["type"] == "array" {
+				if t, ok := out["items"].([]any); ok {
+					// a tuple (draft 07's items as an array) stands as one
+					// schema: Gemini takes an items object and nothing
+					// else, so members alike are said once, and members
+					// that differ as any item ({} below)
+					out["items"] = oneSays(t)
+				}
+				if out["items"] == nil {
+					// the members prefixItems said are gone from the subset;
+					// when they are alike, their schema stands in for them
+					if pfx, _ := x["prefixItems"].([]any); len(pfx) > 0 {
+						if s := oneSays(pfx); s != nil {
+							out["items"] = walk(s, depth+1, path+"/items")
+						}
+					}
+					if out["items"] == nil {
+						// an array says what its members are, or Google turns
+						// the whole request away over the missing field (#2826;
+						// plugins#375): any item is what JSON Schema means by
+						// none, and {} answers 200
+						out["items"] = map[string]any{}
+					}
+				}
 			}
 			if t, ok := out["type"].(string); ok {
 				// JSON Schema reads an array's keywords only on an array
@@ -1070,7 +1504,7 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 		}
 		return v
 	}
-	b, err := json.Marshal(walk(root, 0))
+	b, err := json.Marshal(walk(root, 0, ""))
 	if err != nil {
 		return raw
 	}
@@ -1219,7 +1653,10 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		return nil
 	}
 	if ch.Error != nil {
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data))})
+		// at the status it names, Google's code: a 400 INVALID_ARGUMENT
+		// is the request's fault, never asked again nor the account's
+		// (sse_bare.go)
+		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: namedStatus([]byte(data))})
 		return nil
 	}
 	c := ch.geminiChunk
@@ -1274,6 +1711,11 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 				// reasoning above (#620)
 				d.flush(emit)
 				emit(Event{Kind: KImage, Name: p.InlineData.MimeType, Text: p.InlineData.Data})
+			case p.ExecutableCode != nil || p.CodeExecutionResult != nil:
+				// what Google's codeExecution ran and gave back, as text
+				// in the answer: no other API has a part for code Google
+				// ran, and left out the answer read as if it had none
+				d.text(ranCode(p), emit)
 			case p.Text != "" || p.Signature != "":
 				d.text(p.Text, emit)
 				if p.Signature != "" {
@@ -1300,6 +1742,20 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		}
 		if cand.FinishReason != "" && !d.stopped {
 			d.flush(emit)
+			if !d.tools && (cand.FinishReason == "MALFORMED_FUNCTION_CALL" || cand.FinishReason == "UNEXPECTED_TOOL_CALL") {
+				// the model made a call and Google would not take it as one
+				// ("Malformed function call: call:default_api:Name{…}"): the
+				// call is in the message, whole, and the client can run it.
+				// Left alone the reply read as empty, though it had cost
+				// tokens, and was asked again for nothing (fwxkogaia on X)
+				if i := strings.Index(cand.FinishMessage, callMarker); i >= 0 {
+					if name, args, n := textCall(cand.FinishMessage[i:]); n > 0 {
+						d.tools = true
+						emit(Event{Kind: KToolStart, ID: "call_" + newID(), Name: toolOfCall(name)})
+						emit(Event{Kind: KToolArgs, Text: string(args)})
+					}
+				}
+			}
 			d.stopped = true
 			stop := stopFromGemini(cand.FinishReason)
 			if d.tools && stop == "stop" {
@@ -1315,6 +1771,24 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 	return nil
 }
 
+// ranCode is a part of Google's codeExecution as text: the code in a
+// fence named for its language, what it printed in a plain one, and an
+// outcome other than OUTCOME_OK said beside it.
+func ranCode(p gPart) string {
+	if c := p.ExecutableCode; c != nil {
+		return "\n```" + strings.ToLower(c.Language) + "\n" + strings.TrimRight(c.Code, "\n") + "\n```\n"
+	}
+	r := p.CodeExecutionResult
+	var b strings.Builder
+	if r.Outcome != "" && r.Outcome != "OUTCOME_OK" {
+		b.WriteString("\n" + r.Outcome + ":")
+	}
+	if out := strings.TrimRight(r.Output, "\n"); out != "" {
+		b.WriteString("\n```\n" + out + "\n```\n")
+	}
+	return b.String()
+}
+
 // Gemini's own tools live in a namespace, default_api, and a model now and
 // then names one of the client's with it: as a call's name
 // (default_api:bash), or, on Antigravity, as a whole call written out in
@@ -1327,14 +1801,30 @@ const callMarker = "call:" + geminiNamespace + ":"
 
 const geminiNamespace = "default_api"
 
+// nameLead stands before a tool name Google would turn away.
+const nameLead = "_x_"
+
+// geminiFuncName is a tool's name as Google takes it: a function name
+// starts with a letter or an underscore, so one that starts with a digit or
+// a dash (MCP tools named for their server's id) turned the whole request
+// away as "Request contains an invalid argument" (fwxkogaia on X). The
+// decoder takes nameLead off again.
+func geminiFuncName(n string) string {
+	if n != "" && (n[0] >= '0' && n[0] <= '9' || n[0] == '-' || n[0] == '.' || n[0] == ':') {
+		return nameLead + n
+	}
+	return n
+}
+
 // toolOfCall is a call's tool name without Gemini's namespace.
 func toolOfCall(name string) string {
 	for _, sep := range []string{":", "."} {
 		if t, ok := strings.CutPrefix(name, geminiNamespace+sep); ok && t != "" {
-			return t
+			name = t
+			break
 		}
 	}
-	return name
+	return strings.TrimPrefix(name, nameLead)
 }
 
 // maxHeld bounds a call written out as text: one that goes on longer is
@@ -1547,6 +2037,7 @@ type geminiChunk struct {
 			Parts []gPart `json:"parts"`
 		} `json:"content"`
 		FinishReason      string `json:"finishReason"`
+		FinishMessage     string `json:"finishMessage"`
 		GroundingMetadata *struct {
 			WebSearchQueries []string `json:"webSearchQueries"`
 			GroundingChunks  []struct {

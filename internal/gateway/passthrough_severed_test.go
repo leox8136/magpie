@@ -1,10 +1,17 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -93,6 +100,82 @@ func atLineEnd(t *testing.T, body string) {
 	}
 }
 
+// severedChat is severed for an upstream the client speaks Chat to, as Pi
+// does an OpenAI-compatible provider (#3197).
+func severedChat(t *testing.T, events ...string) {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			panic("no hijacker")
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			panic(err)
+		}
+		defer conn.Close()
+		body := strings.Join(events, "")
+		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %d\r\n\r\n", len(body)+100)
+		io.WriteString(buf, body)
+		buf.Flush()
+	}))
+	t.Cleanup(up.Close)
+	p := provider.Provider{ID: "up", Name: "UP", Key: "k", Models: []string{"m"}, Chat: up.URL + "/v1"}
+	if err := provider.Save(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// chatEventsSevered asks a Chat relay of the severed upstream and fails
+// when any event it left the client is no JSON a client can read, or the
+// stream doesn't end error, then [DONE].
+func chatEventsSevered(t *testing.T) {
+	t.Helper()
+	code, body := post(t, "/v1/chat/completions", `{"model":"up/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 {
+		t.Fatalf("status = %d, want 200; body: %s", code, body)
+	}
+	readSSE(strings.NewReader(body), func(_, data string) error {
+		if data != "[DONE]" && json.Valid([]byte(data)) == false {
+			t.Fatalf("the severed stream left an event no client can read: %q", data)
+		}
+		return nil
+	})
+	i := strings.Index(body, "connection lost mid-reply")
+	if i < 0 {
+		t.Fatalf("the severed stream ended without the failure said: %s", body)
+	}
+	if !strings.Contains(body[i:], "data: [DONE]\n\n") {
+		t.Fatalf("the error event was not followed by [DONE]: %s", body[i:])
+	}
+}
+
+// A Chat stream the upstream severs inside a data line: what the client
+// has is half an event, and the blank line the relay's ending writes made
+// it one — Pi read its truncated JSON as "malformed server-sent event
+// JSON" and hung, the error event after it unread (#3197). The half line
+// never goes out, and the stream ends with the error and the [DONE] a
+// Chat client reads to.
+func TestPassthroughChatSeveredMidLine(t *testing.T) {
+	fresh(t)
+	severedChat(t,
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}`+"\n\n",
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hel"}}]}`+"\n\n",
+		`data: {"id":"c1","model":"m","cho`)
+	chatEventsSevered(t)
+}
+
+// One severed at a line's end keeps the line it finished: the event it
+// completes stands, and the error and [DONE] follow as events of their own.
+func TestPassthroughChatSeveredAtLineEnd(t *testing.T) {
+	fresh(t)
+	severedChat(t,
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}`+"\n\n",
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"lo"}}]}`+"\n")
+	chatEventsSevered(t)
+}
+
 // A reply the loop guard cuts (cutLoop) while the client is mid-line ends
 // in the same joined event: what is appended after it must begin after a
 // blank line too.
@@ -130,13 +213,14 @@ func TestLoopCutMidLine(t *testing.T) {
 	}
 }
 
-// A whole stream goes through untouched, nothing added after its end.
+// A whole stream goes through untouched, nothing added after its end,
+// but for the model it names: the one the agent asked for (memberWriter).
 func TestPassthroughStreamWhole(t *testing.T) {
 	fresh(t)
 	f := &fake{reply: anthropicStart + anthropicText + anthropicStop}
 	setup(t, "anthropic", f)
 	code, body := postMessages(t, `{"model":"fake/m1","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || body != anthropicStart+anthropicText+anthropicStop {
+	if code != 200 || body != namedAs(anthropicStart+anthropicText+anthropicStop, "fake/m1") {
 		t.Fatalf("a whole stream was changed: %d %q", code, body)
 	}
 }
@@ -144,12 +228,57 @@ func TestPassthroughStreamWhole(t *testing.T) {
 // A Responses stream cut short fails as Codex reads a failed turn.
 func TestPassthroughResponsesEndsShort(t *testing.T) {
 	fresh(t)
-	f := &fake{reply: sse(`event: response.created`+"\n"+`data: {"type":"response.created","response":{"id":"r1","model":"m1"}}`,
-		`event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","delta":"hel"}`)}
+	f := &fake{reply: sse(`event: response.created`+"\n"+`data: {"type":"response.created","sequence_number":0,"response":{"id":"r1","model":"m1","created_at":1700000000}}`,
+		`event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","sequence_number":4,"delta":"hel"}`)}
 	setup(t, "responses", f)
 	code, body := post(t, "/v1/responses", `{"model":"fake/m1","stream":true,"input":"hi"}`)
 	if code != 200 || !strings.Contains(body, `"type":"response.failed"`) || !strings.Contains(body, "Fake:") {
 		t.Fatalf("a Responses stream cut short did not fail: %d %s", code, body)
+	}
+	// The failed turn's response is a whole Response, as a typed client reads
+	// it, and the event continues the stream's numbering: the last event the
+	// client got was numbered 4, so this is 5.
+	failed := ""
+	for _, line := range strings.Split(body, "\n") {
+		if d, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(d, "type").String() == "response.failed" {
+			failed = d
+		}
+	}
+	if failed == "" {
+		t.Fatalf("no response.failed data line: %s", body)
+	}
+	for _, field := range []string{"sequence_number", "response.id", "response.object", "response.created_at", "response.status", "response.model", "response.output", "response.error"} {
+		if !gjson.Get(failed, field).Exists() {
+			t.Errorf("response.failed lacks %s: %s", field, failed)
+		}
+	}
+	if got := gjson.Get(failed, "sequence_number").Int(); got != 5 {
+		t.Errorf("response.failed sequence_number = %d, want 5: %s", got, failed)
+	}
+	if got := gjson.Get(failed, "response.created_at").Int(); got != 1700000000 {
+		t.Errorf("response.failed created_at = %d, want the stream's 1700000000: %s", got, failed)
+	}
+}
+
+// The socket route synthesizes the reply headers' events for Codex alone: a
+// typed client on the socket reads codex.response.metadata or codex.rate_limits
+// as an unknown variant, as on the HTTP route.
+func TestSocketHeaderFramesOnlyForCodex(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-Models-Etag", `W/"9e0"`)
+	h.Set("x-codex-primary-used-percent", "3")
+	h.Set("x-codex-primary-window-minutes", "300")
+	h.Set("openai-model", "gpt-5.5")
+	w := &socketTurnWriter{h: h}
+	if got := w.headerFrames(); len(got) != 0 {
+		t.Fatalf("a client that isn't Codex was sent the backend's frames: %q", got)
+	}
+	w.codex = true
+	got := string(bytes.Join(w.headerFrames(), nil))
+	for _, want := range []string{"response.metadata", "codex.response.metadata", "codex.rate_limits"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Codex's own request lost %s: %s", want, got)
+		}
 	}
 }
 
@@ -163,8 +292,16 @@ func TestPassthroughResponsesBigLastEvent(t *testing.T) {
 	f := &fake{reply: reply}
 	setup(t, "responses", f)
 	code, body := post(t, "/v1/responses", `{"model":"fake/m1","stream":true,"input":"hi"}`)
-	if code != 200 || body != reply {
-		t.Fatalf("a whole stream with a big last event was changed: %d, %d bytes added", code, len(body)-len(reply))
+	// a stream held past keepHeldEvery (5s; 5.83s on macOS CI at
+	// 2d106b5c1) has its agent kept alive with a comment at a line's
+	// start, which is no change to the reply: only those are left out
+	kept := regexp.MustCompile(`(?m)^: keepalive\n`).ReplaceAllString(body, "")
+	if want := namedAs(reply, "fake/m1"); code != 200 || kept != want {
+		i := 0
+		for i < len(kept) && i < len(want) && kept[i] == want[i] {
+			i++
+		}
+		t.Fatalf("a whole stream with a big last event was changed: %d, %d bytes added; from byte %d it has %q where it should have %q", code, len(kept)-len(want), i, kept[i:min(len(kept), i+80)], want[i:min(len(want), i+80)])
 	}
 }
 

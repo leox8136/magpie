@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -46,6 +46,11 @@ type PageSpec struct {
 	// its own address to a browser on another computer, where the
 	// service's 127.0.0.1 is that computer's own.
 	Service *ServiceSpec
+	// KeepAlive keeps the page's frame while the reader is on another
+	// page, however long (magpie.page.keepAlive true; anything else is
+	// false, never a package that doesn't parse): a page that works when
+	// no one looks at it. Others are let go after a while hidden.
+	KeepAlive bool
 }
 
 // ServiceSpec is a page's local service: an HTTP server on 127.0.0.1 at
@@ -83,14 +88,14 @@ var ActionMenus = []string{"provider", "agent"}
 
 // actionID is what an action's id is: short, of lower-case letters,
 // digits and dashes, so the page can switch on it
-var actionID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+var actionID = lazyre.New(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 // maxActions is how many actions one plugin adds, at most.
 const maxActions = 8
 
 // PageReads are the reads a plugin's page can be granted, each in
 // magpie.permissions. None of them carries a secret.
-var PageReads = []string{"usage:summary", "providers:list"}
+var PageReads = []string{"usage:summary", "usage:day", "providers:list"}
 
 // PanelSlots are the places in magpie's own pages a plugin's panel can
 // go: under the Agents page's list, at the end of the Usage page, on
@@ -147,15 +152,16 @@ func Window(target string) (w *WindowSpec, only bool) {
 		return nil, false
 	}
 	type part struct {
-		Title    string          `json:"title"`
-		Titles   json.RawMessage `json:"titles"`
-		File     string          `json:"file"`
-		Icon     string          `json:"icon"`
-		Slot     string          `json:"slot"`
-		Replaces string          `json:"replaces"`
-		ID       string          `json:"id"`
-		Menu     string          `json:"menu"`
-		Service  json.RawMessage `json:"service"`
+		Title     string          `json:"title"`
+		Titles    json.RawMessage `json:"titles"`
+		File      string          `json:"file"`
+		Icon      string          `json:"icon"`
+		Slot      string          `json:"slot"`
+		Replaces  string          `json:"replaces"`
+		ID        string          `json:"id"`
+		Menu      string          `json:"menu"`
+		Service   json.RawMessage `json:"service"`
+		KeepAlive json.RawMessage `json:"keepAlive"`
 	}
 	var pkg struct {
 		Main    string          `json:"main"`
@@ -173,7 +179,7 @@ func Window(target string) (w *WindowSpec, only bool) {
 	w = &WindowSpec{}
 	if pg := pkg.Magpie.Page; pg != nil {
 		if file, ok := htmlInside(target, pg.File); ok {
-			p := &PageSpec{Title: strings.TrimSpace(pg.Title), Titles: titles(pg.Titles), File: file, Dir: filepath.Dir(file)}
+			p := &PageSpec{Title: strings.TrimSpace(pg.Title), Titles: titles(pg.Titles), File: file, Dir: filepath.Dir(file), KeepAlive: string(pg.KeepAlive) == "true"}
 			// the icon is served with the page, so it sits in the page's folder
 			if icon, ok := inside(target, pg.Icon); ok {
 				if rel, err := filepath.Rel(p.Dir, icon); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -360,8 +366,12 @@ func SetPageOptions(spec string, opts map[string]any) error {
 	if w, only := Window(t); w == nil || !only {
 		return SetOptions(spec, opts)
 	}
+	// under plugins.json's lock too, as SetOptions is: another magpie's
+	// change saved meanwhile stands (#4666)
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
+	defer listFileMu.Unlock()
 	l := Load()
 	i := indexOf(l, spec)
 	if i < 0 {

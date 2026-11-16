@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,10 +45,9 @@ func indexedStore(path string, b []byte, keys []Key) *authStore {
 	}
 	s := &authStore{path: path, digest: sha256.Sum256(b), keys: make(map[[32]byte]Key, len(keys)), byID: make(map[string]Key, len(keys))}
 	for _, k := range keys {
+		k = cloneKey(k)
 		hash := sha256.Sum256([]byte(k.Secret))
 		if _, exists := s.keys[hash]; !exists {
-			id := keyIdentity(k)
-			k.Limit, k.More, k.Models, k.Accounts, k.Concurrency = id.Limit, id.More, id.Models, id.Accounts, id.Concurrency
 			s.keys[hash] = k
 		}
 		if _, exists := s.byID[k.ID]; !exists {
@@ -125,4 +126,24 @@ func authenticationStore() (*authStore, error) {
 
 	authSnapshot.Store(s)
 	return s, nil
+}
+
+// Keep cached permissions private, including model-scoped limits and aliases.
+func cloneKey(k Key) Key {
+	if k.Limit != nil {
+		v := *k.Limit
+		v.Models = slices.Clone(v.Models)
+		k.Limit = &v
+	}
+	k.More = slices.Clone(k.More)
+	for i := range k.More {
+		k.More[i].Models = slices.Clone(k.More[i].Models)
+	}
+	k.Models, k.Accounts, k.MCP = slices.Clone(k.Models), slices.Clone(k.Accounts), slices.Clone(k.MCP)
+	k.Aliases = maps.Clone(k.Aliases)
+	if k.Concurrency != nil {
+		v := *k.Concurrency
+		k.Concurrency = &v
+	}
+	return k
 }

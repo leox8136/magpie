@@ -12,7 +12,7 @@ import (
 
 func TestAuthenticationReturnsOwnedRestrictions(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	k := Key{ID: "one", Secret: Prefix + "test", Limit: &Limit{Tokens: 100}, Models: []string{"vendor/model"}, More: []Limit{{Tokens: 200}}, Accounts: []string{"vendor/account"}}
+	k := Key{ID: "one", Secret: Prefix + "test", Limit: &Limit{Tokens: 100, Models: []string{"vendor/model"}}, Models: []string{"vendor/model"}, More: []Limit{{Tokens: 200, Models: []string{"vendor/model"}}}, Aliases: map[string]string{"alias": "vendor/model"}, MCP: []string{"tools/read"}, Accounts: []string{"vendor/account"}}
 	if err := Restore([]Key{k}); err != nil {
 		t.Fatal(err)
 	}
@@ -21,11 +21,15 @@ func TestAuthenticationReturnsOwnedRestrictions(t *testing.T) {
 		t.Fatal("key refused")
 	}
 	a.Limit.Tokens = 0
+	a.Limit.Models[0] = "*"
+	a.More[0].Models[0] = "*"
+	a.Aliases["alias"] = "vendor/other"
+	a.MCP[0] = "*"
 	a.Models[0] = "*"
 	a.More[0].Tokens = 0
 	a.Accounts[0] = "*"
 	b, ok := Authenticate(k.Secret)
-	if !ok || b.Limit.Tokens != 100 || b.Models[0] != "vendor/model" || b.More[0].Tokens != 200 || b.Accounts[0] != "vendor/account" {
+	if !ok || b.Limit.Tokens != 100 || b.Models[0] != "vendor/model" || b.More[0].Tokens != 200 || b.Accounts[0] != "vendor/account" || b.Limit.Models[0] != "vendor/model" || b.More[0].Models[0] != "vendor/model" || b.Aliases["alias"] != "vendor/model" || b.MCP[0] != "tools/read" {
 		t.Fatal("caller mutated cached permissions")
 	}
 }

@@ -78,15 +78,36 @@ func effortDiskEntries() []effortDiskEntry {
 func effortDiskRead(key string) (map[string][]sessions.ModelEffort, bool) {
 	for _, e := range effortDiskEntries() {
 		if e.Key == key {
+			internEffortNames(e.Sums)
 			return e.Sums, true
 		}
 	}
 	return nil, false
 }
 
+// internEffortNames makes the sums' model and effort names one string
+// each: the JSON gave every entry its own copy, and the sums are kept, a
+// few names over ~20k entries on a long Codex history (#2278).
+func internEffortNames(sums map[string][]sessions.ModelEffort) {
+	seen := map[string]string{}
+	one := func(s string) string {
+		if k, ok := seen[s]; ok {
+			return k
+		}
+		seen[s] = s
+		return s
+	}
+	for _, list := range sums {
+		for i := range list {
+			list[i].Model, list[i].Effort = one(list[i].Model), one(list[i].Effort)
+		}
+	}
+}
+
 // effortDiskWrite keeps sums under key, in place of the entry of the same
 // since, through a file renamed over the last.
 func effortDiskWrite(key string, cut, since time.Time, sums map[string][]sessions.ModelEffort) error {
+	saveAsks() // the asks its rows were made of first (catalogBase)
 	all := []effortDiskEntry{{Key: key, Cut: cut, Since: since, Sums: sums}}
 	for _, o := range effortDiskEntries() {
 		if o.Key != key && !o.Since.Equal(since) && len(all) < effortDiskPeriods {
@@ -144,7 +165,8 @@ func effortSplit(sums effortSums, p Period, now time.Time, gateways, chunks, oth
 		if !named {
 			return false
 		}
-		key = fmt.Sprintf("%x", sha256.Sum256([]byte("effort-v1\x00"+key)))
+		settledKey := key
+		key = effortKeyOf(Filter{}, settledKey)
 		switch {
 		case same(old) && old.key == key:
 			fresh := *old
@@ -155,7 +177,7 @@ func effortSplit(sums effortSums, p Period, now time.Time, gateways, chunks, oth
 				old, kept = &effortOld{root: disk.root, cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, sums: s}, true
 			} else if s, found := effortAdvance(disk, cut, since, until, identities, sets, key); found {
 				old, kept = &effortOld{root: disk.root, cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, sums: s}, true
-			} else if s, found := effortCold(cut, since, identities, sets, key); found {
+			} else if s, found := effortCold(cut, since, until, identities, sets, key, newCellPass(p, Filter{}, now, true), settledKey); found {
 				old, kept = &effortOld{root: disk.root, cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, sums: s}, true
 			}
 		}
@@ -191,16 +213,31 @@ func effortSplit(sums effortSums, p Period, now time.Time, gateways, chunks, oth
 }
 
 // effortCold is the effort from since to cut, of a pairing a few days
-// at a time (coldSpans), written under key; or false.
-func effortCold(cut, since time.Time, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key string) (map[string][]sessions.ModelEffort, bool) {
+// at a time (coldSpans), written under key; or false. The cells before
+// cut of the period's unfiltered page, read through pass, are counted of
+// the same pairing and kept too, when the file doesn't have them: the
+// warm-up's page of All paired the whole history again after (pageCold).
+func effortCold(cut, since, until time.Time, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key string, pass *cellPass, settledKey string) (map[string][]sessions.ModelEffort, bool) {
 	part := effortSums{}
+	pageKey := pageKeyOf(until, pass, settledKey)
+	var cells *chunkPart
+	if _, _, found := pageDiskRead(pageKey); !found {
+		cells = &chunkPart{}
+	}
 	if !coldSpans(since, cut, sets, func(from, to time.Time, span [3][]*rowChunk) {
-		pairRowsIn(from, to, span[0], span[1], span[2], identities).visitActors(part.add)
+		ps := pairRowsIn(from, to, span[0], span[1], span[2], identities)
+		ps.visitActors(part.add)
+		if cells != nil {
+			cells = addCells(cells, ps.cellsBefore(pass, to))
+		}
 	}) {
 		return nil, false
 	}
 	sums := part.values()
 	_ = effortDiskWrite(key, cut, since, sums)
+	if cells != nil {
+		_ = pageDiskWrite(pageKey, cut, since, cells)
+	}
 	return sums, true
 }
 

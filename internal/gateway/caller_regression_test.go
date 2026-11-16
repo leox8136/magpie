@@ -35,7 +35,11 @@ func TestLoopbackRemainsPermissive(t *testing.T) {
 				r.Header.Set("Authorization", "Bearer "+token)
 				w := httptest.NewRecorder()
 				lanGuard(New().Handler()).ServeHTTP(w, r)
-				if w.Code != 200 {
+				want := http.StatusOK
+				if strings.HasPrefix(token, access.Prefix) {
+					want = http.StatusUnauthorized
+				}
+				if w.Code != want {
 					t.Fatalf("shared=%v %s %q: %d", shared, addr, token, w.Code)
 				}
 			}

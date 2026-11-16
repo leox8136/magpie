@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -77,6 +78,11 @@ func webCmd(args []string) error {
 	// version manager put on PATH only in the shell's profile, as the app's
 	// does: a service or autostart has none of it (#3803)
 	proc.UserPath()
+	// a container's `magpie web` (the Docker docs' command) is its PID 1
+	// as `magpie serve` is, and is left the processes its children leave
+	// behind: a plugin's backend whose host ended stayed <defunct>, and
+	// the plugin took it for still running (swang20201 on X)
+	proc.KeepReaping(context.Background())
 	w, err := gui.StartWeb(addr, version)
 	if err != nil {
 		return err
@@ -126,6 +132,9 @@ func answers(addr string) bool {
 // printWeb prints where a started page is, and what its link carries.
 func printWeb(w *gui.Web) {
 	fmt.Println(green.Render("●"), "magpie web on", bold.Render(w.Link))
+	if w.BoxLink != "" {
+		fmt.Println(muted.Render("  the LazyCat box's administrators, signed in to the box, open"), w.BoxLink, muted.Render("without the key"))
+	}
 	if l := tlsLine(); l != "" {
 		fmt.Println(l)
 	}
@@ -137,6 +146,9 @@ func printWeb(w *gui.Web) {
 		}
 		if gateway.ContainerAddrs() {
 			fmt.Println(muted.Render("  " + containerNote))
+		}
+		if l := containerLine(); l != "" {
+			fmt.Println(l)
 		}
 		fmt.Println(amber.Render("!"), lanWarning())
 	} else if l := proxyLink(key); l != "" {
@@ -234,6 +246,7 @@ func serveCmd(args []string) error {
 		}
 	}
 	proc.UserPath() // as magpie web's (#3803)
+	proc.KeepReaping(context.Background())
 	if web == "" {
 		return serve()
 	}

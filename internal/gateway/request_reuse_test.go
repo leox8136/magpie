@@ -225,3 +225,40 @@ func BenchmarkBudgetRequestBody(b *testing.B) {
 		}
 	}
 }
+
+func TestTextRepairRespectsAdmission(t *testing.T) {
+	wire := append([]byte(`{"input":"`), bytes.Repeat([]byte{0xff}, 1<<20)...)
+	wire = append(wire, []byte(`"}`)...)
+	for _, tc := range []struct {
+		name        string
+		limit, busy int64
+		status      int
+	}{
+		{"limit", 2 << 20, 0, 413},
+		{"occupied", 8 << 20, 2 << 20, 503},
+		{"available", 8 << 20, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := bodyRoom
+			bodyRoom = roomOf(4 << 20)
+			defer func() { bodyRoom = old }()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			busy, end := context.WithCancel(context.Background())
+			defer end()
+			if tc.busy > 0 {
+				if err := bodyRoom.take(busy, tc.busy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := httptest.NewRequest("POST", "/v1/responses", bytes.NewReader(wire)).WithContext(ctx)
+			body, status, err := readBoundedRequestBody(httptest.NewRecorder(), r, requestLimits{body: tc.limit})
+			if status != tc.status || (err != nil) != (tc.status != 0) {
+				t.Fatalf("status %d, error %v", status, err)
+			}
+			if status == 0 && !bytes.Equal(body, textBody(r.Header, wire)) {
+				t.Fatal("repair changed normalized body")
+			}
+		})
+	}
+}

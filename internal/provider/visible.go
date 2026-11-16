@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/settings"
@@ -64,7 +65,31 @@ func described() bool { return Described != nil && Described() }
 // (none when its lists aren't narrowed): its visibility's, less the models
 // taken out of its lists one by one (HiddenModels), or, when it is shown
 // only the models picked for it, those alone (PickedModels).
+//
+// It is kept across requests with the catalog (keptOf): a window poll
+// asks it for every agent, and building each again from the whole
+// catalog was ~140 MB of what twenty polls allocated. Each caller gets
+// its own copy of the lists.
 func CatalogFor(agent string) (shown, hidden []Entry) {
+	c := catalogKept(agent)
+	return slices.Clone(c.shown), slices.Clone(c.hidden)
+}
+
+// catalogKept is CatalogFor's lists as kept, only for reading.
+func catalogKept(agent string) catalogLists {
+	return keptOf("catalog-for\x00"+agent, func() catalogLists {
+		catalogsBuilt.Add(1)
+		s, h := catalogFor(agent)
+		return catalogLists{slices.Clip(s), slices.Clip(h)}
+	})
+}
+
+type catalogLists struct{ shown, hidden []Entry }
+
+// catalogsBuilt counts the lists CatalogFor built, for a test.
+var catalogsBuilt atomic.Int64
+
+func catalogFor(agent string) (shown, hidden []Entry) {
 	listed, hidden := ListedFor(agent)
 	off := ModelOff(agent)
 	for _, e := range listed {
@@ -74,6 +99,8 @@ func CatalogFor(agent string) (shown, hidden []Entry) {
 			shown = append(shown, e)
 		}
 	}
+	// the windows the user set for this agent alone (settings.AgentContexts)
+	shown = withAgentWindows(heldSettings(), agent, shown)
 	return shown, hidden
 }
 
@@ -237,6 +264,55 @@ func sortedIDs(ids []string) []string {
 	return keep
 }
 
+// Widen lets agent's visibility give it these entries, of those it keeps
+// now (whysugarsweet on X: Claude Desktop narrowed to five providers, set
+// from the terminal, never listed OpenCode Go added later, and the Agents
+// page's list had no way to it): each one's provider, or its group, is
+// added to the names the agent is narrowed to, so the provider's other
+// models are listed too, for its list to show or not. When nothing is
+// kept after, the agent is narrowed no more. An id not kept is passed by.
+func Widen(agent string, ids []string) error {
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	if agent == "" {
+		return errors.New("no agent")
+	}
+	names, narrowed := VisibleTo(agent)
+	if !narrowed || len(ids) == 0 {
+		return nil
+	}
+	_, kept := ListedFor(agent)
+	added := false
+	for _, e := range kept {
+		if !slices.Contains(ids, e.ID) {
+			continue
+		}
+		n := e.Provider.ID
+		if e.Group != "" {
+			n = e.Group
+		}
+		if !slices.ContainsFunc(names, func(v string) bool { return strings.EqualFold(v, n) }) {
+			names, added = append(names, n), true
+		}
+	}
+	if !added {
+		return nil
+	}
+	s := settings.Load()
+	if slices.ContainsFunc(kept, func(e Entry) bool { return !Shows(names, e) }) {
+		if s.Visible == nil {
+			s.Visible = map[string][]string{}
+		}
+		s.Visible[agent] = names
+	} else {
+		delete(s.Visible, agent)
+	}
+	if err := settings.Save(s); err != nil {
+		return err
+	}
+	catalog.Touched()
+	return nil
+}
+
 // SetHiddenModels takes these entries out of agent's lists, and puts back
 // every other; none shows it every model its visibility gives it. The
 // agents that keep the models in files of their own are told.
@@ -249,6 +325,22 @@ func SetHiddenModels(agent string, ids []string) error {
 	for _, id := range ids {
 		if id = strings.TrimSpace(id); id != "" && !slices.Contains(keep, id) {
 			keep = append(keep, id)
+		}
+	}
+	// a model taken out that its provider's list lacks now (ZCode's
+	// -Trial entries are listed from 23:00 only) isn't in the list the
+	// editor sent, so it stays taken out for when it is listed again, as
+	// SetPickedModels keeps a pick of it
+	if was := HiddenModels(agent); len(was) > 0 {
+		listed, _ := ListedFor(agent)
+		now := map[string]bool{}
+		for _, e := range listed {
+			now[e.ID] = true
+		}
+		for id := range was {
+			if !now[id] && !slices.Contains(keep, id) {
+				keep = append(keep, id)
+			}
 		}
 	}
 	slices.Sort(keep)
@@ -294,7 +386,14 @@ func SetOwnModelsHidden(agent string, on bool) error {
 	} else {
 		s.OwnModelsHidden = slices.DeleteFunc(s.OwnModelsHidden, func(a string) bool { return a == agent })
 	}
-	return settings.Save(s)
+	if err := settings.Save(s); err != nil {
+		return err
+	}
+	// an agent's own config says the switch too (Claude Code's modelPicker
+	// replaceBuiltInOptions, #4548), so it is written again now, as a
+	// hidden model's change is
+	catalog.Touched()
+	return nil
 }
 
 // Families are the families providers and groups are tagged with, sorted.
@@ -308,7 +407,7 @@ func Families() []string {
 	for _, p := range All() {
 		add(p.Family)
 	}
-	for _, g := range Groups() {
+	for _, g := range sharedGroups() {
 		add(g.Family)
 	}
 	slices.Sort(out)

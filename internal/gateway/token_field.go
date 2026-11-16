@@ -72,7 +72,7 @@ func (s *Server) retryTokenField(ctx context.Context, p provider.Provider, to pr
 	}
 	sent := deepseekTokenField(p, to, body)
 	conv := provider.Conversation{Session: cmp.Or(sessionOf(in), conversationID(in, sent)), Subagent: subOf(in)}
-	if p.AsksThread() {
+	if p.AsksThread(ctx) {
 		conv.Thread = threadOf(in, sent)
 	}
 	sent = p.WithExtraBody(sent, conv)

@@ -182,7 +182,7 @@ func t3App(home string) bool {
 func t3InstanceJSON(path, gw string) map[string]any {
 	mark := claude1MFor("t3code")
 	models := []map[string]any{}
-	for _, m := range magpieModels("t3code") {
+	for _, m := range sharedModels("t3code") {
 		// Claude Code reads a dotted Claude version as Claude Opus 4
 		e := map[string]any{"slug": provider.ClaudeSpelled(mark(m.ID)), "name": m.Name}
 		if c := t3Capabilities(m.ID, m.Efforts); c != nil {
@@ -206,12 +206,16 @@ func t3InstanceJSON(path, gw string) map[string]any {
 		{"name": "ANTHROPIC_BASE_URL", "value": gw, "sensitive": false},
 		{"name": "ANTHROPIC_AUTH_TOKEN", "value": keyAt(gw), "sensitive": false},
 	}
-	// auto mode's review off while no model it lists is one Anthropic
-	// reviews, as for Claude Code itself (claudeReviewEnv); a value in the
+	// auto mode's review off unless every model it lists is one whose
+	// review comes back, as for Claude Code itself (claudeReviewEnv); a value in the
 	// user's ~/.claude settings comes after it
 	if !claudeReviewed([]string{"t3code"}) {
 		environment = append(environment, map[string]any{"name": claudeReviewEnv, "value": "0", "sensitive": false})
 	}
+	// tool search on, as for Claude Code itself (claudeSearchEnv): the
+	// Claude Code T3 runs may be one from before 2.1.304, which sends every
+	// MCP tool's definition on each request behind magpie
+	environment = append(environment, map[string]any{"name": claudeSearchEnv, "value": "true", "sensitive": false})
 	return map[string]any{
 		"driver": "claudeAgent", "displayName": "magpie", "enabled": true,
 		"environment": environment,
@@ -220,7 +224,8 @@ func t3InstanceJSON(path, gw string) map[string]any {
 }
 
 // t3Env is the environment variables of magpie's instance that magpie
-// sets: the gateway's address and key, and auto mode's review.
+// sets: the gateway's address and key, and auto mode's review. Tool search
+// (claudeSearchEnv) is magpie's only until the user gives it a value there.
 var t3Env = []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", claudeReviewEnv}
 
 // t3EnvOf is the value of the environment variable named k on magpie's
@@ -275,6 +280,9 @@ func t3Merged(path, gw string) any {
 	if json.Unmarshal(have["environment"], &theirs) == nil {
 		env := want["environment"].([]map[string]any)
 		for _, v := range theirs {
+			if n, _ := v["name"].(string); n == claudeSearchEnv {
+				env = slices.DeleteFunc(env, func(m map[string]any) bool { return m["name"] == claudeSearchEnv })
+			}
 			// a provider switch would take magpie's instance past the
 			// gateway (claudeClouds), so it doesn't stay on magpie's
 			if n, _ := v["name"].(string); n != "" && !slices.Contains(t3Env, n) && !slices.Contains(agentenv.ClaudeProviders, n) {
@@ -508,7 +516,7 @@ func t3CodexBaseOf(args string) string {
 func t3Stashed(key string) bool {
 	stashMu.Lock()
 	defer stashMu.Unlock()
-	return stashLoad()[key] != ""
+	return stashShared()[key] != ""
 }
 
 // t3Tokens is T3 Code's tokenizeCliArgs (packages/shared/src/cliArgs.ts),

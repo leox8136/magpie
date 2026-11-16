@@ -2,14 +2,15 @@ package gateway
 
 import (
 	"context"
-	"github.com/yetone/magpie/internal/access"
-	"github.com/yetone/magpie/internal/provider"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 func TestIssuedKeysShareParentConcurrency(t *testing.T) {
@@ -23,6 +24,10 @@ func TestIssuedKeysShareParentConcurrency(t *testing.T) {
 	}
 	child, err := access.IssueKey(access.Issue{Name: "child", TTL: time.Hour, Issuer: keys[0].ID})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// A native child cap must compose with its issuer's bounded policy.
+	if _, err := access.Update("concurrency-key", access.Change{Key: child.ID, MaxConcurrency: 1}); err != nil {
 		t.Fatal(err)
 	}
 	entered, finish := make(chan struct{}), make(chan struct{})

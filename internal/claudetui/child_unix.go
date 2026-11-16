@@ -29,9 +29,9 @@ func (s *shim) start(path string, args []string) error {
 		return err
 	}
 	// wide, so a line of Claude Code's screen is a line
-	_ = unix.IoctlSetWinsize(int(tty.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 50, Col: 200})
+	_ = unix.IoctlSetWinsize(int(tty.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: screenRows, Col: screenCols})
 	cmd := proc.Command(path, args...)
-	cmd.Env = childEnv()
+	cmd.Env = childEnv(s.env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 	// its own session, the terminal its controlling one: the shim ending
 	// closes the terminal, and Claude Code is hung up on with it
@@ -44,9 +44,7 @@ func (s *shim) start(path string, args []string) error {
 	tty.Close()
 	s.pty, s.cmd = m, cmd
 	go func() {
-		err := cmd.Wait()
-		s.exit = err
-		close(s.exited)
+		s.ended(cmd.Wait(), false)
 	}()
 	go s.read()
 	return nil
@@ -70,9 +68,5 @@ func (s *shim) stop() {
 	}
 }
 
-// printMode becomes Claude Code at path, run with the -p arguments pargs:
-// the same process, so the bridge's input, output and process tree go on
-// as they were.
-func printMode(path string, pargs []string) error {
-	return unix.Exec(path, append([]string{path}, pargs...), os.Environ())
-}
+// imagePadOS: a terminal here passes the bracketed-paste marks (imagePad).
+const imagePadOS = 0

@@ -1,13 +1,13 @@
 package gui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +15,8 @@ import (
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/ghtoken"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
@@ -36,6 +38,11 @@ type pluginSubJSON struct {
 	SignedIn bool            `json:"signedIn"`
 	Single   bool            `json:"single,omitempty"`
 	Models   int             `json:"models"`
+	// Importable says its accounts can be brought in from a file
+	// (auth.import); ImportFrom(s) is which file, as the plugin says it
+	Importable  bool              `json:"importable,omitempty"`
+	ImportFrom  string            `json:"importFrom,omitempty"`
+	ImportFroms map[string]string `json:"importFroms,omitempty"`
 	// Options are the switches the plugin declares (auth.options, #2038),
 	// each with where it stands now
 	Options []pluginOptionJSON `json:"options,omitempty"`
@@ -49,7 +56,7 @@ type pluginOptionJSON struct {
 }
 
 // pluginOptionKey is the key an option may have, as the host checks it.
-var pluginOptionKey = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
+var pluginOptionKey = lazyre.New(`^[a-z0-9_-]{1,40}$`)
 
 // pluginIcon is the vendor's icon: the one the plugin gives its provider,
 // else the one the plugin market gives the plugin or its provider, else
@@ -86,6 +93,7 @@ func pluginSubs() []pluginSubJSON {
 		out = append(out, pluginSubJSON{
 			ID: provider.PluginID(pp.ID), PID: pp.ID, Name: pp.Name, Icon: pluginIcon(pp), Spec: pp.Spec,
 			Methods: pp.Methods, SignedIn: pp.SignedIn, Single: pp.Single, Models: len(pp.Models), Options: opts,
+			Importable: pp.Importable, ImportFrom: pp.ImportFrom, ImportFroms: pp.ImportFroms,
 		})
 	}
 	return out
@@ -170,6 +178,9 @@ type pluginEntryJSON struct {
 	// offers every agent under MCP's name: with their descriptions while
 	// the host runs, by name alone from what it noted last when it doesn't
 	Tools []pluginToolJSON `json:"tools,omitempty"`
+	// ToolsServer is the Library's server of those tools, whose agents
+	// the row turns them off and on for (chengming0v0 on Discord)
+	ToolsServer *library.PluginServer `json:"toolsServer,omitempty"`
 }
 
 // pluginToolJSON is one tool a plugin gives, as its row lists it.
@@ -225,6 +236,10 @@ type pluginsJSON struct {
 	// Registry is the npm registry plugins are installed from and npm's
 	// answers asked of, and where it came from (plugin.Registry)
 	Registry plugin.RegistryInUse `json:"registry"`
+	// Leftovers are plugins/'s dependencies no plugin is installed as (a
+	// failed install's, from before magpie took them out), each with a
+	// Remove: Bun installs every one again at every install
+	Leftovers []plugin.Leftover `json:"leftovers"`
 }
 
 // registryJSON is plugin.Registry with its file's path as the page shows it.
@@ -237,7 +252,10 @@ func registryJSON() plugin.RegistryInUse {
 }
 
 func pluginsState(ctx context.Context, w Windows) pluginsJSON {
-	s := pluginsJSON{Plugins: []pluginEntryJSON{}, Bun: plugin.HasBun(), BunVer: plugin.BunInUse(), Movable: provider.MoveCandidates(), Picker: w != nil && !isWeb(w), Mirror: settings.Load().ChinaMirror, Registry: registryJSON()}
+	s := pluginsJSON{Plugins: []pluginEntryJSON{}, Bun: plugin.HasBun(), BunVer: plugin.BunInUse(), Movable: provider.MoveCandidates(), Picker: w != nil && !isWeb(w), Mirror: settings.Shared().ChinaMirror, Registry: registryJSON(), Leftovers: plugin.Leftovers()}
+	if s.Leftovers == nil {
+		s.Leftovers = []plugin.Leftover{}
+	}
 	l := plugin.Load()
 	errs := map[string]string{}
 	names := map[string][]string{}
@@ -271,6 +289,10 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		}
 	}
 	toolNames := gateway.ToolNames(tools)
+	var servers map[string]library.PluginServer
+	if len(tools) > 0 {
+		servers = library.PluginServers()
+	}
 	// each plugin's subscriptions, by the names it gave last (plugin.Cached,
 	// which holds them without starting the host or asking anyone, and asks
 	// the plugins again in the background when a sign-in or the plugins
@@ -331,9 +353,11 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		if file, only := plugin.Middleware(plugin.Target(e.Spec)); file != "" {
 			j.IsMiddleware, j.MiddlewareOnly = true, only
 		}
-		if j.IsMiddleware || j.IsGateway {
-			j.OptionsExample = plugin.OptionsExample(plugin.Target(e.Spec))
-		}
+		// every plugin's, a provider plugin's too (Devin's keepalive,
+		// plugins#592): its row offers the same options editor. Not only
+		// one whose providers are known, as those are named in the
+		// background and the button would come and go with them
+		j.OptionsExample = plugin.OptionsExample(plugin.Target(e.Spec))
 		if file, _ := plugin.Agent(plugin.Target(e.Spec)); file != "" {
 			j.IsAgent = true
 			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
@@ -373,6 +397,9 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			}
 			for _, x := range pt.Tools {
 				j.Tools = append(j.Tools, pluginToolJSON{Name: x.Name, Description: x.Description, MCP: toolNames[e.Spec][x.Name]})
+			}
+			if sv, ok := servers[plugin.Name(e.Spec)]; ok && len(j.Tools) > 0 {
+				j.ToolsServer = &sv
 			}
 		}
 		j.Moved = provider.MovedOnto(e.Spec)
@@ -464,7 +491,9 @@ func pluginAgents(ctx context.Context) []string {
 		have[plugin.Name(e.Spec)] = true
 	}
 	out := []string{}
-	for _, l := range plugin.Market(ctx) {
+	// the community's alone, as Discover's Agents: an author's own is
+	// found by a search
+	for _, l := range plugin.Community(plugin.Market(ctx)) {
 		if l.Kind == "agent" && !have[l.Package] {
 			out = append(out, l.Name)
 		}
@@ -548,8 +577,13 @@ func pluginMarketState(ctx context.Context, w Windows) pluginMarketJSON {
 	info := plugin.Info(ctx, names)
 	m := pluginMarketJSON{Listings: []pluginListingJSON{}, State: st}
 	for _, l := range ls {
-		n := info[l.Package]
-		m.Listings = append(m.Listings, pluginListingJSON{Listing: l, NPM: &n})
+		j := pluginListingJSON{Listing: l}
+		// npm not answered for (or the dist branch unread) is unknown:
+		// no npm, not an empty one that reads as Coming soon
+		if n, ok := info[l.Package]; ok {
+			j.NPM = &n
+		}
+		m.Listings = append(m.Listings, j)
 	}
 	listingIcons(m.Listings, 3*time.Second)
 	for i, e := range m.State.Plugins {
@@ -567,9 +601,11 @@ var (
 	removePlugin  = provider.RemovePlugin
 	updatePlugins = plugin.Update
 	upgradePlugin = plugin.Upgrade
+	dropLeftover  = plugin.RemoveLeftover
 )
 
 func pluginRoutes(mux *http.ServeMux, w Windows) {
+	pluginCountRoutes(mux)
 	// the updates waiting for the reader, which put a dot on Plugins
 	mux.HandleFunc("GET /api/plugins/updates", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, plugin.PendingUpdates())
@@ -662,7 +698,7 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		writeJSON(rw, map[string]any{"hits": hits})
 	})
 	mux.HandleFunc("GET /api/plugins/page", func(rw http.ResponseWriter, r *http.Request) {
-		p, err := plugin.Readme(r.Context(), r.URL.Query().Get("name"))
+		p, err := plugin.ReadmeIn(r.Context(), r.URL.Query().Get("name"), r.URL.Query().Get("lang"))
 		if err != nil {
 			fail(rw, err)
 			return
@@ -755,6 +791,8 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			err = plugin.SetOptions(in.Spec, in.Options)
 		case "prefer":
 			err = plugin.Prefer(in.Spec, in.Provider)
+		case "leftover":
+			err = dropLeftover(ctx, in.Spec)
 		default:
 			http.NotFound(rw, r)
 			return
@@ -847,7 +885,7 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, openSignIn(w, st))
+		writeJSON(rw, openSignIn(w, st, false))
 	})
 }
 
@@ -889,6 +927,13 @@ type pluginAgentJSON struct {
 	Name  string `json:"name,omitempty"`
 	Icon  string `json:"icon,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Missing is an agent magpie doesn't find on this computer, so Agents
+	// has no row for it (zzZ: Kimi's plugin installed and no Kimi there);
+	// Looks is where it looks, and Notice the plugin's own word on what
+	// the agent needs first
+	Missing bool   `json:"missing,omitempty"`
+	Looks   string `json:"looks,omitempty"`
+	Notice  string `json:"notice,omitempty"`
 }
 
 func pluginAgentOf(spec string, errs map[string]string) *pluginAgentJSON {
@@ -896,9 +941,18 @@ func pluginAgentOf(spec string, errs map[string]string) *pluginAgentJSON {
 		return &pluginAgentJSON{Error: err}
 	}
 	for _, a := range agent.All() {
-		if a.Plugin == spec {
-			return &pluginAgentJSON{ID: a.ID, Name: a.Name, Icon: a.Icon}
+		if a.Plugin != spec {
+			continue
 		}
+		j := &pluginAgentJSON{ID: a.ID, Name: a.Name, Icon: a.Icon}
+		if !a.Detected() {
+			j.Missing = true
+			j.Looks = tilde(cmp.Or(a.Dir, a.Path))
+			if a.Notice != nil {
+				j.Notice = a.Notice()
+			}
+		}
+		return j
 	}
 	return nil
 }

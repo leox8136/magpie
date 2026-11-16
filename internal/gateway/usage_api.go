@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 	"github.com/yetone/magpie/internal/usageapi"
 )
 
@@ -27,7 +29,7 @@ const usageRefused = "magpie's usage is told to another machine only when magpie
 // heldKey: the request's gateway key is held to a budget, concurrency, models or
 // accounts, and so sees only its own usage.
 func heldKey(who access.Identity) bool {
-	return who.KeyID != "" && (who.Limited() || who.Concurrency != nil || who.Issuer != nil || len(who.Models) > 0 || len(who.Accounts) > 0)
+	return who.KeyID != "" && (who.Limited() || who.Concurrency != nil || who.MaxConcurrency > 0 || who.Issuer != nil || len(who.Models) > 0 || len(who.Accounts) > 0)
 }
 
 // heldRefused is what a held key is told where this magpie's own accounts
@@ -36,6 +38,12 @@ func heldKey(who access.Identity) bool {
 // budget saw every account's card, email and balance on their Remote
 // magpie's Usage page). The key's own limit stays at /v1/magpie/limit.
 const heldRefused = "this gateway key is held to a budget, concurrency, models or accounts, so it is told nothing of this magpie's accounts: GET /v1/magpie/limit tells it its own limit"
+
+// heldQuotasOff is what a held key whose owner hasn't turned its quotas on
+// is told by the quotas and the status line (scopeQuotas): it names the
+// switch that tells it those of what it may use (#2216), as steven_4422
+// read the bare refusal as "a held key gets no status line".
+const heldQuotasOff = "this gateway key is held to a budget, models or accounts, so it is told nothing of this magpie's accounts until its owner turns on Quotas for it (Gateway → Gateway keys, or magpie gateway-key quotas <id> on); it is then told the accounts it may use of each provider whose every model it may use. GET /v1/magpie/limit tells it its own limit and what holds it"
 
 // refuseHeld answers a held key 403 with msg, marked with
 // provider.KeyHeldCode so another magpie shows the key's own card alone
@@ -73,10 +81,43 @@ func (s *Server) usageRequests(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	f := usageapi.FilterOf(q)
 	who := access.Caller(r.Context())
+	if _, ok := q["cursor"]; ok {
+		s.usageFeed(w, r, q.Get("cursor"), f, limit, who)
+		return
+	}
 	if !heldKey(who) {
-		writeJSON(w, 200, usageapi.LedgerPage(usageapi.PeriodOf(q.Get("period")), f, offset, limit))
+		writeJSON(w, 200, withoutClientIPs(usageapi.LedgerPage(usageapi.PeriodOf(q.Get("period")), f, offset, limit)))
 		return
 	}
 	f.CallerKey = who.KeyID
-	writeJSON(w, 200, usageapi.OwnPage(usageapi.LedgerPage(usageapi.PeriodOf(q.Get("period")), f, offset, limit), who.KeyID))
+	writeJSON(w, 200, withoutClientIPs(usageapi.OwnPage(usageapi.LedgerPage(usageapi.PeriodOf(q.Get("period")), f, offset, limit), who.KeyID)))
+}
+
+// usageFeed answers ?cursor=: the requests as changes after a cursor (#6060,
+// rdsaltbo on X), "start" to read them all, "now" for the cursor of this
+// moment. A held key is told its own calls and the ids of its own that went.
+func (s *Server) usageFeed(w http.ResponseWriter, r *http.Request, cursor string, f usage.Filter, limit int, who access.Identity) {
+	key := ""
+	if heldKey(who) {
+		key = who.KeyID
+		f.CallerKey = key
+	}
+	out, err := usageapi.Feed(cursor, f, limit, key)
+	if err != nil {
+		var fe *usage.FeedError
+		if errors.As(err, &fe) {
+			status := http.StatusBadRequest
+			if fe.Code != "cursor_invalid" && fe.Code != "cursor_filter_changed" {
+				status = http.StatusGone // expired, or of another feed: read again
+			}
+			writeJSON(w, status, map[string]any{"error": map[string]any{"message": fe.Message, "type": "invalid_request_error", "code": fe.Code}})
+			return
+		}
+		writeError(w, provider.Chat, http.StatusInternalServerError, "magpie's usage feed could not be kept: "+err.Error())
+		return
+	}
+	for i := range out.Rows {
+		out.Rows[i].ClientIP = ""
+	}
+	writeJSON(w, 200, out)
 }

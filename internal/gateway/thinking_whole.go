@@ -13,6 +13,7 @@ import (
 type wholeContent struct {
 	signatures     bool
 	numbers        bool
+	toolIDs        *toolUseIDs
 	depth          int
 	quoted, escape bool
 	key            []byte
@@ -89,7 +90,7 @@ func (s *wholeContent) write(b []byte) []byte {
 			if s.active && !s.direct && s.depth == s.array+1 {
 				typ := gjson.GetBytes(s.block, "type")
 				sig := gjson.GetBytes(s.block, "signature")
-				pass := !(s.signatures && typ.Str == "thinking" && sig.Type != gjson.String) && !(s.numbers && typ.Str == "tool_use")
+				pass := !(s.signatures && typ.Str == "thinking" && sig.Type != gjson.String) && !((s.numbers || s.toolIDs != nil) && typ.Str == "tool_use")
 				if typ.Type == gjson.String && pass {
 					out = append(out, s.block...)
 					s.block = nil
@@ -106,11 +107,13 @@ func (s *wholeContent) write(b []byte) []byte {
 					} else if s.signatures {
 						fixed, ok = unsignedThinking(s.block)
 					}
-					if ok {
-						out = append(out, fixed...)
-					} else {
-						out = append(out, s.block...)
+					if !ok {
+						fixed = s.block
 					}
+					if s.toolIDs != nil {
+						fixed = s.toolIDs.block(fixed)
+					}
+					out = append(out, fixed...)
 					s.block = nil
 				}
 				s.active = false

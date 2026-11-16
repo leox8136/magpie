@@ -11,7 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 )
 
-func gatewayKeyConcurrency(out io.Writer, args []string) error {
+func gatewayKeyBoundedConcurrency(out io.Writer, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: magpie gateway-key concurrency <id> [off | --max N [--queue N] [--wait seconds]]")
 	}
@@ -70,7 +70,7 @@ func gatewayKeyConcurrency(out io.Writer, args []string) error {
 	if _, err := access.Update("concurrency-key", access.Change{Key: id, Concurrency: p}); err != nil {
 		return err
 	}
-	return gatewayKeyConcurrency(out, []string{id})
+	return gatewayKeyBoundedConcurrency(out, []string{id})
 }
 
 func gatewayAccounting(out io.Writer, base string, args []string) error {

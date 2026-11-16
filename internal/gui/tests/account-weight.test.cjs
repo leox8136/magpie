@@ -84,11 +84,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // Smart: no weights shown
       assert.equal(await chip("max@example.com").isVisible(), false, `${at}: a weight under Smart`);
+      // Routing is under Advanced
+      { const adv = page.locator(".editor details.advanced"); await adv.waitFor({ state: "attached" }); if (!(await adv.evaluate((d) => d.open))) await adv.locator(":scope > summary").click(); }
       const by = page.locator(".editor").getByRole("button", { name: await say(page, lang, "By weight"), exact: true });
       await by.scrollIntoViewIfNeeded();
-      const sc = await scrolled();
+      // the weights it shows sit above it, in the accounts, so the editor
+      // holds it where it was clicked rather than keep its scroll
+      const top = () => by.evaluate((b) => Math.round(b.getBoundingClientRect().top));
+      const was = await top();
       await by.click();
-      assert.equal(await scrolled(), sc, `${at}: a click scrolled`);
+      await chip("max@example.com").waitFor();
+      assert(Math.abs((await top()) - was) <= 1, `${at}: By weight moved from ${was} to ${await top()}`);
       // the routing's hint names accounts too
       await page.locator(".editor .hint", { hasText: (await say(page, lang, "Requests spread over the keys or accounts by the weight set beside each: one weighing 3 takes three requests for every one weighing 1 takes, evenly over a few requests. One that fails is passed over while it rests, and the others share its requests; a conversation stays with it as Stays says.")).slice(0, 20) }).first().waitFor();
       assert.equal((await chip("max@example.com").textContent()).trim(), await say(page, lang, "Weight {n} · {share}%", { n: 3, share: 75 }), at);
@@ -109,12 +115,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator(".editor .accts").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${web ? "web-" : ""}${width}-account-weight.png`) });
       }
 
-      // a click edits it in place, Enter saves it
+      // a click edits it in place, Enter saves it; the chip is brought into
+      // view first (By weight can be a screen below it on a phone), as the
+      // click would, so what is measured is the click's own scrolling
+      await chip("pro@example.com").scrollIntoViewIfNeeded();
+      const atChip = await scrolled();
       await chip("pro@example.com").click();
       const box = page.locator('.editor .acc[data-account-id="pro@example.com"] .key-weight-in');
       await box.waitFor();
       assert.equal(await box.getAttribute("aria-label"), await say(page, lang, "Account weight"), at);
-      assert.equal(await scrolled(), sc, `${at}: a click scrolled`);
+      assert.equal(await scrolled(), atChip, `${at}: a click scrolled`);
       await box.fill("2");
       await box.press("Enter");
       for (let i = 0; i < 60 && !posts.length; i++) await new Promise((r) => setTimeout(r, 50));
@@ -129,6 +139,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // back to Smart hides them
       await page.locator(".editor").getByRole("button", { name: await say(page, lang, "Smart"), exact: true }).first().click();
       assert.equal(await chip("max@example.com").isVisible(), false, `${at}: a weight under Smart`);
+      // open, the editor scrolls and the dialog around it doesn't: the lines
+      // its check-in and warm-up rows keep out of sight were held against
+      // the dialog and grew it a second scrollbar, every row 8px narrower
+      const dialog = await page.evaluate(() => { const d = document.querySelector(".dialog"); return [d.scrollHeight, d.clientHeight]; });
+      assert.ok(dialog[0] <= dialog[1] + 1, `${at}: the dialog scrolls beside the editor (${dialog})`);
       assert.deepEqual(errors, [], at);
       await context.close();
     }

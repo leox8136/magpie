@@ -19,7 +19,7 @@ import (
 // caller admission and Responses -> Chat conversion. The sampled heap peak
 // includes both peers; it is neither RSS nor a production capacity estimate.
 func BenchmarkTranslatedRequest(b *testing.B) {
-	for _, mib := range []int{1, 45} {
+	for _, mib := range []int{1, 8, 45} {
 		b.Run(fmt.Sprintf("%dMiB", mib), func(b *testing.B) {
 			b.Setenv("XDG_CONFIG_HOME", b.TempDir())
 			b.Setenv("XDG_CACHE_HOME", b.TempDir())
@@ -52,6 +52,13 @@ func BenchmarkTranslatedRequest(b *testing.B) {
 			if _, err := access.Update("concurrency-key", access.Change{Key: id, Concurrency: &access.Concurrency{MaxConcurrency: 2}}); err != nil {
 				b.Fatal(err)
 			}
+			model := "bench/m"
+			if mib == 8 {
+				model = "friendly"
+				if _, err := access.Update("aliases-key", access.Change{Key: id, Aliases: map[string]string{model: "bench/m"}}); err != nil {
+					b.Fatal(err)
+				}
+			}
 			gw := httptest.NewServer(New().Front())
 			defer gw.Close()
 			client := gw.Client()
@@ -72,8 +79,8 @@ func BenchmarkTranslatedRequest(b *testing.B) {
 					b.Fatalf("HTTP %d: %v", resp.StatusCode, readErr)
 				}
 			}
-			call(largeConversation(provider.Responses, "bench/m", 20))
-			body := largeConversation(provider.Responses, "bench/m", (mib<<20)/6)
+			call(largeConversation(provider.Responses, model, 20))
+			body := largeConversation(provider.Responses, model, (mib<<20)/6)
 			runtime.GC()
 			var mem runtime.MemStats
 			runtime.ReadMemStats(&mem)

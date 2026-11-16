@@ -40,6 +40,10 @@ func TestUnreadableBudgetNeverStartsAtZero(t *testing.T) {
 			}
 			now := time.Now()
 			who := access.Identity{KeyID: "one", Limit: &access.Limit{Period: "day", Tokens: 10}}
+			statuses := AllOf([]access.Key{{ID: who.KeyID, Limit: who.Limit}}, now)
+			if len(statuses) != 1 || len(statuses[0]) != 1 || statuses[0][0].Error == "" {
+				t.Fatal("unknown ledger displayed as known usage", statuses)
+			}
 			release, refused := Reserve(who, 4, "", now)
 			if release != nil {
 				release()

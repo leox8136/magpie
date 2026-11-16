@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -39,7 +40,7 @@ func TestAgentOpenRunsOnlyTheAgent(t *testing.T) {
 
 	var opened []string
 	was := agentTerminal
-	agentTerminal = func(run, choice string) error { opened = append(opened, run); return nil }
+	agentTerminal = func(run, label, choice string) error { opened = append(opened, run); return nil }
 	t.Cleanup(func() { agentTerminal = was })
 
 	h := Handler(nil, nil)
@@ -67,7 +68,7 @@ func TestAgentOpenRunsOnlyTheAgent(t *testing.T) {
 	if row == nil {
 		t.Fatalf("claude not detected on PATH %q", os.Getenv("PATH"))
 	}
-	if row.Terminal != (runtime.GOOS == "darwin") {
+	if !row.Terminal || row.Command == "" {
 		t.Fatalf("the row's terminal is %v on %s", row.Terminal, runtime.GOOS)
 	}
 
@@ -75,14 +76,12 @@ func TestAgentOpenRunsOnlyTheAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := agentCommand(a)
-	if runtime.GOOS == "darwin" {
-		if code := post("claude"); code != http.StatusNoContent || len(opened) != 1 {
-			t.Fatalf("claude: %d, opened %q", code, opened)
-		}
-		run = opened[0]
-	} else if code := post("claude"); code == http.StatusNoContent || len(opened) != 0 {
-		t.Fatalf("off a Mac: %d, opened %q", code, opened)
+	if code := post("claude"); code != http.StatusNoContent || len(opened) != 1 {
+		t.Fatalf("claude on %s: %d, opened %q", runtime.GOOS, code, opened)
+	}
+	run := opened[0]
+	if run != agentCommand(a) || run != row.Command {
+		t.Fatalf("opened %q, the row copies %q", run, row.Command)
 	}
 
 	// the line run as the .command file runs it, in a folder of its own
@@ -101,21 +100,94 @@ func TestAgentOpenRunsOnlyTheAgent(t *testing.T) {
 }
 
 // A desktop app's row has no command to open, and neither has an agent in
-// a WSL distro: no Open in terminal.
+// a WSL distro off Windows: no Open in terminal.
 func TestAgentCommandNeedsAProgram(t *testing.T) {
 	sandboxHome(t)
 	proc.Forget()
 	t.Cleanup(proc.Forget)
-	for _, a := range []*agent.Agent{
-		{ID: "app", Name: "An app"},
-		{ID: "claude@wsl:Ubuntu", Bin: "sh", WSL: "Ubuntu", Launch: func() string { return "claude" }},
-	} {
-		if run := agentCommand(a); run != "" {
-			t.Errorf("%s: %q", a.ID, run)
+	wsl := &agent.Agent{ID: "claude@wsl:Ubuntu", Bin: "claude", WSL: "Ubuntu"}
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		if run := agentLine(&agent.Agent{ID: "app", Name: "An app"}, "", goos); run != "" {
+			t.Errorf("app on %s: %q", goos, run)
 		}
+		if run := agentLine(wsl, "", goos); (run != "") != (goos == "windows") {
+			t.Errorf("wsl on %s: %q", goos, run)
+		}
+	}
+	// a program name a shell would read more into is not sent into a distro
+	if run := agentLine(&agent.Agent{ID: "x@wsl:U", Bin: "claude;rm", WSL: "U"}, "", "windows"); run != "" {
+		t.Errorf("wsl with a bad name: %q", run)
 	}
 	// one that starts on magpie by its environment (agy) opens on that
 	if run := agentCommand(&agent.Agent{ID: "agy", Bin: "agy", Launch: func() string { return "X=1 agy" }}); run != "X=1 agy" {
 		t.Errorf("agy: %q", run)
+	}
+}
+
+// Codex's Open the Codex app (Yink88564391 on X) opens the desktop app where one
+// is installed and the setting codexOpen doesn't say terminal; the row menu's
+// Open in terminal still opens the terminal; a value the setting can't
+// take is refused.
+func TestCodexOpenButton(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in codex is a POSIX script")
+	}
+	sandboxHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\necho codex-cli 0.1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/usr/bin:/bin")
+	proc.Forget()
+	t.Cleanup(proc.Forget)
+	var apps, terms []string
+	wasApp, wasTerm := codexAppOpener, agentTerminal
+	t.Cleanup(func() { codexAppOpener, agentTerminal = wasApp, wasTerm })
+	codexAppOpener = func(context.Context) error { apps = append(apps, "app"); return nil }
+	agentTerminal = func(run, label, choice string) error { terms = append(terms, run); return nil }
+	wasInst := codexAppInstalled
+	t.Cleanup(func() { codexAppInstalled = wasInst })
+	codexAppInstalled = func() bool { return true }
+
+	h := Handler(nil, nil)
+	post := func(path string, body any) int {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(string(b))))
+		return rec.Code
+	}
+	row := func() agentJSON {
+		for _, a := range state().Agents {
+			if a.ID == "codex" {
+				return a
+			}
+		}
+		return agentJSON{}
+	}
+
+	if !row().OpenApp {
+		t.Fatal("app installed and no choice, yet Codex does not open in the app")
+	}
+	if code := post("/api/agents/open", map[string]any{"agent": "codex"}); code != http.StatusNoContent || len(apps) != 1 {
+		t.Fatalf("Open: %d, apps %v", code, apps)
+	}
+	if code := post("/api/settings/codex-open", map[string]string{"open": "browser"}); code == http.StatusOK {
+		t.Fatal("an Open that opens a browser was accepted")
+	}
+	if code := post("/api/settings/codex-open", map[string]string{"open": "terminal"}); code != http.StatusOK {
+		t.Fatalf("terminal: %d", code)
+	}
+	if row().OpenApp {
+		t.Fatal("terminal chosen, yet the button is the app's")
+	}
+	post("/api/agents/open", map[string]any{"agent": "codex"})
+	if len(apps) != 1 {
+		t.Fatalf("terminal chosen, yet the app opened: %v", apps)
+	}
+	post("/api/settings/codex-open", map[string]string{"open": "app"})
+	post("/api/agents/open", map[string]any{"agent": "codex", "terminal": true})
+	if len(apps) != 1 {
+		t.Fatalf("Open in terminal opened the app: %v", apps)
 	}
 }

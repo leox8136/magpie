@@ -1,10 +1,9 @@
 package claudetui
 
 import (
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -26,16 +25,49 @@ type child struct {
 // endSignals are what the helper ends on, its Claude Code with it: Ctrl+C,
 // and its console closed. The gateway ends a run by killing its job, which
 // no handler hears: the images folder is then left for another helper to
-// remove (dropLeftImages).
+// remove (dropLeft).
 var endSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
+
+// pseudoConsole is where CreatePseudoConsole and ClosePseudoConsole come
+// from. Windows 10's own (conhost 10.0.19041) drops a paste's bracketed
+// paste marks, so Claude Code takes a long message as many pastes and
+// submits a part of it (yetone/magpie#5205); the ConPTY Windows Terminal
+// ships (conpty.dll, which runs the OpenConsole.exe beside it) keeps them.
+// dsh-cross: a conpty folder beside magpie's executable holding both is
+// used first; without it, the system's.
+type pseudoConsole struct{ create, close *windows.LazyProc }
+
+var console = sync.OnceValue(func() pseudoConsole {
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Join(filepath.Dir(exe), "conpty")
+		if _, err := os.Stat(filepath.Join(dir, "OpenConsole.exe")); err == nil {
+			dll := windows.NewLazyDLL(filepath.Join(dir, "conpty.dll"))
+			if dll.NewProc("CreatePseudoConsole").Find() == nil && dll.NewProc("ClosePseudoConsole").Find() == nil {
+				return pseudoConsole{dll.NewProc("CreatePseudoConsole"), dll.NewProc("ClosePseudoConsole")}
+			}
+		}
+	}
+	k := windows.NewLazySystemDLL("kernel32.dll")
+	return pseudoConsole{k.NewProc("CreatePseudoConsole"), k.NewProc("ClosePseudoConsole")}
+})
+
+func createPseudoConsole(size windows.Coord, in, out windows.Handle, h *windows.Handle) error {
+	r, _, _ := console().create.Call(uintptr(*(*uint32)(unsafe.Pointer(&size))), uintptr(in), uintptr(out), 0, uintptr(unsafe.Pointer(h)))
+	if r != 0 {
+		return syscall.Errno(r)
+	}
+	return nil
+}
+
+func closePseudoConsole(h windows.Handle) { _, _, _ = console().close.Call(uintptr(h)) }
 
 func (s *shim) start(path string, args []string) error {
 	// Windows 10 before 1809 has none, and x/sys panics calling it there
-	if err := windows.NewLazySystemDLL("kernel32.dll").NewProc("CreatePseudoConsole").Find(); err != nil {
+	if err := console().create.Find(); err != nil {
 		return fmt.Errorf("no pseudo console on this Windows: %w", err)
 	}
 	// a .cmd (npm's shim) is run by cmd.exe, its arguments quoted as
-	// the -p run's are
+	// Claude Code is run with elsewhere (proc)
 	cmd := proc.Command(path, args...)
 	if cmd.Err != nil {
 		return cmd.Err
@@ -55,9 +87,9 @@ func (s *shim) start(path string, args []string) error {
 		windows.CloseHandle(inW)
 		return err
 	}
-	var console windows.Handle
+	var pc windows.Handle
 	// wide, so a line of Claude Code's screen is a line
-	err := windows.CreatePseudoConsole(windows.Coord{X: 200, Y: 50}, inR, outW, 0, &console)
+	err := createPseudoConsole(windows.Coord{X: screenCols, Y: screenRows}, inR, outW, &pc)
 	// the console has its own of these
 	windows.CloseHandle(inR)
 	windows.CloseHandle(outW)
@@ -67,24 +99,25 @@ func (s *shim) start(path string, args []string) error {
 		out.Close()
 		return fmt.Errorf("a pseudo console: %w", err)
 	}
-	h, err := startIn(console, cmd.Path, line, childEnv())
+	h, err := startIn(pc, cmd.Path, line, childEnv(s.env...))
 	if err != nil {
-		windows.ClosePseudoConsole(console)
+		closePseudoConsole(pc)
 		in.Close()
 		out.Close()
 		return err
 	}
 	s.pty = conpty{in: in, out: out}
-	s.proc, s.console = h, console
+	s.proc, s.console = h, pc
 	go func() {
 		_, _ = windows.WaitForSingleObject(h, windows.INFINITE)
 		var code uint32
+		var exit error
 		if err := windows.GetExitCodeProcess(h, &code); err != nil {
-			s.exit = err
+			exit = err
 		} else if code != 0 {
-			s.exit = fmt.Errorf("exit status %d", code)
+			exit = fmt.Errorf("exit status %d", code)
 		}
-		close(s.exited)
+		s.ended(exit, true)
 	}()
 	go s.read()
 	return nil
@@ -154,7 +187,7 @@ func (c conpty) Write(p []byte) (int, error) { return c.in.Write(p) }
 // Windows 11 24H2, ClosePseudoConsole waits for its output to be read.
 func (s *shim) closeConsole() {
 	s.closeOnce.Do(func() {
-		go windows.ClosePseudoConsole(s.console)
+		go closePseudoConsole(s.console)
 	})
 }
 
@@ -171,16 +204,8 @@ func (s *shim) stop() {
 	}
 }
 
-// printMode runs Claude Code at path with the -p arguments pargs, on the
-// helper's own input and output, and exits as it does: Windows has no
-// exec, so the helper stays its parent.
-func printMode(path string, pargs []string) error {
-	cmd := proc.Command(path, pargs...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err := cmd.Run()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		os.Exit(exit.ExitCode())
-	}
-	return err
-}
+// imagePadOS: a pseudo console may drop the bracketed-paste marks, so an
+// image's path is sent as a read long enough to be a paste, over 800
+// characters and under the 1024 bytes Windows 10's conhost can lose
+// (imagePad).
+const imagePadOS = 900

@@ -157,7 +157,7 @@ func (ps *pairedRows) heatOf(since, now time.Time, f Filter, cache *partCache, i
 // chunks of ps that only keeps (nil: all).
 func (ps *pairedRows) heatDaysOf(since, now time.Time, f Filter, cache *partCache, identities map[string]sessions.CodexIdentity, only func(*rowChunk) bool) []Day {
 	sigs := ps.sigs(identities)
-	var rows chunkRows
+	rows := lentRows() // a day keeps its date and numbers
 	defer rows.release()
 	var r Row
 	all := heatDays{}
@@ -243,6 +243,7 @@ type heatSum struct {
 // it of every recent chunk, unpacked whole, on each read, ~120 MB of a
 // start's first 18s's allocations on a year's history (#2278).
 func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
+	derivedUsed()
 	priceStubs(recent[0])
 	heatBefores.Lock()
 	heatBefores.turn++

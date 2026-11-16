@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -60,9 +60,41 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 // sent with). The ChatGPT account's own calls that aren't a model's
 // (/wham/usage, the reset credits, the token refresh) went with Go's
 // User-Agent and no originator, unlike any request Codex makes.
+//
+// Which Codex that is is settings.CodexClient's: Codex CLI by default, the
+// Codex app when the user chose it (ouhthuo on X: the backend routes some
+// models by the client's originator).
 func codexClientHeaders(h http.Header, ver string) {
+	if CodexClient() == "desktop" {
+		h.Set("originator", codexDesktopOriginator)
+		h.Set("User-Agent", codexDesktopUserAgent(ver))
+		return
+	}
 	h.Set("originator", "codex_cli_rs")
 	h.Set("User-Agent", codexUserAgent(ver))
+}
+
+// codexDesktopOriginator is the originator the Codex app gives
+// (set_default_originator, which codex-rs login/src/auth/default_client.rs
+// turns into the first word of the User-Agent as well); its threads record
+// the same name.
+const codexDesktopOriginator = "Codex Desktop"
+
+// codexDesktopBuild is the app's own version, the last part of the
+// User-Agent it sends, from the app's logs (26.1026.10807 is the newest
+// build seen); its codex-rs version is ver.
+const codexDesktopBuild = "26.1026.10807"
+
+// codexDesktopUserAgent is the User-Agent the Codex app of codex-rs version
+// v sends: "Codex Desktop/0.166.0 (Mac OS 26.6.0; arm64) unknown (Codex
+// Desktop; 26.1026.10807)". The terminal is "unknown" on every system,
+// since the app has none.
+func codexDesktopUserAgent(v string) string {
+	ua := codexUserAgent(v)
+	if i := strings.Index(ua, ") "); i >= 0 {
+		ua = ua[:i+2]
+	}
+	return codexDesktopOriginator + strings.TrimPrefix(ua, "codex_cli_rs") + "unknown (" + codexDesktopOriginator + "; " + codexDesktopBuild + ")"
 }
 
 // codexAccountHeaders are the headers of a call Codex makes about the
@@ -119,7 +151,7 @@ func codexUserAgent(v string) string {
 	return "codex_cli_rs/" + v + " (" + codexUA.os + "; " + arch + ") " + term
 }
 
-var versionRE = regexp.MustCompile(`\d+(\.\d+)+`)
+var versionRE = lazyre.New(`\d+(\.\d+)+`)
 
 // codexOS names the system as Codex CLI does: "Mac OS 26.6.0",
 // "Windows 10.0.26100", "Linux 6.8.0".
@@ -253,7 +285,8 @@ var savedPrompts, codexCLIPrompts promptFile
 
 // codexInstructions is what Codex CLI would send as a model's
 // instructions: the account's model list's, Codex CLI's own copy of it
-// when magpie hasn't asked yet, else Codex's generic prompt.
+// when magpie hasn't asked yet, else its bundled catalog's for the model,
+// or Codex's prompt for a model it doesn't know (codexcat.Official).
 func codexInstructions(model string) string {
 	if s, ok := savedPrompts.get(codexPromptsPath(), model, func(b []byte) map[string]string {
 		var m map[string]string
@@ -265,7 +298,7 @@ func codexInstructions(model string) string {
 	if s, ok := codexCLIPrompts.get(catalog.CodexModelsCache(), model, codexPrompts); ok {
 		return s
 	}
-	return codexcat.Prompt
+	return codexcat.Official(model)
 }
 
 // codexBody makes a Responses request the one Codex CLI would send: it
@@ -308,8 +341,15 @@ func codexBody(body []byte) []byte {
 	}
 
 	// the client's instructions go first as a developer message, Codex's
-	// in their place — unless they are Codex's, from Codex itself
-	codex := codexInstructions(model)
+	// in their place — unless they are Codex's, from Codex itself. A
+	// Responses Lite turn (Codex 0.165 on) carries its system prompt as
+	// developer items in input and no instructions at all; Codex's added
+	// to it sent the prompt twice, ~4K more input tokens a request
+	lite := strings.TrimSpace(own) == "" && codexLite(m, input)
+	codex := ""
+	if !lite {
+		codex = codexInstructions(model)
+	}
 	if strings.TrimSpace(own) != "" {
 		if firstLine(own) == firstLine(codex) {
 			codex = own
@@ -329,6 +369,9 @@ func codexBody(body []byte) []byte {
 	m["stream"] = true
 	m["tool_choice"] = "auto"
 	declareSearch(m, false)
+	// a call's name the backend refuses, in a history another provider's
+	// model wrote, turned the whole request away (codex_names.go)
+	codexToolNames(m)
 	if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
 	}
@@ -346,7 +389,7 @@ func codexBody(body []byte) []byte {
 	if effort == "none" {
 		delete(m, "include")
 	} else {
-		if reasoning != nil {
+		if reasoning != nil && !lite {
 			if _, ok := reasoning["summary"]; !ok {
 				reasoning["summary"] = "auto"
 			}
@@ -541,6 +584,20 @@ func DeclareSearch(body []byte, lite bool) []byte {
 // is taken as Lite, too, when it carries an additional_tools item or asks
 // for reasoning context "all_turns", which Lite requires; the backend takes
 // the item on a request that isn't Lite as well.
+// codexLite says m is a Responses Lite turn: Codex's own, with its tools
+// in an additional_tools item and reasoning over all turns.
+func codexLite(m map[string]any, input []any) bool {
+	if r, _ := m["reasoning"].(map[string]any); r["context"] == "all_turns" {
+		return true
+	}
+	for _, raw := range input {
+		if it, _ := raw.(map[string]any); it["type"] == "additional_tools" {
+			return true
+		}
+	}
+	return false
+}
+
 func declareSearch(m map[string]any, lite bool) bool {
 	input, ok := m["input"].([]any)
 	if !ok {

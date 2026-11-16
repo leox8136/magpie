@@ -31,6 +31,7 @@ var skillsCounted = map[string]struct {
 	"codex":          {test: "TestCodexSkillReads"},
 	"pi":             {test: "TestPiSkillRead"},
 	"raft":           {parser: "pi"},
+	"cindy":          {parser: "pi"},
 	"omp":            {parser: "pi"},
 	"grok":           {test: "TestGrokToolsAndSkills"},
 	"alma":           {test: "TestAlmaSessions"},
@@ -43,10 +44,14 @@ var skillsCounted = map[string]struct {
 	"kimi":         {none: "Kimi Code's wire tool.call is counted by name, but how it brings in a skill was not seen in a real session (only the retired Python kimi-cli 1.52 was run)"},
 	"workbuddy":    {none: "its Skill function_call lines are not read; no real session with tool lines"},
 	"codebuddy":    {none: "reads with WorkBuddy's parser, which counts no skills"},
+	"workbuddy-ai": {none: "reads with WorkBuddy's parser, which counts no skills"},
 	"hermes":       {none: "its skill_view tool is not read; hermes is not run in a sandbox (it rewrites the live launcher)"},
+	"openmausbot":  {none: "a bot finds a skill with skills_list and reads its SKILL.md with its file tools, no tool of its own; the real sample has no such turn"},
 	"cursor":       {none: "selected skills live in selectedContext; needs a signed-in Cursor for a real session"},
 	"agy":          {none: "skill_lookup's keys are not known from a real session"},
+	"antigravity":  {none: "its steps' payloads are encrypted at rest; only the usage in steps.metadata is read"},
 	"minimax-code": {none: "calls only: no Sessions summaries"},
+	"devin":        {none: "calls only (Usage): no Sessions summaries"},
 	"gemini":       {none: "calls only: no Sessions summaries"},
 }
 
