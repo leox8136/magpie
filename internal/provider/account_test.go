@@ -89,6 +89,15 @@ func isolate(t testing.TB) {
 	t.Cleanup(func() { downloadClaudeCode = oldDownload })
 	// the machine's own devin, if it has one, is no test's
 	DevinExecutable = func() string { return "" }
+	// nor the login shell's Gemini key (agy's, import_agy.go)
+	oldAgyEnv := agyLoginEnv
+	agyLoginEnv = func(string) string { return "" }
+	t.Cleanup(func() { agyLoginEnv = oldAgyEnv })
+	// nor agy's keyring entry (#1908): a test switching agy's account
+	// gets a stand-in of its own, never the system's
+	oldAgyKeyring := agyKeyringHere
+	agyKeyringHere = func() (agyKeyring, error) { return nil, errors.New("no system keyring in tests") }
+	t.Cleanup(func() { agyKeyringHere = oldAgyKeyring })
 	forgetClaudeCredential()
 	forgetClaudeStatus()
 	devinStatus.forget()
@@ -118,6 +127,9 @@ func isolate(t testing.TB) {
 	codexSavedAsked.Lock()
 	codexSavedAsked.m = map[string]time.Time{}
 	codexSavedAsked.Unlock()
+	// nor which Codex sign-in another test's ChatGPT API account was found
+	// to be (siwcTwin)
+	forgetSIWCTwins()
 	t.Cleanup(func() {
 		claudeKeychain, claudeBase, claudeExecutable = oldKeychain, oldBase, oldExe
 		DevinExecutable = oldDevin
@@ -283,20 +295,9 @@ func TestAccountsAreProviders(t *testing.T) {
 // InUseLogin left its Allowances read past firstWait (#3174).
 func endReadsOut(t testing.TB, when string) {
 	t.Helper()
-	deadline := time.After(time.Minute) // a read gives up after 30s
-	for {
-		readsOut.Lock()
-		n, idle := readsOut.n, readsOut.idle
-		readsOut.Unlock()
-		if n == 0 {
-			return
-		}
-		select {
-		case <-idle:
-		case <-deadline:
-			t.Errorf("%d allowance or usage reads still ran a minute %s", n, when)
-			return
-		}
+	// a read gives up after 30s
+	if n := ReadsOutEnded(time.Minute); n > 0 {
+		t.Errorf("%d allowance or usage reads still ran a minute %s", n, when)
 	}
 }
 

@@ -3,7 +3,8 @@
 // its title and its sections, as plain text. Run `node search-index.mjs`
 // after changing a docs page; a test fails while a committed index differs
 // from what this builds.
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+import { isMain } from "./entry.mjs";
 
 const pub = new URL("./public/", import.meta.url);
 export const LANGS = { en: "docs/", zh: "docs/zh/", ja: "docs/ja/" };
@@ -73,6 +74,13 @@ export async function build() {
   return out;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  for (const [lang, json] of Object.entries(await build())) await writeFile(new URL(`search/${lang}.json`, pub), json);
+// run as a script, it writes every file built from the docs (docs-index.mjs).
+// Not awaited at the top: docs-index.mjs imports this module back, and an
+// import of it waits for this one to finish, which a top-level await of
+// that import never lets it do (node exits 13 with nothing written, #7065)
+if (isMain(import.meta.url)) {
+  import("./docs-index.mjs").then((m) => m.writeAll()).catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });
 }

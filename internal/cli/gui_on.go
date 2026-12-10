@@ -15,6 +15,8 @@ const hasGUI = true
 // runGUI starts the desktop app, writing its log to a file (startLog).
 func runGUI(showMain bool, link string) error {
 	startLog("app")
+	// SIGHUP, which Wails leaves to magpie, drains the gateway first
+	defer stopGatewayOnSignal(guiStop)()
 	return openApp(showMain, link)
 }
 
@@ -25,6 +27,14 @@ var openApp = func(showMain bool, link string) error {
 	proc.UserPath()
 	gui.Started = ownSignals // once Wails handles them: it quits through OnShutdown
 	return gui.Run(version, showMain, link)
+}
+
+// runOpened starts the app as magpie opened with no arguments (the
+// Finder, the Dock, the Start menu, an updater): its window, unless
+// Settings › General › Advanced › Show window when magpie opens is Off.
+func runOpened() error {
+	gui.PlainOpen = true
+	return runGUI(true, "")
 }
 
 // runWindow starts the app with its window open on view ("" for the first
@@ -46,6 +56,7 @@ func runUninstallWindow() error {
 // of the one already running.
 func runPanel() error {
 	startLog("panel")
+	defer stopGatewayOnSignal(guiStop)() // as runGUI's
 	return openPanel()
 }
 
@@ -67,3 +78,6 @@ var startLog = func(how string) {
 		log.Println("log:", err)
 	}
 }
+
+// guiStop is gui.StopServing; a var so tests can stand in for it.
+var guiStop = gui.StopServing

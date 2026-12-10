@@ -31,6 +31,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/autostart"
 	"github.com/yetone/magpie/internal/bark"
@@ -45,6 +46,7 @@ import (
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/library"
+	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/netproxy"
@@ -191,6 +193,45 @@ type fieldJSON struct {
 	// List is, in place of Options, which of the state's OptionLists the
 	// field offers, from 1 (shareOptions); 0 when Options is its own
 	List int `json:"list,omitempty"`
+	// Unserved are the user's routing groups a model field that offers
+	// groups doesn't, each with why (provider.UnservedGroups): its
+	// picker shows them, not to be picked
+	Unserved []unservedJSON `json:"unserved,omitempty"`
+	// Setting is a plugin agent's own setting's row (agent.Field.Setting)
+	Setting *settingJSON `json:"setting,omitempty"`
+	// Gone is the user's pick a sync took off the field, its model no
+	// longer given to the agent (agent.Field.Gone), for the row to say
+	Gone string `json:"gone,omitempty"`
+}
+
+// settingJSON is how the Settings box draws a plugin agent's own setting:
+// its words as the plugin gives them, by language too, its kind, its
+// default as the field's value is written, the file and key path it is in,
+// and its options.
+type settingJSON struct {
+	Type     string                    `json:"type"`
+	Label    string                    `json:"label"`
+	Labels   map[string]string         `json:"labels,omitempty"`
+	Hint     string                    `json:"hint,omitempty"`
+	Hints    map[string]string         `json:"hints,omitempty"`
+	Default  string                    `json:"default"`
+	Advanced bool                      `json:"advanced,omitempty"`
+	File     string                    `json:"file"`
+	Path     string                    `json:"path"`
+	Options  []agentplug.SettingOption `json:"options,omitempty"`
+}
+
+// unservedJSON is a routing group a model field doesn't offer: its value
+// as the field would take it, and why it isn't offered.
+type unservedJSON struct {
+	Value string   `json:"value"`
+	Label string   `json:"label"`
+	Icons []string `json:"icons,omitempty"`
+	Ref   string   `json:"ref"`
+	Why   string   `json:"why"`
+	// Pick: the gateway serves it, only the agent's lists leave it out;
+	// picked, it is put back in them (provider.ShowFor) and set
+	Pick bool `json:"pick,omitempty"`
 }
 
 type agentJSON struct {
@@ -265,6 +306,25 @@ type agentJSON struct {
 	// Failover: not connected, yet its requests go through magpie for
 	// account failover alone (agent.Agent.FailingOver, #1385)
 	Failover bool `json:"failover,omitempty"`
+	// Through: not connected, yet on magpie through this app's gateway,
+	// which it reads and can't stay off alone (agent.Agent.ThroughApp:
+	// agy and the Antigravity app, KorwinTeo on X)
+	Through string `json:"through,omitempty"`
+	// Runs: the agents whose own settings it runs on, by name, so it
+	// switches with them (agent.Agent.Runs: Orca's Codex and Claude
+	// Code); Along: what its Disconnect takes off magpie with it
+	// (agent.Along), for its ask to say so first (eerttreeeert on X)
+	Runs  []string `json:"runs,omitempty"`
+	Along []string `json:"along,omitempty"`
+	// MenuIn: the agent of the many it runs whose model menu has
+	// magpie's models, the others' not (agent.Agent.MenuIn: Paseo's
+	// Claude Code); MenuOff: it has that one turned off (#9088)
+	MenuIn  string `json:"menuIn,omitempty"`
+	MenuOff bool   `json:"menuOff,omitempty"`
+	// MenuConnect: that agent's id while it is here and not connected
+	// itself (agent.MenuNotOn), so its models answer /login until it is;
+	// the row says so and connects it (BoYanZh on Discord)
+	MenuConnect string `json:"menuConnect,omitempty"`
 	// CLIMissing: its settings are here, its CLI isn't (#843), which
 	// the row says with none of its settings offered (#2177), and Install
 	// another agent offers it again where magpie knows how
@@ -277,6 +337,14 @@ type agentJSON struct {
 	// OpenApp: its row menu opens the desktop app, not only a terminal
 	// (Codex, by the setting codexOpen, Yink88564391 on X)
 	OpenApp bool `json:"openApp,omitempty"`
+	// SignIns: the accounts its app has been signed in to, which magpie
+	// keeps and signs the app in to again (provider.AppSignIns: WorkBuddy,
+	// WorkBuddy AI; Kevendryr on X). Not connected only, as Claude Code's
+	// switch is: none when it is.
+	SignIns []provider.AppSignIn `json:"signIns,omitempty"`
+	// Env: magpie can give it an environment variable from the Library
+	// (library.GivesEnv), which its row menu offers (SecSummers on X)
+	Env bool `json:"env,omitempty"`
 }
 
 // clientJSON is an agent, or another client the gateway knows, as a
@@ -327,6 +395,16 @@ type stateJSON struct {
 	// window offers to make theirs again; "" when magpie can save
 	ConfigBlocked string            `json:"configBlocked,omitempty"`
 	Settings      settings.Settings `json:"settings"`
+	// GatewayMode is whether magpie web's own page is in gateway mode as
+	// this read finds it (stateGatewayMode); nil for the app's windows and
+	// a page another magpie serves
+	GatewayMode *bool `json:"gatewayMode,omitempty"`
+	// JSRoutings are the routings JS gateway plugins serve now
+	// ("<plugin>/<name>"), for every routing picker: here, not only in
+	// settingsJSON, which the page reads on Settings alone, so a page
+	// drawn from a state read anew (after each change) still offers them
+	// (guhailin3 on X, #6026)
+	JSRoutings []middleware.Routing `json:"jsRoutings"`
 	// FX is the dollar-to-yuan rate the cny currency choice shows costs at,
 	// here too (not only in settingsJSON) so a cost drawn before the reader
 	// ever opens Settings already converts, if cny was chosen last time.
@@ -334,6 +412,10 @@ type stateJSON struct {
 	// Unlisted are the models kept for routing groups, which the pickers
 	// don't offer: a filter that finds one of them says why it isn't there
 	Unlisted []unlistedJSON `json:"unlisted,omitempty"`
+	// KeptToAgent are the models of the providers that only switch their
+	// agent's sign-in (provider.KeptToAgent), which no picker offers: a
+	// filter that finds one says why, with a way to the provider
+	KeptToAgent []keptJSON `json:"keptToAgent,omitempty"`
 	// Recovered are magpie's files a crash left unreadable (all zero,
 	// #1505) that were read from their last good generation: the page
 	// tells the user once each
@@ -351,6 +433,15 @@ type stateJSON struct {
 	// GatewayHeld: the program that has the gateway's port when this magpie
 	// couldn't listen on it, as far as it could be read (gateway.PortHeld)
 	GatewayHeld *gateway.PortHeld `json:"gatewayHeld,omitempty"`
+	// Gateway is where the gateway listens (gateway.URL()): the sidebar's
+	// line, read once, reads it again when MAGPIE_ADDR or settings.json's
+	// port moved it while the page was open (#8856)
+	Gateway string `json:"gateway,omitempty"`
+	// Fetching: a plugin's account offers the models from before its
+	// sign-in or the plugins changed while they are listed again
+	// (provider.PluginListsComing); the page reads again until they are
+	// in, an open model picker with them (#8562)
+	Fetching bool `json:"fetching,omitempty"`
 	// OptionLists are the fields' option lists, each once, that a field's
 	// List names (shareOptions), as indexes into Options, where each option
 	// is once: with real accounts 13 agents' model pickers offered the same
@@ -378,12 +469,34 @@ func unlistedModels() []unlistedJSON {
 	}
 	in := provider.MemberGroups()
 	out := make([]unlistedJSON, 0, len(es))
+	set := settings.Shared() // Model IDs as names, read once for the list
 	for _, e := range es {
 		gs := in[e.ID]
 		if gs == nil {
 			gs = []string{}
 		}
-		out = append(out, unlistedJSON{ID: e.ID, Name: e.Name, Provider: e.Provider.Name, Icon: e.Provider.Icon, Groups: gs})
+		out = append(out, unlistedJSON{ID: e.ID, Name: e.Shown(set), Provider: e.Provider.Name, Icon: e.Provider.Icon, Groups: gs})
+	}
+	return out
+}
+
+// keptJSON is a model of a provider kept to its agent's own sign-in, and
+// that agent, as a message names it (Provider.KeptAgentName).
+type keptJSON struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Provider   string `json:"provider"`
+	ProviderID string `json:"providerId"`
+	Icon       string `json:"icon,omitempty"`
+	Agent      string `json:"agent"`
+}
+
+// keptModels lists provider.KeptToAgent for the page.
+func keptModels() []keptJSON {
+	var out []keptJSON
+	set := settings.Shared() // Model IDs as names, read once for the list
+	for _, e := range provider.KeptToAgent() {
+		out = append(out, keptJSON{ID: e.ID, Name: e.Shown(set), Provider: e.Provider.Name, ProviderID: e.Provider.ID, Icon: e.Provider.Icon, Agent: e.Provider.KeptAgentName()})
 	}
 	return out
 }
@@ -436,9 +549,6 @@ type settingsJSON struct {
 	// PanelKeys is whether the quick panel's shortcut can be set here
 	// (panelkey.go)
 	PanelKeys panelKeysJSON `json:"panelKeys"`
-	// JSRoutings are the routings JS gateway plugins serve now
-	// ("<plugin>/<name>"), for the routing pickers
-	JSRoutings []middleware.Routing `json:"jsRoutings"`
 	// PublicURL is MAGPIE_PUBLIC_URL while other machines are let in
 	// (shared, or MAGPIE_ADDR on the network): where they reach the
 	// gateway, shown beside the local address agents here are pointed at
@@ -450,12 +560,18 @@ type settingsJSON struct {
 	PublicKind string `json:"publicKind,omitempty"`
 	// MAGPIE_ADDR, when it sets the gateway's address over Settings' port
 	AddrEnv string `json:"addrEnv,omitempty"`
+	// NameEnv is MAGPIE_NAME: what this magpie is called while Settings'
+	// Name is empty (settings.InstanceName)
+	NameEnv string `json:"nameEnv,omitempty"`
 	// MAGPIE_ALLOW_IPS, when it sets the allow list over Settings', and
 	// the list it sets; OnNetwork: MAGPIE_ADDR listens on the network, so
 	// the list is shown even while sharing is off
 	AllowIPsEnv     string   `json:"allowIPsEnv,omitempty"`
 	AllowIPsFromEnv []string `json:"allowIPsFromEnv,omitempty"`
 	OnNetwork       bool     `json:"onNetwork,omitempty"`
+	// InContainer: magpie runs in a container, where MAGPIE_ADDR on the
+	// network is how its port is published at all
+	InContainer bool `json:"inContainer,omitempty"`
 	// the client certificates issued and still good (mtls.go), while
 	// other computers can reach magpie or mTLS is on; MTLSSaved: the
 	// folder the one just issued was saved to
@@ -473,6 +589,9 @@ type settingsJSON struct {
 	// WSL is whether there is WSL to look in for agents (Windows), for
 	// Settings' Detect agents in WSL (#1264)
 	WSL bool `json:"wsl,omitempty"`
+	// GPU is Linux's GPU rendering row (gpurender.go): magpie's pick,
+	// this run's, and the WEBKIT_* variables the user set; nil elsewhere
+	GPU *gpuJSON `json:"gpu,omitempty"`
 	// Rekeyed is what an agent beyond loopback, given the sharing key,
 	// couldn't be set again with when sharing changed (agent.Rekey)
 	Rekeyed string `json:"rekeyed,omitempty"`
@@ -522,10 +641,25 @@ type settingsJSON struct {
 	VisionEffortNow string   `json:"visionEffortNow,omitempty"`
 	// the models Codex's thread titles may be sent to (CodexTitles, #705)
 	TitleModels []modelRef `json:"titleModels"`
+	// the model the listings are translated with when Translate names
+	// none (translateAuto), and the Translate picked that magpie can't
+	// find any more; the row offers TitleModels, every model a side job
+	// can go to
+	TranslateAuto    string `json:"translateAuto,omitempty"`
+	TranslateMissing string `json:"translateMissing,omitempty"`
+	// the GroupDraft picked that magpie can't find any more: a group is
+	// drafted with Automatic's model in its place (draftModel), and the
+	// row says so
+	GroupDraftMissing string `json:"groupDraftMissing,omitempty"`
 	// the models a request masking would change may go to as written
 	// (RedactRouteTo): those whose every route is set to go unmasked
 	// (gateway.MaskRoute)
 	MaskRouteModels []modelRef `json:"maskRouteModels"`
+	// every masking setting as Settings › Privacy's Copy writes it
+	// (masking.ExportText), and its fingerprint (masking.Fingerprint),
+	// which two magpies that mask alike share; "" when nothing is masked
+	MaskingSet   string `json:"maskingSet"`
+	MaskingPrint string `json:"maskingPrint"`
 	// the providers the user set to Send requests unmasked
 	// (provider.SkipsRedaction), listed in Settings › Privacy, each a way
 	// to its editor, so the switch is found from where masking is
@@ -555,6 +689,18 @@ type settingsJSON struct {
 	VideoGenAuto    string     `json:"videoGenAuto,omitempty"`
 	VideoGenMissing string     `json:"videoGenMissing,omitempty"`
 	VideoGenModels  []modelRef `json:"videoGenModels"`
+	// Settings › Models › Speech, as Images' (Hank on Discord): the model
+	// speech is turned into text with when SpeechToText names none, and
+	// text read aloud with when TextToSpeech does (gateway.FirstServing),
+	// the pick when magpie can't find it any more, and those that can be
+	// picked (gateway.ServingAll), with the routing groups that have such a
+	// member
+	SpeechToTextAuto    string     `json:"speechToTextAuto,omitempty"`
+	SpeechToTextMissing string     `json:"speechToTextMissing,omitempty"`
+	SpeechToTextModels  []modelRef `json:"speechToTextModels"`
+	TextToSpeechAuto    string     `json:"textToSpeechAuto,omitempty"`
+	TextToSpeechMissing string     `json:"textToSpeechMissing,omitempty"`
+	TextToSpeechModels  []modelRef `json:"textToSpeechModels"`
 	// the web search APIs a model's search goes to when no provider can
 	// search (#419), their keys masked; the ones that can be added; and
 	// the provider that searches first, if one does
@@ -577,7 +723,8 @@ type settingsJSON struct {
 	// Discord)
 	SearchFailed *searchFailedJSON `json:"searchFailed,omitempty"`
 	// the providers on that aren't offered, as they can't search the web
-	// by themselves (#825)
+	// by themselves (#825); not one whose sign-in a search API on the
+	// list searches with (agy-cli's agy, Kayphoon on Discord)
 	SearchLeftOut []string `json:"searchLeftOut,omitempty"`
 	// the GitHub token the library asks GitHub with, masked, and where it
 	// is from ("settings", GITHUB_TOKEN or GH_TOKEN); never the token
@@ -588,6 +735,25 @@ type settingsJSON struct {
 	GitHubTokenRefused bool `json:"githubTokenRefused,omitempty"`
 	// whether a Bark device key is set; never the key (EV_John_Liu on X)
 	BarkKeySet bool `json:"barkKeySet,omitempty"`
+	// whether a Telegram bot's token and a Discord webhook are set; never
+	// either (gandli on X)
+	TelegramSet bool `json:"telegramSet,omitempty"`
+	DiscordSet  bool `json:"discordSet,omitempty"`
+	// whether Pushover's token and user key are set; never either
+	// (VersunPan on X)
+	PushoverSet bool `json:"pushoverSet,omitempty"`
+	// whether a DingTalk robot's webhook and a ServerChan SendKey are set;
+	// never either, nor the robot's signing secret (yingxianyu on X)
+	DingTalkSet   bool `json:"dingtalkSet,omitempty"`
+	ServerChanSet bool `json:"serverChanSet,omitempty"`
+	// the update webhook a container calls to be updated (update.Hook):
+	// its host alone, never its path, query or token; UpdateHookEnv, it
+	// is MAGPIE_UPDATE_HOOK's; UpdateHookShow, magpie runs in a container,
+	// where Settings › About offers it
+	UpdateHookHost     string `json:"updateHookHost,omitempty"`
+	UpdateHookTokenSet bool   `json:"updateHookTokenSet,omitempty"`
+	UpdateHookEnv      bool   `json:"updateHookEnv,omitempty"`
+	UpdateHookShow     bool   `json:"updateHookShow,omitempty"`
 	// where other machines reach the gateway while it is shared
 	LANURLs []string `json:"lanURLs,omitempty"`
 	// LANURLs are a container's own addresses, not the host's: the page
@@ -651,6 +817,9 @@ type settingsJSON struct {
 	// and the plugins' providers that check in themselves (auth.checkin),
 	// each with its switch and its accounts' last check-ins
 	CheckinPlugins []provider.PluginCheckin `json:"checkinPlugins,omitempty"`
+	// and the relays whose own daily check-in magpie can press (a New
+	// API site's, with the balance's access token), each with its switch
+	CheckinRelays []provider.RelayCheckin `json:"checkinRelays,omitempty"`
 	// FX is the dollar-to-yuan rate the cny currency choice shows costs at
 	FX fxJSON `json:"fx"`
 	// NotifyProblem is why a usage alert set wouldn't be seen: "denied"
@@ -673,6 +842,9 @@ type searchAPIJSON struct {
 	Quota bool   `json:"quota,omitempty"`
 	// Off: switched off, kept but never asked (#2286)
 	Off bool `json:"off,omitempty"`
+	// Mix: asked together with the others marked so, their pages merged
+	// (provider.SearchAPI.Mix, #2845)
+	Mix bool `json:"mix,omitempty"`
 	// KeyList is each key in its order, masked, on or off, and resting
 	// (辰林鸭~ on Discord)
 	KeyList []searchKeyJSON `json:"keyList"`
@@ -722,6 +894,9 @@ type searchVendorJSON struct {
 	// Auth: a plugin's API that signs in as the plugin's provider, taking
 	// no key (provider.SearchVendor.Auth)
 	Auth *searchAuthJSON `json:"auth,omitempty"`
+	// Reads: a plugin's API that reads pages too, which Read pages with
+	// can pick (provider.SearchVendor.Reads)
+	Reads bool `json:"reads,omitempty"`
 }
 
 // searchAuthJSON is the provider a search API signs in as: its name, and
@@ -735,11 +910,15 @@ type searchAuthJSON struct {
 func searchState(s *settingsJSON) {
 	names := map[string]string{}
 	for _, e := range provider.Served() {
-		names[e.ID] = cmp.Or(e.Name, e.Model)
+		names[e.ID] = cmp.Or(e.Shown(s.Settings), e.Model)
 	}
 	s.SearchAPIs, s.SearchVendors = []searchAPIJSON{}, []searchVendorJSON{}
+	listed := map[string]bool{} // the search APIs on the list, not switched off
 	for _, a := range provider.StoredSearchAPIs() {
-		j := searchAPIJSON{Vendor: a.Vendor, Name: a.Name(), URL: a.URL, Ready: a.Ready(), Keys: len(a.Keys()), Pick: a.Pick, Quota: gateway.CanReadSearchQuota(a), Off: a.Off}
+		if !a.Off {
+			listed[a.Vendor] = true
+		}
+		j := searchAPIJSON{Vendor: a.Vendor, Name: a.Name(), URL: a.URL, Ready: a.Ready(), Keys: len(a.Keys()), Pick: a.Pick, Quota: gateway.CanReadSearchQuota(a), Off: a.Off, Mix: a.Mix}
 		if a.Key != "" {
 			j.Key = a.MaskedKey()
 		}
@@ -753,14 +932,22 @@ func searchState(s *settingsJSON) {
 		}
 		s.SearchAPIs = append(s.SearchAPIs, j)
 	}
+	// the providers whose sign-in a search API on the list searches with
+	// (agy-cli's agy): they search the web, as that API, so they aren't
+	// named among the left out, though no model of theirs searches by
+	// itself (Kayphoon on Discord)
+	apiSearches := map[string]bool{}
 	for _, v := range provider.AllSearchVendors() {
-		j := searchVendorJSON{ID: v.ID, Name: v.Name, KeysURL: v.KeysURL, NeedURL: v.WantsURL(), KeyOptional: v.KeyOptional, Base: v.Base}
+		j := searchVendorJSON{ID: v.ID, Name: v.Name, KeysURL: v.KeysURL, NeedURL: v.WantsURL(), KeyOptional: v.KeyOptional, Base: v.Base, Reads: v.Plugin != "" && v.Reads}
 		if v.Auth != "" {
 			name, p := provider.SearchSignIn(v)
 			j.Auth = &searchAuthJSON{Name: name}
 			if p != nil {
 				j.Auth.SignedIn = true
 				j.Auth.On = gateway.SearchAccountsOn(*p)
+				if listed[v.ID] {
+					apiSearches[p.ID] = true
+				}
 			}
 		}
 		s.SearchVendors = append(s.SearchVendors, j)
@@ -779,13 +966,14 @@ func searchState(s *settingsJSON) {
 			id := p.ID + "/" + m.ID
 			j.Models = append(j.Models, modelRef{ID: id, Name: cmp.Or(names[id], m.Name, m.ID), Provider: p.ID, PName: p.Name, Icon: p.Icon})
 		}
+		shownRefs(s.Settings, j.Models)
 		s.SearchChoices = append(s.SearchChoices, j)
 	}
 	for _, p := range gateway.RelaysSaidToSearch() {
 		s.SearchRelays = append(s.SearchRelays, p.Name)
 	}
 	for _, p := range provider.All() {
-		if p.On() && !slices.ContainsFunc(s.SearchChoices, func(c searchChoiceJSON) bool { return c.ID == p.ID }) && !slices.Contains(s.SearchRelays, p.Name) {
+		if p.On() && !apiSearches[p.ID] && !slices.ContainsFunc(s.SearchChoices, func(c searchChoiceJSON) bool { return c.ID == p.ID }) && !slices.Contains(s.SearchRelays, p.Name) {
 			s.SearchLeftOut = append(s.SearchLeftOut, p.Name)
 		}
 	}
@@ -863,11 +1051,12 @@ func codexWindowUnder(st settings.Settings, model string) *codexRunWindow {
 func settingsState() settingsJSON {
 	s := settingsJSON{Settings: settings.Load(), Version: Version, Dir: tilde(settings.Dir()), Portable: settings.Portable() != "", Gateway: gateway.URL()}
 	s.AddrEnv = os.Getenv("MAGPIE_ADDR")
+	s.NameEnv = settings.EnvName()
 	s.Log = tilde(applog.Current())
 	s.Builtins = builtinsState()
 	s.PanelKeys = panelKeysState()
-	s.JSRoutings = middleware.Routings()
 	s.OnNetwork = gateway.OnNetwork()
+	s.InContainer = s.OnNetwork && gateway.InContainer()
 	if list, env := gateway.AllowIPs(); env {
 		s.AllowIPsEnv, s.AllowIPsFromEnv = os.Getenv(gateway.AllowIPsEnv), list
 	}
@@ -880,11 +1069,23 @@ func settingsState() settingsJSON {
 		s.PublicKind = gateway.URLKind(s.PublicURL)
 	}
 	s.WSL = runtime.GOOS == "windows"
+	s.GPU = gpuRow()
 	s.Web = webPage.Load()
 	s.GatewayOn, s.GatewayWhy = gatewayMode(s.Web)
 	s.GatewayPaused = pausedNow()
 	s.LANKey = "" // the retained credential belongs on disk, not in UI state
 	s.BarkKeySet, s.BarkKey = strings.TrimSpace(s.BarkKey) != "", ""
+	s.TelegramSet, s.TelegramToken = strings.TrimSpace(s.TelegramToken) != "", ""
+	s.DiscordSet, s.DiscordWebhook = strings.TrimSpace(s.DiscordWebhook) != "", ""
+	s.PushoverSet = strings.TrimSpace(s.PushoverToken) != "" && strings.TrimSpace(s.PushoverUser) != ""
+	s.PushoverToken, s.PushoverUser = "", ""
+	s.DingTalkSet, s.DingTalkWebhook, s.DingTalkSecret = strings.TrimSpace(s.DingTalkWebhook) != "", "", ""
+	s.ServerChanSet, s.ServerChanKey = strings.TrimSpace(s.ServerChanKey) != "", ""
+	if h := update.HookOf(s.Settings); h.On() {
+		s.UpdateHookHost, s.UpdateHookTokenSet, s.UpdateHookEnv = h.Host(), h.Token != "", h.Env
+	}
+	s.UpdateHook, s.UpdateHookToken = "", ""
+	s.UpdateHookShow = inContainer()
 	// the GitHub token, masked, and where the library's requests take one
 	// from: Settings, or the environment variable named
 	own := strings.TrimSpace(s.GitHubToken)
@@ -934,10 +1135,14 @@ func settingsState() settingsJSON {
 	s.MiniMax, s.MiniMaxCheckins = provider.HasMiniMax(), provider.MiniMaxCheckins()
 	s.Qoder, s.QoderCheckins = provider.HasQoder(), provider.QoderCheckins()
 	s.CheckinPlugins = provider.PluginCheckins()
+	s.CheckinRelays = provider.RelayCheckins()
 	s.CheckinAccounts = provider.CheckinAccounts()
 	s.VisionAuto, s.VisionModels, s.VisionMissing = gateway.AutoVision(), []modelRef{}, gateway.VisionMissing()
 	s.VisionEfforts, s.VisionEffortNow = gateway.VisionEfforts(), gateway.VisionEffortNow()
-	for _, e := range provider.Served() {
+	// the pickers below offer each provider's models the newest first
+	// (elis_pina on X)
+	newest := provider.NewestFirst(provider.Served())
+	for _, e := range newest {
 		if e.Images && (e.ImageInput == nil || *e.ImageInput) && (e.Group != "" || e.Provider.Ready()) {
 			m := modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon}
 			if e.Group != "" {
@@ -951,6 +1156,7 @@ func settingsState() settingsJSON {
 			s.VisionNotMarked = append(s.VisionNotMarked, cmp.Or(e.Provider.Name, e.Provider.ID))
 		}
 	}
+	s.MaskingSet, s.MaskingPrint = masking.ExportText(s.Settings), masking.Fingerprint(s.Settings)
 	s.TitleModels, s.MaskRouteModels = []modelRef{}, []modelRef{}
 	// only a provider or a group set to go unmasked can take one (most have none)
 	unmaskedAny := slices.ContainsFunc(provider.All(), provider.Provider.SkipsRedaction) ||
@@ -967,7 +1173,7 @@ func settingsState() settingsJSON {
 		}
 		s.DisabledHits[pat] = provider.DisabledHits(pat)
 	}
-	for _, e := range provider.Served() {
+	for _, e := range newest {
 		if e.Group != "" || e.Provider.Ready() && !e.Provider.DecideOnly() {
 			m := modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon}
 			if e.Group != "" {
@@ -979,6 +1185,12 @@ func settingsState() settingsJSON {
 			}
 		}
 	}
+	shownRefs(s.Settings, s.VisionModels)
+	shownRefs(s.Settings, s.TitleModels)
+	s.TranslateAuto, _ = translateAuto()
+	s.TranslateMissing = translateMissing(s.Translate)
+	s.GroupDraftMissing = translateMissing(s.GroupDraft)
+	shownRefs(s.Settings, s.MaskRouteModels)
 	searchState(&s)
 	s.ImageGenAuto, s.ImageGenModels, s.ImageGenMissing = gateway.AutoDrawer(), []modelRef{}, gateway.DrawerMissing()
 	for _, p := range provider.All() {
@@ -987,7 +1199,7 @@ func settingsState() settingsJSON {
 		}
 		// those unticked in its editor left out, but the one picked here
 		// (321sssrt on X): a hidden pick still draws, and shows as picked
-		for _, m := range gateway.Drawers(p) {
+		for _, m := range catalog.NewestFirst(gateway.Drawers(p)) {
 			if p.DrawerHidden(m.ID) && gateway.ListedDrawer(s.ImageGen) != p.ID+"/"+m.ID {
 				continue
 			}
@@ -1014,6 +1226,7 @@ func settingsState() settingsJSON {
 			s.ImageGenModels = append(s.ImageGenModels, modelRef{ID: ref, Name: cmp.Or(g.Name, g.ID), PName: g.ID})
 		}
 	}
+	shownRefs(s.Settings, s.ImageGenModels)
 	if v := gateway.ListedDrawer(s.ImageGen); v != s.ImageGen {
 		s.ImageGenShown = v
 	}
@@ -1024,13 +1237,18 @@ func settingsState() settingsJSON {
 			continue
 		}
 		// one unticked in its editor is left out, but the one picked here
-		for _, m := range gateway.Videomakers(p) {
+		for _, m := range catalog.NewestFirst(gateway.Videomakers(p)) {
 			if p.VideomakerHidden(m.ID) && s.VideoGen != p.ID+"/"+m.ID {
 				continue
 			}
 			s.VideoGenModels = append(s.VideoGenModels, modelRef{ID: p.ID + "/" + m.ID, Name: cmp.Or(m.Name, m.ID), Provider: p.ID, PName: p.Name, Icon: p.Icon})
 		}
 	}
+	shownRefs(s.Settings, s.VideoGenModels)
+	s.SpeechToTextAuto, s.SpeechToTextMissing, s.SpeechToTextModels = gateway.FirstServing(catalog.ServesTranscription), gateway.AudioMissing(catalog.ServesTranscription), audioRefs(catalog.ServesTranscription)
+	s.TextToSpeechAuto, s.TextToSpeechMissing, s.TextToSpeechModels = gateway.FirstServing(catalog.ServesSpeech), gateway.AudioMissing(catalog.ServesSpeech), audioRefs(catalog.ServesSpeech)
+	shownRefs(s.Settings, s.SpeechToTextModels)
+	shownRefs(s.Settings, s.TextToSpeechModels)
 	// the Codex subagents row's warning: magpie's multi-agent V1 doesn't reach
 	// Codex where its own multi_agent_v2 is on in the config magpie routes, and
 	// magpie writes nothing there — the setting is the user's to turn off
@@ -1136,8 +1354,12 @@ func revalidated(next http.Handler) http.Handler {
 var pageFile = lazyre.New(`(src|href)="([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:js|css))"`)
 
 // versionedPage is the page with each of its own scripts and stylesheets
-// named with its content's hash; one not among the page's files (boot.js,
-// which the API writes) keeps its name.
+// named with its content's hash; boot.js, which the API writes, is named
+// with the version serving the page instead: a page left open when magpie
+// updates itself reloads once its version differs (servedAnew), and a
+// browser may answer that reload from its memory cache with the boot.js of
+// the version before, whose pageVersion then never matches and reloads for
+// ever. The version in its address makes the reload ask for a new one.
 // staticSum is the sha256 of a static file, or with root of the page as
 // versionedPage names its files, and that page: made once in a build,
 // whose files never change (staticFixed). Each load read every file
@@ -1181,6 +1403,9 @@ type staticFile struct {
 func versionedPage(page []byte) []byte {
 	return pageFile.ReplaceAllFunc(page, func(m []byte) []byte {
 		g := pageFile.FindSubmatch(m)
+		if string(g[2]) == "boot.js" {
+			return []byte(fmt.Sprintf(`%s="boot.js?v=%s"`, g[1], url.QueryEscape(Version)))
+		}
 		sum, _, ok := staticSum(string(g[2]), false)
 		if !ok {
 			return m
@@ -1203,6 +1428,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	}
 	mux := http.NewServeMux()
 	page := devPage(revalidated(http.FileServer(http.FS(staticFS()))))
+	markRoutes(mux, page)
 	mux.Handle("/", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if warmsSessions(r) {
 			warmSessions()
@@ -1229,6 +1455,13 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if prefix := gateway.RequestBasePath(r); prefix != "" {
 			boot["basePath"] = prefix
 		}
+		// A loopback browser can reach this Web page through a tunnel.
+		// Its explicitly configured base lets artifact links follow it.
+		if isWeb(w) {
+			if at := ArtifactsAt(); at != "" {
+				boot["artifactWebBase"] = at
+			}
+		}
 		// and the version that served the page: a browser's page reloads
 		// once another answers in its place (visamzh on X), as after its
 		// own restart to update (backAsNew)
@@ -1252,6 +1485,35 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if s.NoBird {
 			boot["noBird"] = true
 		}
+		if s.NoSavings {
+			boot["noSavings"] = true
+		}
+		if s.NoSavingsCard {
+			boot["noSavingsCard"] = true
+		}
+		if s.NoSavingsPanel {
+			boot["noSavingsPanel"] = true
+		}
+		if s.NoGroupSavings {
+			boot["noGroupSavings"] = true
+		}
+		if s.NoGroupTokens {
+			boot["noGroupTokens"] = true
+		}
+		// and the sidebar's groups folded, Plugins' among them, so their
+		// pages are away from the first paint (layout.js)
+		if f := navFolded(s); len(f) > 0 {
+			boot["navFolded"] = f
+		}
+		// and what this magpie is called (Settings' Name, else MAGPIE_NAME),
+		// which a browser tab's title names from the first paint (starballl
+		// on X: several deployed, one title)
+		if n := settings.InstanceName(s); n != "" {
+			boot["name"] = n
+		}
+		if n := settings.EnvName(); n != "" {
+			boot["nameEnv"] = n
+		}
 		// and the title bar's pin, where the window can be kept on top
 		// (ontop.go): shown, and pressed, from the first paint
 		if pinnable(w) {
@@ -1261,6 +1523,9 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// a browser tab keeps its own font choice (fonts.js)
 		if !isWeb(w) {
 			boot["uiFont"], boot["codeFont"] = s.UIFont, s.CodeFont
+			if s.FallbackFont != "" {
+				boot["fallbackFont"] = s.FallbackFont
+			}
 		}
 		// and whether this app's webview would crash on a <video> (Linux
 		// without gst-plugins-good, webkitPlaysVideo), so the pages show
@@ -1317,14 +1582,34 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// and the accent and wallpaper of the user's own (appearance.go),
 		// drawn before the first paint
 		boot["look"] = lookKey(s)
+		// and the time zone this magpie is set to (Settings' timeZone,
+		// JackyFill on X), the page's from the first line: tzshim.js
+		// puts Date and Intl in it, after bootPrefs, below
+		if s.TimeZone != "" && settings.ValidTimeZone(s.TimeZone) {
+			boot["timeZone"] = s.TimeZone
+		}
 		b, _ := json.Marshal(boot)
 		rw.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		rw.Header().Set("Cache-Control", "no-store")
 		out := append(append([]byte("window.bootPrefs = "), b...), ";\n"...)
+		// a browser tab's title says the name from the first paint, set
+		// here so app.js's core carries no code for it (applyPrefs keeps
+		// it current); the app's windows keep "magpie"
+		if n, ok := boot["name"].(string); ok && isWeb(w) {
+			t, _ := json.Marshal(n + " · magpie")
+			out = append(append(append(out, "document.title = "...), t...), ";\n"...)
+		}
+		// and the icons and window colours in the accent (webappmark.go)
+		out = append(out, markBoot(markOf(s))...)
 		if css := lookCSSAt(s, gateway.RequestBasePath(r)); css != "" {
 			c, _ := json.Marshal(css)
 			out = append(out, `(function(){var e=document.createElement("style");e.id="lookCSS";e.textContent=`...)
 			out = append(append(out, c...), ";document.head.appendChild(e)})();\n"...)
+		}
+		if _, ok := boot["timeZone"]; ok {
+			if js, err := fs.ReadFile(staticFS(), "tzshim.js"); err == nil {
+				out = append(out, js...)
+			}
 		}
 		rw.Write(out)
 	})
@@ -1355,6 +1640,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		s := state()
+		s.GatewayMode = stateGatewayMode(ownWeb(w), len(s.Agents))
 		if sum, ok := writeStateJSON(rw, s); ok {
 			keepStateSummed(s, sum)
 		}
@@ -1376,9 +1662,17 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		wired := a.Wired()
+		linked := agent.LinkedOf(a)
 		if err := a.Pick(f.Key, strings.TrimSpace(in.Value)); err != nil {
 			fail(rw, err)
 			return
+		}
+		// moved to its other wiring (Codex's applies to): the notice is
+		// that one's
+		if f.Rewire != nil {
+			if now, err := agent.Find(in.Agent); err == nil {
+				a = now
+			}
 		}
 		if !wired {
 			resumeOnWire(a)
@@ -1387,6 +1681,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if a.Notice != nil && (!f.Live || !wired && a.Wired()) {
 			s.Notice = a.Notice()
 		}
+		withLinked(&s, linked)
 		writeJSON(rw, s)
 	})
 	// reapply sets again what magpie set on an agent something else
@@ -1416,7 +1711,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		writeJSON(rw, map[string]any{"agents": clis, "pending": pending})
 	})
 	// the agents magpie knows that aren't here, with their vendors' install
-	// commands to copy (#727)
+	// commands to copy and the package manager found on this machine (#4122)
 	mux.HandleFunc("GET /api/agents/install", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, agent.Installs())
 	})
@@ -1461,6 +1756,44 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		writeJSON(rw, c)
+	})
+	// uninstalls the agent's CLI with the package manager that installed
+	// it (haha1897 on X), magpie taken out of its config once it is gone;
+	// its sessions go to magpie's trash only when the user asks. Never
+	// from a page served to another computer.
+	mux.HandleFunc("POST /api/agents/uninstall/{id}", func(rw http.ResponseWriter, r *http.Request) {
+		if isWeb(w) {
+			http.Error(rw, "an agent is uninstalled on the computer it runs on", http.StatusForbidden)
+			return
+		}
+		a, err := agent.Find(r.PathValue("id"))
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		var in struct {
+			Sessions bool `json:"sessions"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				fail(rw, err)
+				return
+			}
+		}
+		res, err := a.UninstallCLI()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		out := struct {
+			agent.Uninstalled
+			Trashed *DeletedSessions `json:"trashed,omitempty"`
+		}{Uninstalled: res}
+		if in.Sessions && res.Still == "" {
+			t := TrashAgentSessions(a.ID)
+			out.Trashed = &t
+		}
+		writeJSON(rw, out)
 	})
 	// quits the agent's desktop app and opens it again, so it reads what
 	// magpie wrote: the row's Restart, after the user said yes to it
@@ -1521,6 +1854,30 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
 		if err := a.RestartApp(ctx); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, state())
+	})
+	// its app signed in to another of the accounts it has been, or one of
+	// them forgotten (provider.SwitchAppSignIn: WorkBuddy's own sign-in)
+	mux.HandleFunc("POST /api/agents/signin/{id}", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Action, UID string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		var err error
+		switch in.Action {
+		case "switch":
+			err = provider.SwitchAppSignIn(r.PathValue("id"), in.UID)
+		case "forget":
+			err = provider.ForgetAppSignIn(r.PathValue("id"), in.UID)
+		default:
+			http.NotFound(rw, r)
+			return
+		}
+		if err != nil {
 			fail(rw, err)
 			return
 		}
@@ -1597,6 +1954,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		var how *agent.Connection
+		var linked agent.Linked
+		if act := r.PathValue("action"); act == "connect" || act == "disconnect" {
+			linked = agent.LinkedOf(a)
+		}
 		switch r.PathValue("action") {
 		case "reapply":
 			err = a.Reapply()
@@ -1610,7 +1971,8 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 				resumeOnWire(a)
 			}
 		case "disconnect":
-			err = a.Disconnect()
+			// the user's own: what magpie made for it goes too (Leave)
+			err = a.Leave()
 		default:
 			http.NotFound(rw, r)
 			return
@@ -1623,6 +1985,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if a.Notice != nil {
 			s.Notice = a.Notice()
 		}
+		withLinked(&s, linked)
 		s.Connected = how
 		writeJSON(rw, s)
 	})
@@ -1680,6 +2043,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		writeJSON(rw, state())
 	})
 	providerRoutes(mux, w)
+	providerGroupRoutes(mux)
 	importRoutes(mux)
 	usageRoutes(mux, w)
 	callerKeyRoutes(mux)
@@ -1687,6 +2051,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	sessionManageRoutes(mux, w)
 	backupRoutes(mux, w)
 	dataFolderRoutes(mux, w)
+	restartRoutes(mux, w)
 	mtlsRoutes(mux, w)
 	joinRoutes(mux)
 	httpsRoutes(mux, w)
@@ -1704,8 +2069,9 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		appPageRoutes(mux)
 		remoteRoutes(mux, w)
 	}
-	privacyModelRoutes(mux)
+	privacyModelRoutes(mux, w)
 	maskingRoutes(mux)
+	artifactRoutes(mux)
 	builtinRoutes(mux)
 	mux.HandleFunc("GET /api/settings", func(rw http.ResponseWriter, r *http.Request) {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -1723,20 +2089,20 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		if onFonts != nil && (!sameFont(in.UIFont, cur.UIFont) || !sameFont(in.CodeFont, cur.CodeFont)) {
+		if onFonts != nil && (!sameFont(in.UIFont, cur.UIFont) || !sameFont(in.CodeFont, cur.CodeFont) || in.FallbackFont != cur.FallbackFont) {
 			onFonts()
 		}
 		if (in.Dock != cur.Dock || in.DockWindow != cur.DockWindow || in.DockNever != cur.DockNever) && onDock != nil {
 			onDock(in)
 		}
 		// the cards the menu bar shows, any of them (TrayUsage is only the first),
-		// how often, with their logos or not, beside the bird or not, as
+		// how often, with their logos or not (Claude's or Anthropic's), beside the bird or not, as
 		// Windows' icon or not, and
 		// with their Pace numbers or not, with magpie's totals' cost or not,
 		// which of each subscription's windows, and the language the tooltip
 		// is in (yi_time), and the currency its totals' cost is in
 		if (!slices.Equal(settings.Load().TrayUsages, cur.TrayUsages) || in.TrayUsageEvery != cur.TrayUsageEvery ||
-			in.TrayNoLogos != cur.TrayNoLogos || in.TrayNoBird != cur.TrayNoBird || in.TrayNoNumber != cur.TrayNoNumber || in.TrayPace != cur.TrayPace ||
+			in.TrayNoLogos != cur.TrayNoLogos || in.TrayAnthropicMark != cur.TrayAnthropicMark || in.TrayNoBird != cur.TrayNoBird || in.TrayNoNumber != cur.TrayNoNumber || in.TrayPace != cur.TrayPace ||
 			in.TrayNoCost != cur.TrayNoCost || !maps.EqualFunc(in.TrayWindows, cur.TrayWindows, slices.Equal) || in.Lang != cur.Lang || in.ChineseUnits != cur.ChineseUnits ||
 			in.TrayCostIn() != cur.TrayCostIn()) && onTrayUsage != nil {
 			onTrayUsage()
@@ -1754,14 +2120,14 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// an update check that failed, without the proxy set just now, is
 		// tried again through it, not in six hours (#294), and marked so
 		// before this answers: the page stops asking on the old error
-		if strings.TrimSpace(in.Proxy) != strings.TrimSpace(cur.Proxy) && updates.json().State == "error" && updates.begin() {
+		if strings.TrimSpace(in.Proxy) != strings.TrimSpace(cur.Proxy) && updates.json().State == "error" && updates.beginAsked() {
 			go updates.run()
 		}
 		// another update channel: the feed is asked again on it, so the
 		// version row and the header's Update follow (a download from
 		// every version is dropped on Stable, run), unless automatic
 		// updates are off and nothing was found
-		if in.UpdateChannel != cur.UpdateChannel && (!in.NoAutoUpdate || updates.json().Latest != "") && updates.begin() {
+		if in.UpdateChannel != cur.UpdateChannel && (!in.NoAutoUpdate || updates.json().Latest != "") && updates.beginAsked() {
 			go updates.run()
 		}
 		writeJSON(rw, settingsState())
@@ -1802,6 +2168,26 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
+		wakeQuotaEvery() // which holds the background refresh too
+		writeJSON(rw, settingsState())
+	})
+	// how often the allowances are read in the background, 0 for off
+	// (Axel Burks on Discord)
+	mux.HandleFunc("POST /api/settings/quota-every", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Every int `json:"every"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		s.QuotaEvery = in.Every
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		wakeQuotaEvery()
 		writeJSON(rw, settingsState())
 	})
 	// whether magpie searches for a model whose provider searches by itself
@@ -1822,6 +2208,24 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// whether a search turn whose model has no fetch tool of its own gets
+	// magpie's guarded web_fetch (Settings › Models › Web search, #9030)
+	mux.HandleFunc("POST /api/settings/search-fetch", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			On bool `json:"on"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		s.SearchFetch = in.On
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// how many results a search that names no count is answered with
 	// (Settings › Models › Web search, #5545): 0 for the default; one
 	// out of range is refused by Save and nothing is written
@@ -1834,6 +2238,36 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		s := settings.Load()
 		if s.SearchCount != in.N {
 			s.SearchCount = in.N
+			if err := settings.Save(s); err != nil {
+				fail(rw, err)
+				return
+			}
+		}
+		writeJSON(rw, settingsState())
+	})
+	// what reads a page for web_fetch and the chat page's read_url (Settings
+	// › Models › Web search › Read pages with; iwinux on Discord): "" for
+	// magpie's own fetch, or a search API on the list a plugin gives that
+	// reads pages; any other is refused with nothing written
+	mux.HandleFunc("POST /api/settings/page-reader", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Vendor string `json:"vendor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Vendor != "" {
+			v, ok := provider.SearchVendorOf(in.Vendor)
+			listed := slices.ContainsFunc(provider.StoredSearchAPIs(), func(a provider.SearchAPI) bool { return a.Vendor == in.Vendor })
+			if !ok || v.Plugin == "" || !v.Reads || !listed {
+				http.Error(rw, fmt.Sprintf("%s is not a search API on the list that reads pages", in.Vendor), http.StatusBadRequest)
+				return
+			}
+		}
+		s := settings.Load()
+		if s.PageReader != in.Vendor {
+			s.PageReader = in.Vendor
 			if err := settings.Save(s); err != nil {
 				fail(rw, err)
 				return
@@ -1911,8 +2345,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// whether the agents' lists name a model with its provider's after it or
 	// alone (#335): their files are written again, and Codex asks again
 	mux.HandleFunc("POST /api/settings/plain-names", func(rw http.ResponseWriter, r *http.Request) {
-		// Mode is on, own (#92: not on the names the user gave) or off; a
-		// body of On alone is the two-way switch's, On meaning plain
+		// Mode is on, own (#92: not on the names the user gave), off, id
+		// (#8645: Model IDs as names) or first (Sinian__ on X: the
+		// provider before the name); a body of On alone is the two-way
+		// switch's, On meaning plain
 		var in struct {
 			On   bool
 			Mode string
@@ -1987,6 +2423,121 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		s := settings.Load()
 		s.GuideHidden = in.Hidden
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// the tray panel's Artifacts tab turned off, from the tab's menu, or
+	// shown again from Settings › General (PanelArtHidden)
+	mux.HandleFunc("POST /api/settings/panel-art", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Hidden bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.PanelArtHidden = in.Hidden
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// what the routing groups saved, shown or not: {"on"} is Routing
+	// savings everywhere (NoSavings), and On brings the small cards back
+	// too; {"card"} is the small cards alone (NoSavingsCard), which their
+	// × turns off and leaves the Routing groups page's panel be (chen, 12-05);
+	// {"panel"} is that panel alone (NoSavingsPanel), its Hide (chen, 12-06),
+	// and On brings it back as well; {"groups"} is the line under each
+	// group's Tokens row (NoGroupSavings, chen, 12-07), with a row of its
+	// own, and On brings it back too: On shows everything Off hid
+	// (OnurBennm on X)
+	mux.HandleFunc("POST /api/settings/savings", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On, Card, Panel, Groups *bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On == nil && in.Card == nil && in.Panel == nil && in.Groups == nil {
+			http.Error(rw, `send "on", "card", "panel" or "groups"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On != nil {
+			s.NoSavings = !*in.On
+			if *in.On {
+				s.NoSavingsCard, s.NoSavingsPanel, s.NoGroupSavings = false, false, false
+			}
+		}
+		if in.Card != nil {
+			s.NoSavingsCard = !*in.Card
+		}
+		if in.Panel != nil {
+			s.NoSavingsPanel = !*in.Panel
+		}
+		if in.Groups != nil {
+			s.NoGroupSavings = !*in.Groups
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// whether every routing group's Tokens row is shown (NoGroupTokens,
+	// chen on Discord, 12-09): the row's right-click Hide this line and
+	// Settings › General › Advanced's Tokens on group cards
+	mux.HandleFunc("POST /api/settings/group-tokens", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On *bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On == nil {
+			http.Error(rw, `send "on"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.NoGroupTokens = !*in.On
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// whether a plain open of magpie shows its window (OpenInTray; Alex on
+	// Discord): Settings › General › Advanced › Show window when magpie
+	// opens, read at the app's next start (plainOpenInTray)
+	mux.HandleFunc("POST /api/settings/open-window", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On *bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On == nil {
+			http.Error(rw, `send "on"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.OpenInTray = !*in.On
 		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
@@ -2084,6 +2635,23 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			c = &settings.AgentCompact{At: in.At, Full: in.Full}
 		}
 		if err := provider.SetAgentCompact(in.Agent, c); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// where in its window an agent compacts, a percent
+	// (settings.AgentCompactPcts): 0 is the agent's own default
+	mux.HandleFunc("POST /api/settings/agent-compact-pct", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Agent string
+			Pct   int
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetAgentCompactPct(in.Agent, in.Pct); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -2208,6 +2776,28 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// the model the Codex app's prompt suggestions go on: "" as Codex
+	// sends them, or a model's id (Codex's own setting turns them off)
+	mux.HandleFunc("POST /api/settings/codex-suggestions", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		v := strings.TrimSpace(in.Model)
+		if v != "" {
+			// a model or group magpie lists, not any name under a provider
+			if !slices.ContainsFunc(provider.Served(), func(e provider.Entry) bool { return e.ID == v || e.Group != "" && provider.SameRef(e.ID, v) }) {
+				fail(rw, fmt.Errorf("no model %s for Codex's prompt suggestions", v))
+				return
+			}
+		}
+		if err := provider.SetCodexSuggestionsModel(v); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// where Codex's requests for a thread's title go (#705): "" as Codex
 	// sends them, "off", or a model's id
 	// the models turned off for every request through magpie (#1867), each
@@ -2227,8 +2817,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// Settings › Proxy's Test (#2076): the address Cloudflare sees a request
 	// from through the proxy in force, and without it
 	mux.HandleFunc("POST /api/proxy/check", handleProxyCheck)
+	mux.HandleFunc("POST /api/egress/check", handleEgressCheck)
 	proxyRoutes(mux)
 	mux.HandleFunc("POST /api/pipelines/check", handlePipelineCheck)
+	mux.HandleFunc("POST /api/relay-check", handleRelayCheck)
 	mux.HandleFunc("POST /api/settings/codex-titles", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ Model string }
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -2372,12 +2964,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// a Codex account's own daily warm-up time: "06:00", "off", or "" to
 	// follow the one for all (#957)
 	mux.HandleFunc("POST /api/settings/codex-warm-at", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ User, At string }
+		var in struct{ User, At, Zone string } // Zone: the browser's, the time's (plugins#1346)
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
 			return
 		}
-		if err := provider.SetCodexWarmAt(in.User, in.At); err != nil {
+		if err := provider.SetCodexWarmAt(in.User, in.At, in.Zone); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -2396,7 +2988,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		if strings.TrimSpace(in.User) == "" {
-			fail(rw, fmt.Errorf("which Codex account?"))
+			fail(rw, fmt.Errorf("which ChatGPT account?"))
 			return
 		}
 		set := func() error { return provider.SetCodexAutoReset(in.User, in.On) }
@@ -2423,6 +3015,35 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// which Codex resets are spent by themselves, by the days they have
+	// left: at least Least and at most Most, 0 for no bound (both 0 is
+	// every one, the default)
+	mux.HandleFunc("POST /api/settings/codex-reset-days", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Least, Most int }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetCodexResetDays(in.Least, in.Most); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// how many hours before a used-up week renews no Codex reset is spent
+	// by itself for it, 0 for never (the default; Steve055s on X)
+	mux.HandleFunc("POST /api/settings/codex-reset-wait", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Hours int }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetCodexResetWait(in.Hours); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// whether a Codex account spends its credits once its allowance is
 	// used up, the Usage card's toggle, set on its own, and with Last
 	// whether only after everything else (left as it is when not sent)
@@ -2438,7 +3059,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		if strings.TrimSpace(in.User) == "" {
-			fail(rw, fmt.Errorf("which Codex account?"))
+			fail(rw, fmt.Errorf("which ChatGPT account?"))
 			return
 		}
 		// on alone keeps first or last as it was; either said sets it,
@@ -2517,6 +3138,37 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		s := settings.Load()
 		s.QoderCheckin = in.On
 		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// a relay's daily check-in, on or off, by provider id
+	mux.HandleFunc("POST /api/settings/relay-checkin", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Provider string
+			On       bool
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetRelayCheckin(in.Provider, in.On); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// one check-in's own time of day, by its By ("relay:<id>",
+	// "plugin:<id>", "trae", "" WorkBuddy's): "21:30", or "" to follow the
+	// time for every vendor (dsl_492)
+	mux.HandleFunc("POST /api/settings/checkin-at", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ By, At, Zone string } // Zone: the browser's, the time's (plugins#1346)
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetCheckinAt(in.By, in.At, in.Zone); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -2718,9 +3370,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// the Usage page's order of its cards, which the tray panel's Allowances
 	// tab follows, what that tab leaves out, the clients the page's Agents
 	// list leaves out, the allowance cards its Overview leaves out
-	// (CardsHidden), and a client it counts as one of the agents (Count,
-	// #1958; As "" counts it on its own again), in magpie's settings; one
-	// not sent stays as it is
+	// (CardsHidden), a client it counts as one of the agents (Count,
+	// #1958; As "" counts it on its own again), and a provider whose cards
+	// it shows inside another's (Bound; To "" shows them on their own
+	// again), in magpie's settings; one not sent stays as it is
 	mux.HandleFunc("POST /api/usage/arrange", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Order         *[]string
@@ -2729,6 +3382,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			CardsHidden   *[]string
 			WindowsHidden *[]string
 			Count         *struct{ Client, As string }
+			Bound         *struct{ From, To string }
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -2742,6 +3396,14 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 				return
 			}
 			s.ClientAgents = m
+		}
+		if in.Bound != nil {
+			m, err := bindUsage(s.UsageBound, in.Bound.From, in.Bound.To)
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			s.UsageBound = m
 		}
 		if in.Order != nil {
 			s.UsageOrder = *in.Order
@@ -2982,12 +3644,14 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	})
 	// the Bark target every alert also goes to, and the time of the daily
 	// summary (EV_John_Liu on X). A field left out stays; the key, "" takes it
-	// away. The key is written and never read back by the page.
+	// away. The key is written and never read back by the page. zone is
+	// the browser's, which the time was typed in (plugins#1346).
 	mux.HandleFunc("POST /api/settings/bark", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Server *string `json:"server"`
 			Key    *string `json:"key"`
 			Daily  *string `json:"daily"`
+			Zone   string  `json:"zone"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -3002,11 +3666,13 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		if in.Daily != nil {
 			s.BarkDaily = *in.Daily
+			s.SetClockZone(settings.ClockBarkDaily, in.Zone)
 		}
 		if err := settings.CheckBark(s.BarkServer, s.BarkKey, s.BarkDaily); err != nil {
 			fail(rw, err)
 			return
 		}
+		summaryNeedsChannel(&s)
 		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
@@ -3021,10 +3687,160 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, fmt.Errorf("no Bark device key is set"))
 			return
 		}
-		title, body := barkTestText(trayLang(s.Lang, systemLang))
+		title, body := barkTestText(trayLang(s.Lang, systemLang), "Bark")
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		if err := bark.Push(ctx, t, title, body); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, map[string]bool{"ok": true})
+	})
+	// a Telegram bot's token and chat, a Discord webhook (gandli on X),
+	// Pushover's token and user key (VersunPan on X), a DingTalk robot's
+	// webhook and signing secret and a ServerChan SendKey (yingxianyu on
+	// X), that every alert and the daily summary also go to. A field left
+	// out stays; "" takes it away, and DingTalk's webhook taken away takes
+	// its secret too. The tokens, the webhooks, the user key, the secret
+	// and the SendKey are written and never read back by the page.
+	// telegramAPI is the Bot API server Telegram's go to, "" Telegram's own
+	// (Hexguu on X); it is no secret, and Save checks it and keeps it with
+	// no slash at its end.
+	mux.HandleFunc("POST /api/settings/alert-channels", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			TelegramToken  *string `json:"telegramToken"`
+			TelegramChat   *string `json:"telegramChat"`
+			TelegramAPI    *string `json:"telegramAPI"`
+			DiscordWebhook *string `json:"discordWebhook"`
+			PushoverToken  *string `json:"pushoverToken"`
+			PushoverUser   *string `json:"pushoverUser"`
+			DingTalkHook   *string `json:"dingtalkWebhook"`
+			DingTalkSecret *string `json:"dingtalkSecret"`
+			ServerChanKey  *string `json:"serverChanKey"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		if in.TelegramToken != nil {
+			s.TelegramToken = *in.TelegramToken
+		}
+		if in.TelegramChat != nil {
+			s.TelegramChat = *in.TelegramChat
+		}
+		if in.TelegramAPI != nil {
+			s.TelegramAPI = *in.TelegramAPI
+		}
+		if in.DiscordWebhook != nil {
+			s.DiscordWebhook = *in.DiscordWebhook
+		}
+		if in.PushoverToken != nil {
+			s.PushoverToken = *in.PushoverToken
+		}
+		if in.PushoverUser != nil {
+			s.PushoverUser = *in.PushoverUser
+		}
+		if in.DingTalkSecret != nil {
+			s.DingTalkSecret = *in.DingTalkSecret
+		}
+		if in.DingTalkHook != nil {
+			if s.DingTalkWebhook = *in.DingTalkHook; strings.TrimSpace(s.DingTalkWebhook) == "" {
+				s.DingTalkSecret = ""
+			}
+		}
+		if in.ServerChanKey != nil {
+			s.ServerChanKey = *in.ServerChanKey
+		}
+		if err := settings.CheckTelegram(s.TelegramToken, s.TelegramChat); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.CheckDiscord(s.DiscordWebhook); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.CheckPushover(s.PushoverToken, s.PushoverUser); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.CheckDingTalk(s.DingTalkWebhook, s.DingTalkSecret); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.CheckServerChan(s.ServerChanKey); err != nil {
+			fail(rw, err)
+			return
+		}
+		summaryNeedsChannel(&s)
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// the update webhook a container calls to be updated (update.Hook;
+	// Sunwuyuan on Discord), and its token: written and never read back by
+	// the page, as the alert channels' are. A field left out stays; ""
+	// takes it away, and the address taken away takes its token too.
+	mux.HandleFunc("POST /api/settings/update-hook", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Hook  *string `json:"hook"`
+			Token *string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		if in.Hook != nil {
+			if s.UpdateHook = strings.TrimSpace(*in.Hook); s.UpdateHook == "" {
+				s.UpdateHookToken = ""
+			}
+		}
+		if in.Token != nil {
+			s.UpdateHookToken = *in.Token
+		}
+		if err := settings.CheckUpdateHook(s.UpdateHook, s.UpdateHookToken); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// a message to the saved Telegram chat, Discord webhook, Pushover user,
+	// DingTalk robot or ServerChan SendKey, to see that it arrives
+	mux.HandleFunc("POST /api/alert-channels/test", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			To string `json:"to"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		s := settings.Load()
+		var c *channel
+		for _, x := range channels(s) {
+			if x.name == in.To && x.name != "bark" {
+				c = &x
+			}
+		}
+		name := channelName(in.To, "en")
+		if name == "" {
+			fail(rw, fmt.Errorf("no such alert channel: %q", in.To))
+			return
+		}
+		if c == nil {
+			fail(rw, fmt.Errorf("%s isn't set", name))
+			return
+		}
+		title, body := barkTestText(trayLang(s.Lang, systemLang), channelName(in.To, trayLang(s.Lang, systemLang)))
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		if err := c.send(ctx, title, body); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -3057,13 +3873,16 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		writeJSON(rw, settingsState())
 	})
 	// a web search API added, given a new key or address, switched on or
-	// off, or taken away; or the APIs put in a new order (#2286)
+	// off, or taken away; or the APIs put in a new order (#2286); or those
+	// asked together named (Mix: two or more, or none for one at a time,
+	// #2845)
 	mux.HandleFunc("POST /api/settings/search-api", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Vendor, Key, URL, Pick string
 			Remove                 bool
 			On                     *bool
 			Arrange                []string
+			Mix                    []string
 			// Append: the keys typed for an API added before go after its
 			// own, which stay, rather than in their place
 			Append bool
@@ -3076,6 +3895,8 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		switch {
 		case in.Arrange != nil:
 			err = provider.ArrangeSearchAPIs(in.Arrange)
+		case in.Mix != nil:
+			err = provider.MixSearchAPIs(in.Mix)
 		case in.Remove:
 			err = provider.RemoveSearchAPI(in.Vendor)
 		case in.On != nil:
@@ -3274,6 +4095,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		rw.WriteHeader(http.StatusNoContent)
 	})
 	agentModelsAPI(mux)
+	agentsOffAPI(mux)
 	speedsAPI(mux)
 	modelPriceRoutes(mux)
 	devListen(mux)
@@ -3321,17 +4143,79 @@ func held(h http.Handler) http.Handler {
 			// 5x the CPU.
 			defer tightenGC()()
 		}
-		if !(api && r.Method == http.MethodGet) && r.URL.Path != "/api/update/using" && r.URL.Path != "/api/page-away" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Path != "/api/update/using" && r.URL.Path != "/api/page-away" && r.URL.Path != "/api/egress/check" && r.URL.Path != "/api/page" {
 			// anything that may have written drops what was held, once it
-			// has answered with it (a page's word of input writes nothing)
+			// has answered with it (a page's word of input writes nothing,
+			// nor does a way-out lookup, which Claude's editor makes as it
+			// opens and whose result the providers' rows read live: #8072,
+			// nor the Plugins page's opening counted, which no list reads:
+			// #7605).
+			// A GET writes nothing, under /api or not: the page's own
+			// files, icons and logos each dropped every provider's, agent's
+			// and catalog's lists, ~90 a page open, and the next read
+			// built them all again (#2278)
 			defer provider.Changed()
+			if api {
+				// and one from magpie's own window (noFramedAPI), not a
+				// plugin's page, is the user's own change, which a list
+				// named for the Codex app reaches the running app for at
+				// once (ashh on Discord: a provider added or dragged
+				// waited for a restart)
+				provider.UserAsked()
+			}
 		}
 		h.ServeHTTP(rw, r)
 	})
 }
 
+// stateSettings is s without the credentials Settings' own read keeps on
+// disk (settingsState), for /api/state, which is polled, and the start's
+// read of the last one (lastKnown), which puts today's settings in it
+func stateSettings(s settings.Settings) settings.Settings {
+	s.Proxies, s.LANKey, s.BarkKey, s.GitHubToken = nil, "", "", ""
+	s.TelegramToken, s.DiscordWebhook = "", ""
+	s.PushoverToken, s.PushoverUser = "", ""
+	s.DingTalkWebhook, s.DingTalkSecret, s.ServerChanKey = "", "", ""
+	s.UpdateHook, s.UpdateHookToken = "", ""
+	return s
+}
+
+// agentNames are as' names, in order.
+func agentNames(as []*agent.Agent) []string {
+	var out []string
+	for _, a := range as {
+		out = append(out, a.Name)
+	}
+	return out
+}
+
+// menuConnect keeps a row's MenuConnect only while that agent is here and
+// not connected, as agent.MenuNotOn judges it, from the Wired its own row
+// was read with rather than reading its config again on every poll
+func menuConnect(rows []agentJSON) {
+	wired := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		wired[r.ID] = r.Wired
+	}
+	for i, r := range rows {
+		if on, here := wired[r.MenuConnect]; !here || on {
+			rows[i].MenuConnect = ""
+		}
+	}
+}
+
+// withLinked adds to s's notice what the change to a switched in the
+// agents linked to it (agent.Linked: Orca with the Codex it runs)
+func withLinked(s *stateJSON, l agent.Linked) {
+	if said := l.Said(); said != "" {
+		s.Notice = strings.TrimSpace(s.Notice + " " + said)
+	}
+}
+
 func state() stateJSON {
 	s := stateJSON{Agents: []agentJSON{}, Profiles: []profileJSON{}, Catalog: catalog.Source(), Settings: settings.Shared()} // only encoded, never changed
+	s.Settings = stateSettings(s.Settings)
+	s.JSRoutings = middleware.Routings()
 	// state() is asked for after nearly every click, so the rate — a
 	// network fetch once every TTL — is only worth its rare latency when
 	// cny is actually chosen; usd never looks at it
@@ -3339,8 +4223,11 @@ func state() stateJSON {
 		s.FX = costFX(s.Settings)
 	}
 	s.Unlisted = unlistedModels()
+	s.KeptToAgent = keptModels()
+	s.Fetching = provider.PluginListsComing()
 	s.CLIBehind = cliBehind()
 	s.ConfigBlocked = configBlocked()
+	s.Gateway = gateway.URL()
 	if served.Load() == nil {
 		s.GatewayOther = gatewayOther.Load()
 		s.GatewayHeld = gateway.LastHeld()
@@ -3355,6 +4242,7 @@ func state() stateJSON {
 		s.Clients = append(s.Clients, clientJSON{ID: a.ID, Name: a.Name, Icon: a.Icon})
 	}
 	detected := agent.DetectedIn(all)
+	ranBy := agent.RanBy(detected)
 	now := make(map[string]map[string]string, len(detected))
 	for _, a := range detected {
 		if a.Follow != nil {
@@ -3380,6 +4268,19 @@ func state() stateJSON {
 		} else {
 			aj.Source = a.Source()
 			aj.Failover = a.FailingOver != nil && a.FailingOver()
+			if a.ThroughApp != nil {
+				aj.Through = a.ThroughApp()
+			}
+		}
+		if a.Runs != nil {
+			aj.Runs = agentNames(a.Runs())
+		}
+		if a.MenuIn != nil && aj.Wired {
+			aj.MenuIn, aj.MenuOff = a.MenuIn()
+			aj.MenuConnect = agent.MenuOfHere(a) // kept below only if that one isn't connected
+		}
+		if aj.Wired {
+			aj.Along = agentNames(agent.Along(a, ranBy))
 		}
 		if a.ID == "codex" && a.WSL == "" {
 			aj.AppSnag = provider.CodexAppSnagged()
@@ -3438,12 +4339,17 @@ func state() stateJSON {
 		aj.Command = agentLine(a, aj.Launch, runtime.GOOS)
 		aj.Terminal = terminalHere() && aj.Command != ""
 		aj.OpenApp = a.ID == "codex" && codexOpensApp()
+		if !aj.Wired {
+			aj.SignIns = provider.AppSignIns(a.ID)
+		}
+		aj.Env = library.GivesEnv(a)
 		if a.Native != nil {
 			native := a.Native.Read()
 			aj.Native = &native
 		}
 		s.Agents = append(s.Agents, aj)
 	}
+	menuConnect(s.Agents)
 	if ps, err := profile.Load(); err == nil {
 		for _, n := range profile.Names(ps) {
 			pj := profileJSON{Name: n, Summary: profile.Summary(ps[n]), Agents: profile.DetailsIn(ps[n], all), InUse: profile.InUse(ps[n], detected, now)}
@@ -3713,6 +4619,39 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 	return tag
 }
 
+// joinPIDs is pids as "12, 34", for an error's map of strings.
+func joinPIDs(pids []int) string {
+	s := make([]string, len(pids))
+	for i, p := range pids {
+		s[i] = strconv.Itoa(p)
+	}
+	return strings.Join(s, ", ")
+}
+
+// agyUnlistedSaid is a refused agy switch when the processes couldn't be
+// listed, in an i18n.js key.
+const agyUnlistedSaid = "magpie couldn't tell whether agy or the Antigravity app is running, so nothing was changed. Try again"
+
+// agyTurnSaid is a refused agy switch while a turn is under way, in an
+// i18n.js key.
+const agyTurnSaid = "agy or the Antigravity app is in the middle of a turn; switch once it has finished"
+
+// agyRunningSaid is a refused agy switch in an i18n.js key, its pids in
+// {pids} (the plugin's among them) and {plugin}. The plugin's agy alone
+// needs no quitting: it ends by itself.
+func agyRunningSaid(r provider.AgyRunning) string {
+	agy := len(r.PIDs) > 0 || len(r.Plugin) > 0 && r.App
+	switch {
+	case r.App && agy:
+		return "Quit the Antigravity app and agy (pid {pids}) first: while they run they keep the account they started on and write it back over a switch. Nothing was changed"
+	case r.App:
+		return "Quit the Antigravity app first: while it runs it keeps the account it started on and writes it back over a switch. Nothing was changed"
+	case len(r.PIDs) > 0:
+		return "Quit agy (pid {pids}) first: while it runs it keeps the account it started on and writes it back over a switch. Nothing was changed"
+	}
+	return "The Antigravity CLI plugin's agy (pid {plugin}) is still on agy's account; it ends by itself within ten minutes, then switch. Nothing was changed"
+}
+
 func fail(rw http.ResponseWriter, err error) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.WriteHeader(http.StatusBadRequest)
@@ -3735,6 +4674,49 @@ func fail(rw http.ResponseWriter, err error) {
 			out["code"], out["blocked"] = "config_blocked", b
 		}
 	}
+	// a proxy's failure magpie can explain (netproxy.Why), said in the
+	// reader's language, Go's words beside it
+	var why *netproxy.Why
+	if errors.As(err, &why) {
+		out["code"], out["why"], out["addr"], out["was"], out["now"] = "proxy_why", why.Why, why.Addr, why.Was, why.Now
+		if why.Err != nil {
+			out["detail"] = redactProxyErr(why.Err.Error())
+		}
+	}
+	// a remote MCP server whose sign-in magpie never got an answer from:
+	// the network, said in the reader's language with the way it went,
+	// not Go's words alone (CHENGJIAHEGOXIS on X)
+	var unreachable *mcpauth.UnreachableError
+	if errors.As(err, &unreachable) {
+		out["code"], out["host"], out["proxy"] = "unreachable", unreachable.Host, unreachable.Proxy
+		out["detail"] = redactProxyErr(unreachable.Err.Error())
+		out["error"] = redactProxyErr(out["error"])
+		out["said"] = unreachableSaid[unreachable.Proxy != ""]
+	}
+	// a switch of agy's sign-in refused while agy or the Antigravity app
+	// runs on it (#1908): what runs, said in the reader's language
+	var agyRunning *provider.AgyRunning
+	if errors.As(err, &agyRunning) {
+		out["code"], out["said"], out["pids"], out["plugin"] = "agy_running", agyRunningSaid(*agyRunning), joinPIDs(append(slices.Clone(agyRunning.PIDs), agyRunning.Plugin...)), joinPIDs(agyRunning.Plugin)
+	}
+	var agyTurn *provider.AgyTurnError
+	if errors.As(err, &agyTurn) {
+		out["code"], out["said"] = "agy_turn", agyTurnSaid
+	}
+	var agyUnlisted *provider.AgyUnlistedError
+	if errors.As(err, &agyUnlisted) {
+		out["code"], out["said"] = "agy_unlisted", agyUnlistedSaid
+	}
+	// Orca's Disconnect, refused while it is on through the user's own
+	// Codex and Claude Code (eerttreeeert on X), said in the reader's
+	// language
+	var follows *agent.FollowsError
+	if errors.As(err, &follows) {
+		out["code"], out["said"], out["app"], out["agents"] = "follows", agent.FollowsSaid(len(follows.Agents)), follows.App, strings.Join(follows.Agents, ", ")
+		if len(follows.Agents) > 0 {
+			out["agent"] = follows.Agents[0]
+		}
+	}
 	var noModels *agent.NoModelsError
 	if errors.As(err, &noModels) {
 		out["code"] = "no_models"
@@ -3753,6 +4735,22 @@ func fail(rw http.ResponseWriter, err error) {
 			out["code"] = "signed_in_only"
 		}
 	}
+	// a shared group usemagpie.ai took down, or no site to share on: an
+	// i18n.js key (said)
+	if code, said := groupGone(err); code != "" {
+		out["code"], out["said"] = code, said
+	}
+	if code, said := libGone(err); code != "" {
+		out["code"], out["said"] = code, said
+	}
+	// a skill's download that broke partway, or that the reader stopped
+	// (library/download.go), said in the reader's language
+	var partway *library.PartwayError
+	if errors.As(err, &partway) {
+		out["code"], out["said"], out["detail"] = "download_partway", library.PartwaySaid, partway.Err.Error()
+	} else if errors.Is(err, library.ErrCancelled) {
+		out["code"], out["said"] = "download_cancelled", "Download cancelled"
+	}
 	// a text that isn't a group to import (laincatx on X), said in the
 	// reader's language
 	var share *provider.ShareError
@@ -3770,6 +4768,12 @@ func fail(rw http.ResponseWriter, err error) {
 		} else if admin.Err != nil {
 			out["reason"] = admin.Err.Error()
 		}
+	}
+	// an agent's uninstall whose command failed: what it printed, for
+	// the sheet to show
+	var un *agent.UninstallError
+	if errors.As(err, &un) {
+		out["code"], out["command"], out["output"] = "uninstall_failed", un.Command, un.Output
 	}
 	// a bun this Windows or processor can't run at all: said, with what
 	// to do, in the reader's language (zgcwkj on Discord)
@@ -3830,6 +4834,38 @@ func editRedactRule(rules []redact.Rule, at int, was, to redact.Rule) ([]redact.
 	return next, nil
 }
 
+// bindUsage is the user's UsageBound with from's cards shown inside to's
+// on the Overview, or on their own again when to is "". One level only: a
+// provider is not bound to itself, to one bound on, nor while others are
+// shown inside its own card.
+func bindUsage(m map[string]string, from, to string) (map[string]string, error) {
+	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+	if from == "" {
+		return nil, fmt.Errorf("no provider to bind")
+	}
+	out := maps.Clone(m)
+	if out == nil {
+		out = map[string]string{}
+	}
+	if to == "" {
+		delete(out, from)
+		return out, nil
+	}
+	if to == from {
+		return nil, fmt.Errorf("%s can't be shown inside its own card", from)
+	}
+	if on, ok := out[to]; ok {
+		return nil, fmt.Errorf("%s is shown inside %s already", to, on)
+	}
+	for k, v := range out {
+		if v == from {
+			return nil, fmt.Errorf("%s shows %s inside its card", from, k)
+		}
+	}
+	out[from] = to
+	return out, nil
+}
+
 // countClient is the user's ClientAgents with client counted as the agent
 // as (#1958), or on its own again when as is "". Only a client magpie
 // doesn't know is counted as another, and only as an agent it knows: an
@@ -3864,6 +4900,15 @@ func countClient(m map[string]string, client, as string) (map[string]string, err
 var bunSaid = map[string]string{
 	"windows": "Bun, which runs plugins, can't start on this version of Windows: it needs Windows 10 version 1809 or later, or Windows Server 2019 or later. Update Windows to use plugins, or set MAGPIE_BUN to a bun that runs here.",
 	"cpu":     "Bun, which runs plugins, can't start on this computer's processor: it needs an x64 processor with SSE4.2 (Intel or AMD from 2008 on; in a virtual machine, a CPU type that passes it through). Run magpie on such a processor to use plugins, or set MAGPIE_BUN to a bun that runs here.",
+}
+
+// unreachableSaid is what the page says for a remote MCP server magpie
+// got no answer from when starting its sign-in, by whether the request
+// went through a proxy: an i18n.js key like bunSaid's, with {host},
+// {proxy} and {detail} filled from the reply
+var unreachableSaid = map[bool]string{
+	false: "magpie got no answer from {host}, going direct with no proxy, so the sign-in couldn't start. The server's sign-in isn't the problem: the network between this computer and {host} is. Give magpie a proxy in Settings › Network and sharing, or try another network, then click Sign in again ({detail})",
+	true:  "magpie got no answer from {host} through the proxy {proxy}, so the sign-in couldn't start. The server's sign-in isn't the problem: the way to {host} is. Check that the proxy reaches {host}, or pick another in Settings › Network and sharing, then click Sign in again ({detail})",
 }
 
 // linkSaid is what the page says for an app's import link that nothing

@@ -96,7 +96,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await browser.close();
     });
     const open = async (lang, posts) => {
-      const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
+      // 900 tall: the Update by themselves switch sits over the list since
+      // #8487, and the clicks below are made where the rows are, unscrolled
+      const ctx = await browser.newContext({ viewport: { width: 980, height: 900 } });
       await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
@@ -111,7 +113,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForFunction(() => !document.querySelector("#view-library").getAnimations({ subtree: true }).some((a) => a.playState === "running" && isFinite(a.effect.getComputedTiming().endTime)));
       return page;
     };
-    const row = (page, name) => page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name) }) });
+    const row = (page, name) => page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name) }) });
     const click = async (page, loc) => {
       // a click where the button is: Playwright's own click scrolls a
       // thing it finds still moving into view, which the reader's doesn't
@@ -136,6 +138,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const b = r.locator("button.action");
         assert.equal(await b.getAttribute("title"), w.bring);
         await click(page, b);
+        await click(page, page.locator(".proto-menu .pm-go"));
         await page.waitForFunction(() => ![...document.querySelectorAll("#view-library .lib-row .name")].some((n) => n.textContent === "hand" && n.closest(".lib-row").querySelector("button.action")));
         assert.deepEqual(posts, [{ import: "hand" }]);
         await page.close();

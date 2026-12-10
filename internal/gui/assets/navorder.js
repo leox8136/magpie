@@ -17,7 +17,8 @@ window.navHome = [...nav.querySelectorAll(":scope > .nav-gl:not([data-plugin-pag
 
 // the built-in pages put in that order, the phone's tab bar's too
 // (phonetabs.js reads #nav); a group's name goes while the order is the
-// reader's own, and comes back with the home order
+// reader's own, and comes back with the home order, folding as before
+// (pluginfold.js; its folds wait while the order is the reader's own)
 window.navArrange = function () {
   const home = navHome, vs = home.flatMap((e) => e.dataset.view || []), o = navOrder(vs), own = o.join() !== vs.join();
   let prev = null;
@@ -26,6 +27,11 @@ window.navArrange = function () {
     while (nx?.matches(".nav-sub, .thumb")) nx = nx.nextElementSibling;
     if (nx !== e) nav.insertBefore(e, nx);
     prev = e;
+    // a plugin's page in this built-in's place (pluginpages.js) goes with
+    // it, when the order is put on after that tab is there (eisen0419, #7335)
+    const repl = e.dataset?.replaced && nav.querySelector(`button[data-plugin-page][data-view="${CSS.escape(e.dataset.replaced)}"]`);
+    if (repl) { if (e.nextElementSibling !== repl) e.after(repl); prev = repl; }
   }
-  for (const e of home) if (!e.dataset.view) own ? e.remove() : e.dataset.en && (e.textContent = t(e.dataset.en));
+  nav.classList.toggle("nav-own", own);
+  for (const e of home) if (!e.dataset.view) own ? e.remove() : e.dataset.en && ((e.querySelector("[data-en]") || e).textContent = t(e.dataset.en), window.pluginFold?.(e));
 };

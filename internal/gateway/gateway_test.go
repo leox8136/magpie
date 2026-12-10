@@ -19,6 +19,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // fake is an upstream that records what it got and replies with a script.
@@ -80,8 +81,8 @@ func setup(t *testing.T, proto provider.Protocol, f *fake) *httptest.Server {
 	t.Helper()
 	noRests()
 	t.Cleanup(noRests)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", testenv.TempDir(t))
+	t.Setenv("XDG_CACHE_HOME", testenv.TempDir(t))
 	up := httptest.NewServer(f)
 	t.Cleanup(up.Close)
 	p := provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}}
@@ -108,10 +109,16 @@ func noRests() {
 	restingUntil.m = map[string]time.Time{}
 	restingUntil.note = map[string]Rest{}
 	restingUntil.lifted = map[string]time.Time{}
+	restingUntil.renewAsked = nil
+	restingUntil.askedResting = nil
 	restingUntil.Unlock()
 	codexHolds.Lock()
 	codexHolds.m = nil
 	codexHolds.Unlock()
+	limitNotices.Lock()
+	limitNotices.m = map[string]LimitNotice{}
+	limitNotices.Unlock()
+	noticesDropped.Store(false)
 }
 
 func post(t *testing.T, path, body string) (int, string) {
@@ -198,7 +205,8 @@ func TestAnthropicClientFallsBackFromChatToResponses(t *testing.T) {
 	if json.Unmarshal(f.chatBody, &chat) != nil || json.Unmarshal(f.responsesBody, &responses) != nil {
 		t.Fatalf("bad translated requests: chat=%s responses=%s", f.chatBody, f.responsesBody)
 	}
-	if chat["stream"] != true || responses["stream"] != true || responses["model"] != "m1" {
+	// asked whole on both, as the client asked (wholeAsAsked)
+	if chat["stream"] != false || responses["stream"] != false || responses["model"] != "m1" {
 		t.Errorf("requests: chat=%v responses=%v", chat, responses)
 	}
 	var out struct {
@@ -454,6 +462,9 @@ func TestWrongEndpoint(t *testing.T) {
 		// WandAPI's 404 for gpt-6.1-terra, its 181 bytes as sent (equinox0253
 		// on X, 11-13): the entry protocol named in other words
 		{404, wandAPINoSource, true},
+		// sub2api's 403 for a group not let dispatch Messages (Sidrune AI,
+		// 11-20)
+		{403, sub2apiNoDispatch, true},
 		// new-api's words for a model no channel serves (written from
 		// memory, not from the report): the model, not the API
 		{400, `{"error":{"message":"当前分组 default 下对于模型 gone 无可用渠道"}}`, false},
@@ -550,7 +561,7 @@ func TestChatClientAnthropicUpstream(t *testing.T) {
 	// the system prompt and the conversation so far are marked for caching
 	if !strings.Contains(string(f.got), `"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}]`) ||
 		!strings.Contains(string(f.got), `{"type":"text","text":"ls","cache_control":{"type":"ephemeral"}}`) ||
-		up["max_tokens"] != float64(50) || up["temperature"] != 0.2 || up["stream"] != true {
+		up["max_tokens"] != float64(50) || up["temperature"] != 0.2 || up["stream"] != false {
 		t.Errorf("upstream: %s", f.got)
 	}
 	if f.head.Get("x-api-key") != "k" || f.head.Get("anthropic-version") == "" {

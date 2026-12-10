@@ -21,6 +21,8 @@ import (
 // A day's counts are a file of their own beside its records,
 // checked-<day>.json, written over whole (temp and rename) at most every
 // checkedEvery while turns come in, kept and cleared as the records are.
+// Restored adds two reply counts to it: places put back, and placeholders
+// it no longer had a value for.
 
 // checkedEvery is how long a count waits in memory before its day's file
 // is written again.
@@ -35,6 +37,9 @@ type Looked struct {
 	Masked int `json:"masked"`
 	// Whole: turns sent as written to a model the user set to go unmasked
 	Whole int `json:"whole,omitempty"`
+	// Rules: turns of Looked with texts the local model hadn't read when
+	// its wait ran out, which the rules masked alone (plugins#1749)
+	Rules int `json:"rules,omitempty"`
 }
 
 // tally is an agent's counts in a day's file.
@@ -42,6 +47,10 @@ type tally struct {
 	Looked int `json:"looked,omitempty"`
 	Masked int `json:"masked,omitempty"`
 	Whole  int `json:"whole,omitempty"`
+	Rules  int `json:"rules,omitempty"`
+	// PutBack and NotPutBack are places in an answer, told by Restored.
+	PutBack    int `json:"putBack,omitempty"`
+	NotPutBack int `json:"notPutBack,omitempty"`
 }
 
 var checked struct {
@@ -58,36 +67,72 @@ var checked struct {
 // model the user set to go unmasked. A turn with no agent named is
 // counted as "other".
 func Checked(agent string, masked, changed bool) {
+	count(agent, func(c *tally) {
+		switch {
+		case !masked:
+			c.Whole++
+		case changed:
+			c.Looked++
+			c.Masked++
+		default:
+			c.Looked++
+		}
+	})
+}
+
+// RulesAlone counts a request of agent's with texts the local model
+// hadn't read when its wait ran out: a chat turn counted by Checked, or
+// any other request masking read (a search's query, Jev's view of a
+// turn, a prompt). The rules masked them alone, which the page says, as
+// the log alone did (plugins#1749).
+func RulesAlone(agent string) {
+	count(agent, func(c *tally) { c.Rules++ })
+}
+
+// count adds to agent's counts for today what add does, and has the
+// day's file written.
+func count(agent string, add func(*tally)) {
+	countDay(clock().Local().Format(dayForm), agent, add)
+}
+
+// countDay adds to agent's counts for day what add does, and has the day's
+// file written.
+func countDay(day, agent string, add func(*tally)) {
 	if agent == "" {
 		agent = "other"
 	}
-	d := clock().Local().Format(dayForm)
 	checked.mu.Lock()
 	defer checked.mu.Unlock()
-	c := checkedDay(d)[agent]
+	c := checkedDay(day)[agent]
 	if c == nil {
 		c = &tally{}
-		checked.days[d][agent] = c
+		checked.days[day][agent] = c
 	}
-	switch {
-	case !masked:
-		c.Whole++
-	case changed:
-		c.Looked++
-		c.Masked++
-	default:
-		c.Looked++
-	}
+	add(c)
 	if inTest() {
 		return
 	}
 	if checked.dirty == nil {
 		checked.dirty = map[string]bool{}
 	}
-	checked.dirty[d] = true
+	checked.dirty[day] = true
 	if checked.timer == nil {
 		checked.timer = time.AfterFunc(checkedEvery, flushChecked)
 	}
+}
+
+// restoredOver is the places answers put back, and the placeholders they
+// could not, over days.
+func restoredOver(days []string) (putBack, notPutBack int) {
+	checked.mu.Lock()
+	defer checked.mu.Unlock()
+	for _, d := range days {
+		for _, c := range checkedDay(d) {
+			putBack += c.PutBack
+			notPutBack += c.NotPutBack
+		}
+	}
+	return putBack, notPutBack
 }
 
 // checkedDay is day d's counts, read from its file the first time;
@@ -217,6 +262,7 @@ func lookedOver(days []string) []Looked {
 			l.Looked += c.Looked
 			l.Masked += c.Masked
 			l.Whole += c.Whole
+			l.Rules += c.Rules
 		}
 	}
 	out := []Looked{}

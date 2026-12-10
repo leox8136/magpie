@@ -1,13 +1,16 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +25,11 @@ import (
 // ~/.gemini/antigravity/conversations/<conversation id>.db (Insiders uses
 // ~/.gemini/antigravity-insiders/conversations), written in WAL
 // mode while it runs. Its messages are encrypted at rest; the figures read
-// here are not. As Antigravity 2.23.0 on macOS writes them (yygutn's real
+// here are not. What was said is also written in plain text beside it,
+// brain/<conversation id>/.system_generated/logs/transcript_full.jsonl
+// (antigravityTranscript): the steps as agy CLI writes them, user turns,
+// replies, tool calls and their results, which the session viewer reads
+// (@yansheng1003 on X: it showed only the title and preview). As Antigravity 2.23.0 on macOS writes them (yygutn's real
 // rows on #2190; the app isn't installed on any machine magpie is tried on):
 //
 //	steps         idx, metadata BLOB, …: one row a step
@@ -31,6 +38,8 @@ import (
 // steps.metadata is a plain protobuf message:
 //
 //	1   the step's start (google.protobuf.Timestamp: 1 seconds, 2 nanos)
+//	6   when its first content came (viewable_at), on a model's step
+//	7   when its model finished writing (finished_generating_at)
 //	9   the model call's usage, on a model's step:
 //	      2 input tokens, less what was read from the cache
 //	      3 output tokens
@@ -39,6 +48,13 @@ import (
 //	      11 the vendor's response id
 //	20  where the step sits: 3 the gen_metadata idx of its generator
 //	    (absent for generator 0)
+//
+// The message is exa.cortex_pb.CortexStepMetadata, as agy 1.5.9's binary
+// describes it: 1 created_at, 6 viewable_at, 7 finished_generating_at. A
+// model's step is created as its request goes out, so 6 less 1 is its time to the first token and 7 less
+// 1 how long the call took (stepTimesOf): agy 1.5.9 against a fake Gemini
+// endpoint that held its first chunk 2.01s and ended at 4.03s wrote
+// 2014ms and 4032ms.
 //
 // gen_metadata.data's field 1 is the message asked of the model, whose
 // field 19 is the model's id ("gemini-3.8-flash-n", counted as
@@ -120,10 +136,12 @@ func antigravityFilesIn(dir, goos string) []file {
 		if !stat(&f) {
 			continue
 		}
-		if fi, err := os.Stat(f.path + "-wal"); err == nil {
-			f.size += fi.Size()
-			if fi.ModTime().After(f.mod.Time()) {
-				f.mod = modOf(fi.ModTime())
+		for _, p := range []string{f.path + "-wal", antigravityTranscript(f.path)} {
+			if fi, err := os.Stat(p); err == nil {
+				f.size += fi.Size()
+				if fi.ModTime().After(f.mod.Time()) {
+					f.mod = modOf(fi.ModTime())
+				}
 			}
 		}
 		if r, ok := rows[id]; ok {
@@ -133,6 +151,26 @@ func antigravityFilesIn(dir, goos string) []file {
 		out = append(out, f)
 	}
 	return out
+}
+
+// antigravityTranscript is the plain-text transcript of the conversation
+// whose database is db: brain/<id>/.system_generated/logs/transcript_full.jsonl
+// in the same data folder (stable's, Insiders' or a WSL distro's), as
+// Antigravity 2.30 writes it. Its size and time are the session file's
+// too (antigravityFilesIn), so a step it adds reads the session again.
+func antigravityTranscript(db string) string {
+	id := strings.TrimSuffix(filepath.Base(db), ".db")
+	return filepath.Join(filepath.Dir(filepath.Dir(db)), "brain", id, ".system_generated", "logs", "transcript_full.jsonl")
+}
+
+// antigravityTranscriptOf reads the conversation whose database is db from
+// its transcript, as agy's; ErrNoTranscript when the app wrote none.
+func antigravityTranscriptOf(db string, keep func([]byte) bool, add func(bool, Part) bool) error {
+	p := antigravityTranscript(db)
+	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+		return ErrNoTranscript
+	}
+	return agyTranscript(p, keep, add)
 }
 
 // antigravityCallFiles are the same databases as call sources.
@@ -145,6 +183,48 @@ type agAppCall struct {
 	model    string
 	tokens   Tokens
 	response string
+	// began, first and ended: the step's start, first content and end
+	// (stepTimesOf); a response's later step keeps its first step's
+	// start and first content
+	began, first, ended time.Time
+}
+
+// stepTimes is how long a model's step took from its start: to its first
+// content (ttft) and to its end (millis), in ms; 0 for what isn't known.
+type stepTimes struct{ ttft, millis int64 }
+
+// stepTimesOf reads a step's times from its metadata: 1 its start, 6 its
+// first content, 7 its model's end. A time before the start, or a first
+// content after the end, is not known.
+func stepTimesOf(b []byte) stepTimes {
+	var start, first, end time.Time
+	_ = pbWalk(b, func(num int, v uint64, d []byte) {
+		if d == nil {
+			return
+		}
+		switch num {
+		case 1:
+			start = pbTime(d)
+		case 6:
+			first = pbTime(d)
+		case 7:
+			end = pbTime(d)
+		}
+	})
+	return timesFrom(start, first, end)
+}
+
+// timesFrom is stepTimes from a call's start, first content and end.
+func timesFrom(start, first, end time.Time) stepTimes {
+	var t stepTimes
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return t
+	}
+	t.millis = max(end.Sub(start).Milliseconds(), 1)
+	if !first.IsZero() && !first.Before(start) && !first.After(end) {
+		t.ttft = max(first.Sub(start).Milliseconds(), 1)
+	}
+	return t
 }
 
 // errAgApp is a protobuf that can't be read.
@@ -197,6 +277,9 @@ func antigravityRead(path string) ([]agAppCall, error) {
 		}
 		c.step, c.model = idx, models[gen]
 		if i, seen := byResponse[c.response]; seen && c.response != "" {
+			if was := out[i]; !was.began.IsZero() {
+				c.began, c.first = was.began, cmp.Or(was.first, c.first)
+			}
 			out[i] = c
 			continue
 		}
@@ -217,6 +300,15 @@ func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 		case 1:
 			if d != nil {
 				c.at = pbTime(d)
+				c.began = c.at
+			}
+		case 6:
+			if d != nil {
+				c.first = pbTime(d)
+			}
+		case 7:
+			if d != nil {
+				c.ended = pbTime(d)
 			}
 		case 9:
 			usage = d
@@ -379,11 +471,110 @@ func parseAntigravity(f file) *state {
 		s.own().Named, s.Title, s.Cwd = title(r.Title), title(r.Preview), r.Cwd
 	}
 	for _, c := range calls {
+		model := agAppModelOr(c.model)
 		s.saw(c.at, true)
-		s.use(dateOf(c.at), agAppModelOr(c.model), c.tokens)
+		s.useAt(c.at, model, c.tokens)
 		s.day(dateOf(c.at)).Replies++
+		if c.response != "" {
+			id := antigravityCallID(strings.TrimPrefix(f.key, "antigravity:"), c)
+			more := s.own()
+			more.AntigravityCalls = append(more.AntigravityCalls, agAppUsage{
+				ID: id, Time: c.at, Model: model, Tokens: c.tokens,
+			})
+		}
 	}
+	agyToolUse(s, antigravityTranscript(f.path))
 	return s
+}
+
+type agAppUsage struct {
+	ID     string    `json:"id"`
+	Time   time.Time `json:"time"`
+	Model  string    `json:"model"`
+	Tokens Tokens    `json:"tokens"`
+}
+
+// antigravityUsage gives a listing adjusted copies of the parses that hold a
+// shared call. As in callsFor, the earliest file by modification time, then
+// path, counts the response. Keep each original parse so a vanished copy can
+// give ownership back to the remaining file without a reparse.
+func antigravityUsage(files []file) []file {
+	var indices []int
+	for i, f := range files {
+		if f.agent == "antigravity" {
+			if st := cache[f.path]; st != nil && len(st.more().AntigravityCalls) != 0 {
+				indices = append(indices, i)
+			}
+		}
+	}
+	if len(indices) < 2 {
+		return files
+	}
+	slices.SortFunc(indices, func(i, j int) int {
+		a, b := files[i], files[j]
+		return cmp.Or(a.mod.Compare(b.mod), strings.Compare(a.path, b.path))
+	})
+	seen := map[string]bool{}
+	var out []file
+	for _, i := range indices {
+		st := cache[files[i].path]
+		var adjusted *state
+		for _, call := range st.more().AntigravityCalls {
+			if !seen[call.ID] {
+				seen[call.ID] = true
+				continue
+			}
+			if call.Tokens.zero() {
+				continue
+			}
+			if adjusted == nil {
+				adjusted = st.clone()
+			}
+			adjusted.unuseAt(call.Time, call.Model, call.Tokens)
+			if adjusted.Models.of(call.Model).zero() {
+				adjusted.Models.del(call.Model)
+			}
+		}
+		if adjusted != nil {
+			if out == nil {
+				out = slices.Clone(files)
+			}
+			out[i].w().antigravityUsage = adjusted
+		}
+	}
+	if out == nil {
+		return files
+	}
+	return out
+}
+
+// agyToolUse counts the tools and skills of the transcript at path (the
+// app's own, as agy writes it: its language server is agy's) on s: each
+// model step's tool calls and the skills they read (agyTools), and the
+// skills a prompt calls up (agyAskedSkills). A step written again counts
+// once. No transcript (an app before 2.30) counts none.
+func agyToolUse(s *state, path string) {
+	seen := map[int]bool{}
+	scanAt(path, 0, nil, func(b []byte, _, _ int64) bool {
+		var l agyLine
+		if json.Unmarshal(b, &l) != nil || l.Step == nil || seen[*l.Step] {
+			return true
+		}
+		at, err := time.Parse(time.RFC3339Nano, l.CreatedAt)
+		if err != nil {
+			return true
+		}
+		seen[*l.Step] = true
+		switch {
+		case l.Source == "USER_EXPLICIT" && l.Type == "USER_INPUT":
+			for _, k := range agyAskedSkills(l.Content) {
+				s.tool(at, "", k)
+			}
+		case l.Source == "MODEL" && l.Type == "PLANNER_RESPONSE":
+			agyTools(s, at, l)
+		}
+		return true
+	})
 }
 
 // agAppModelOr is the model a call is counted under: its generator's, else
@@ -404,10 +595,34 @@ func readAntigravityCalls(f file) (*callFile, bool) {
 		return st, false
 	}
 	for _, c := range calls {
+		t := timesFrom(c.began, c.first, c.ended)
 		st.Calls = append(st.Calls, Call{
 			Agent: "antigravity", Time: c.at, Session: st.Session, Model: c.model, Tokens: c.tokens,
-			Msg: st.str("antigravity:" + st.Session + ":" + strconv.FormatInt(c.step, 10)),
+			TTFT: t.ttft, Millis: t.millis,
+			Msg: st.str(antigravityCallID(st.Session, c)),
 		})
 	}
 	return st, true
+}
+
+// antigravityCallID is the id a call counts once by over every file
+// (callsFor, and the Usage page's visibleLocal, keep the first file's
+// call of an id). A call whose step names the vendor's response id is
+// that response, whichever conversation's database holds it: a
+// subagent's call is written in its own database and in its parent's,
+// each under its own step, and was counted once for each
+// (Taytay_19891213 on X: 728 calls in a day where 424 were made).
+// antigravityRead already reads one response's steps in one database as
+// one call. A step with no response id is its own conversation's step.
+// Insiders' ids stay apart from stable's, as its sessions do
+// (antigravityInsiders).
+func antigravityCallID(session string, c agAppCall) string {
+	if c.response == "" {
+		return "antigravity:" + session + ":" + strconv.FormatInt(c.step, 10)
+	}
+	store := ""
+	if strings.HasPrefix(session, "insiders-") {
+		store = "insiders-"
+	}
+	return "antigravity:" + store + "response:" + c.response
 }

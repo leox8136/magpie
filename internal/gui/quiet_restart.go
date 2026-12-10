@@ -13,23 +13,24 @@ import (
 )
 
 // A restart magpie makes by itself (Settings' AutoRestart, or `magpie
-// update` run in a terminal) brings the app back as it was, and leaves
-// the user where they were. Its window comes back only if it was up
-// (#2096); now it also takes no focus (xyxyxy_15591 on Discord: "自动更新
-// 安装更新之后，不跳出界面"). The window came up in front of the app the
-// user was typing in and took the keyboard, for a restart nobody asked
-// for: the Mac's open brought magpie to the front, its Dock icon joining
-// activated it, and the window's Focus did on every system.
+// update` run in a terminal) brings the app back as the user left it
+// (restartBySelf), and leaves the user where they were: in the app they
+// are in, with the keyboard. Its window comes back if it was open (#2096,
+// StringKe on X), behind that app (xyxyxy_15591 on Discord: "自动更新
+// 安装更新之后，不跳出界面"; eating_dream on X: it came back over what they
+// were doing). The window came up in front of the app the user was typing
+// in and took the keyboard, for a restart nobody asked for: the Mac's
+// open brought magpie to the front, its Dock icon joining activated it,
+// and the window's Focus did on every system. From 269e54de5 until
+// StringKe's report it came back in the tray alone instead.
 //
 // The old version writes quietRestartFile before it starts the new one;
 // the new one reads it once as it starts (takeQuietRestart), and shows
-// its window, if it was up, without Focus or activating (quietShow). The
-// Mac's open is -g as well (update.Relaunch's quiet).
-//
-// A window that was minimised comes back minimised (#3495, Lemonawa):
-// the mark says so ("<seconds> minimised"), and the new one puts it on
-// the taskbar as it was, neither shown nor activated (showMinimised). A
-// mark of the seconds alone, from a version before, is a window up.
+// its window, if one was asked for, without Focus or activating, behind
+// the app in front (quietShow, showQuietly). The Mac's open is -g as well
+// (update.Relaunch's quiet). A window minimised on Windows is marked so
+// ("<seconds> minimised", #3495, Lemonawa), and the new one puts it on the
+// taskbar as it was, neither shown nor activated (showMinimised).
 
 // quietRestartFile, in magpie's folder, holds when (Unix seconds) a
 // restart by itself began.
@@ -45,7 +46,7 @@ var quietFor = 10 * time.Minute
 const quietMinimisedWord = "minimised"
 
 // markQuietRestart notes that the restart under way is one by itself, and
-// whether the main window was minimised as it began.
+// whether the window it asks for goes back minimised.
 func markQuietRestart(minimised bool) {
 	dir := settings.Dir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {

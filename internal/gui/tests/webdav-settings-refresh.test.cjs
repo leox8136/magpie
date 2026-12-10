@@ -91,7 +91,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await seen(), true, "the page must be visible, as a window's is");
 
       // off, nothing changed by anything: the description of the whole lot
-      assert.equal(await first.locator(".name").textContent(), zh ? "WebDAV / S3 / GitHub 同步" : "WebDAV, S3 or GitHub sync");
+      assert.equal(await first.locator(".name").textContent(), zh ? "WebDAV / S3 / GitHub / Azure 同步" : "WebDAV, S3, GitHub or Azure sync");
       assert.equal(await first.locator(".sub").textContent(), zh
         ? "让每台电脑上的供应商（含 API Key）、设置、Profile、agent 的模型、资源库、记忆保持一致"
         : "Keeps providers with their API keys, settings, profiles, agents' models, library, memory the same on every computer");
@@ -127,7 +127,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await first.locator(".val button", { hasText: zh ? "编辑" : "Edit" }).click();
       await form.waitFor({ state: "visible" });
       const tick = (word) => form.locator("label.tick", { hasText: word }).locator("input");
-      assert.equal(await tick("API Key").isChecked(), true);
+      assert.equal(await tick(zh ? "连同它们的 API Key" : "With their API keys").isChecked(), true);
       assert.equal(await tick(zh ? "各 agent 选的模型" : "Agents' models").isChecked(), false, "agents' models must be unticked, as the CLI left it");
       assert.equal(await tick(zh ? "资源库" : "Library").isChecked(), false, "the library must be unticked, as the CLI left it");
       await first.locator(".val button", { hasText: zh ? "关闭" : "Close" }).click();
@@ -149,7 +149,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         ? "让每台电脑上的供应商（不含 API Key）、设置、Profile、资源库保持一致"
         : "Keeps providers without their API keys, settings, profiles, library the same on every computer")), true,
         "the description must be built from the view's toggles");
-      assert.equal(await first.locator(".name").textContent(), zh ? "WebDAV / S3 / GitHub 同步" : "WebDAV, S3 or GitHub sync");
+      assert.equal(await first.locator(".name").textContent(), zh ? "WebDAV / S3 / GitHub / Azure 同步" : "WebDAV, S3, GitHub or Azure sync");
 
       // a view that says nothing of the toggles (a read that failed) is
       // the whole lot, as Status' off view is

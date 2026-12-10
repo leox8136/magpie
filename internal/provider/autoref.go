@@ -102,7 +102,7 @@ func canonicalRef(ref string, enabled bool) string {
 // as group/auto-<slug>, so its members, off and fast lists, weights, rules
 // and classifier name it by one id. g's lists are its own (Group.own).
 func (g *Group) canonicalRefs() {
-	for _, l := range [][]string{g.Members, g.Off, g.Fast, g.Ultra} {
+	for _, l := range [][]string{g.Members, g.Off, g.Fast, g.Ultra, g.Standard} {
 		for i, v := range l {
 			l[i] = CanonicalRef(v)
 		}
@@ -117,7 +117,7 @@ func (g *Group) canonicalRefs() {
 	for i := range g.Rules {
 		g.Rules[i].MapUses(CanonicalRef)
 	}
-	g.Classifier = CanonicalRef(g.Classifier)
+	g.MapClassifiers(CanonicalRef)
 }
 
 // SameRef reports whether a and b name the same model or group, a found
@@ -224,13 +224,15 @@ func spelledIn(g Group, same map[string]string) string {
 			continue
 		}
 		if v := same[pid+"/"+m]; v != "" {
-			if "auto-"+Slug(sameModel(v)) == g.ID {
-				alike = append(alike, lastPart(v))
+			if "auto-"+Slug(mergeName(v)) == g.ID {
+				alike = append(alike, lastPart(windowless(v)))
 			}
 			continue
 		}
-		if "auto-"+Slug(sameModel(m)) == g.ID {
-			own = append(own, lastPart(m))
+		if "auto-"+Slug(mergeName(m)) == g.ID {
+			own = append(own, lastPart(windowless(m)))
+		} else if v := unprefixedOf(pid, m); v != "" && "auto-"+Slug(mergeName(v)) == g.ID {
+			alike = append(alike, v) // Kimi Code's k3.1-pro: kimi-k3.1-pro
 		}
 	}
 	// an id a relay lists as its display name ("GPT-6 Sol") is no id to

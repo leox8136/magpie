@@ -2,7 +2,8 @@
 // article as Markdown, for AI assistants that read a site in one file.
 // Run `node llms-full.mjs` after changing a docs page; a test fails while
 // the committed file differs from what this builds.
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+import { isMain } from "./entry.mjs";
 
 const pub = new URL("./public/", import.meta.url);
 
@@ -82,6 +83,13 @@ export async function build() {
   return parts.join("\n\n") + "\n";
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  await writeFile(new URL("llms-full.txt", pub), await build());
+// run as a script, it writes every file built from the docs (docs-index.mjs).
+// Not awaited at the top: docs-index.mjs imports this module back, and an
+// import of it waits for this one to finish, which a top-level await of
+// that import never lets it do (node exits 13 with nothing written, #7065)
+if (isMain(import.meta.url)) {
+  import("./docs-index.mjs").then((m) => m.writeAll()).catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });
 }

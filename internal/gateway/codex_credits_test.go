@@ -67,7 +67,8 @@ func TestCodexNoCreditsEveryAccount(t *testing.T) {
 	if tried, _ := b.seen(); code != 429 || tried != "" {
 		t.Fatalf("%d tried %q: %s", code, tried, body)
 	}
-	for _, want := range []string{"rate_limit_error", "set in magpie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
+	// the wait is hours away, so Codex is told it as a used-up allowance that ends the turn (far_reset.go)
+	for _, want := range []string{"usage_limit_reached", "set in magpie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("no %q in %s", want, body)
 		}
@@ -129,8 +130,14 @@ func TestCodexNoCreditsSpendsAReset(t *testing.T) {
 		t.Fatalf("traced %v", got)
 	}
 	// the account it was spent on is in the trace's order, tried, not
-	// left out
-	r := srv.Trace(t.Context(), 0, 0).Routes[0]
+	// left out; the first request, refused before routing, has a row of
+	// its own beside it
+	routes := srv.Trace(t.Context(), 0, 0).Routes
+	i := slices.IndexFunc(routes, func(r Route) bool { return r.Status == 200 })
+	if i < 0 || len(routes) != 2 {
+		t.Fatalf("routes %+v; want the refused one and the answered one", routes)
+	}
+	r := routes[i]
 	if len(r.Order) != 1 || r.Order[0].Who != "me@example.com" || r.Order[0].Capped != 0 || len(r.Left) != 0 {
 		t.Fatalf("order %+v left %+v", r.Order, r.Left)
 	}

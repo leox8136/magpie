@@ -46,6 +46,9 @@ func TestMain(m *testing.M) {
 	// WSL via (wslFindVia); never this machine's, which on a Windows box
 	// would each be waited on for 15s
 	wslViaCandidates = func() []string { return nil }
+	// nor is the gateway's address on a WSL network dialled from here
+	// before the distro is asked again
+	wslNetListening = func(string) bool { return true }
 	// nor what an installer registered there (DeepSeek Harness Desktop's
 	// folder, #2279)
 	windowsRegisteredApp = func(string) (string, string) { return "", "" }
@@ -63,6 +66,9 @@ func TestMain(m *testing.M) {
 	// nor a Kun runtime this machine runs: each home's Kun runs in the
 	// test (runningKun)
 	kunLive = runningKun
+	// nor the Nowledge Mem this machine runs: each config folder's Mem
+	// runs in the test (runningMem)
+	memLive = runningMem
 	// nor which OpenCode this machine has: an OpenCode 2 on PATH turned
 	// every OpenCode test's file into OpenCode 2's words; the tests about
 	// it say their own (opencode_v2_test.go)
@@ -73,6 +79,9 @@ func TestMain(m *testing.M) {
 	appQuit = func(context.Context, string) error { return errors.New("no app is quit in a test") }
 	appOpen = func(context.Context, string) error { return errors.New("no app is opened in a test") }
 	winProcs = func(string) []winProc { return nil }
+	// nor read the machine's list of installed programs; the tests that
+	// find an app there say what it holds
+	windowsPrograms = func() []winProgram { return nil }
 	winClose = func([]int) error { return errors.New("no app is closed in a test") }
 	winEnd = func(int) error { return errors.New("no app is ended in a test") }
 	winLaunch = func(winProc) error { return errors.New("no app is opened in a test") }
@@ -98,5 +107,10 @@ func TestMain(m *testing.M) {
 	// there (a reverse proxy, #1985): known, and not magpie, as for a
 	// relay; the proxy-kept tests answer it
 	magpieAt = func(string) (bool, bool) { return false, true }
+	// nor the network: a plugin's https icon (Yi Agent's) was fetched
+	// through the real icon proxy on a goroutine of its own, and its
+	// plugin-icons.json landed in a test's HOME after the test (#9318)
+	testenv.Offline()
+	testenv.NoTestLog() // #8401
 	os.Exit(testenv.Run(m))
 }

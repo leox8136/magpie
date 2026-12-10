@@ -69,8 +69,10 @@ func sessNothing() string {
 func sessFilter(all []sessions.Session, days int, model, folder string, now time.Time) []sessions.Session {
 	var since time.Time
 	if days > 0 {
-		now = now.In(time.Local)
-		since = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, 1-days)
+		// the days are the sessions' own: Settings' time zone, else the system's
+		loc := sessions.Local()
+		now = now.In(loc)
+		since = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1-days)
 	}
 	var out []sessions.Session
 	for _, s := range all {
@@ -82,7 +84,9 @@ func sessFilter(all []sessions.Session, days int, model, folder string, now time
 		}
 		out = append(out, s)
 	}
-	return out
+	// a row is a conversation: a Codex subagent thread is in the row of
+	// the one over it (Whole), counted with it (shangyuan0818 on X)
+	return sessions.Conversations(out)
 }
 
 func (m model) updateSessions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -252,10 +256,12 @@ func sessListLines(list []sessions.Session, agents []*agent.Agent, rng int, mode
 	rows := make([]row, len(list))
 	var wn, ww, wf, wt int
 	for i, s := range list {
+		// the whole conversation, its subagents' own sessions with it
+		all := s.Conversation()
 		c := sFaint.Render("—")
-		if s.Cost > 0 {
-			c = sOK.Render(fmtCost(usage.Totals{Cost: s.Cost, Unpriced: s.Unpriced}))
-		} else if s.Spent() > 0 {
+		if all.Cost > 0 {
+			c = sOK.Render(fmtCost(usage.Totals{Cost: all.Cost, Unpriced: all.Unpriced}))
+		} else if all.Spent() > 0 {
 			c = sFaint.Render(tr("no price"))
 		}
 		where := filepath.Base(s.Cwd)
@@ -266,7 +272,7 @@ func sessListLines(list []sessions.Session, agents []*agent.Agent, rng int, mode
 		if title == "" {
 			title = tr("(untitled)")
 		}
-		rows[i] = row{sessAgo(s.Last, now), cmp.Or(names[s.Agent], s.Agent), trunc(where, 24), fmtTokens(s.Spent()), c, title}
+		rows[i] = row{sessAgo(s.Last, now), cmp.Or(names[s.Agent], s.Agent), trunc(where, 24), fmtTokens(all.Spent()), c, title}
 		wn, ww, wf, wt = max(wn, lipgloss.Width(rows[i].when)), max(ww, lipgloss.Width(rows[i].who)), max(wf, lipgloss.Width(rows[i].where)), max(wt, lipgloss.Width(rows[i].tokens))
 	}
 	visible := max(3, height-11) // the header, the bar, the arrows, the command and the footer around them
@@ -313,7 +319,7 @@ func sessAgo(t, now time.Time) string {
 	case d < 60*24*time.Hour:
 		return trf("%dd ago", int(d.Hours()/24))
 	}
-	return t.In(time.Local).Format("2006-01-02")
+	return t.In(sessions.Local()).Format("2006-01-02")
 }
 
 // sessLines is the stats view below the header: the bar, the totals, the
@@ -486,7 +492,7 @@ func sessChart(days []sessions.DayTotal, byCost bool, width, height int) []strin
 }
 
 func shortDate(d string) string {
-	t, err := time.ParseInLocation(time.DateOnly, d, time.Local)
+	t, err := time.ParseInLocation(time.DateOnly, d, sessions.Local())
 	if err != nil {
 		return d
 	}

@@ -160,7 +160,7 @@
     <h2 id="share"><a class="anchor" href="#share">1. メインの magpie を共有する</a></h2>
     <ol class="steps">
       <li><b>共有をオンにする</b>プロバイダを保存しているコンピューターで <span class="ui">設定</span> → <span class="ui">ネットワークと共有</span> → <span class="ui">ローカルネットワークで共有</span> → <span class="ui">オン</span>。magpie はローカルネットワークで待ち受け、<span class="ui">Magpie</span> という名前のゲートウェイキーを作ります。スイッチの下の <span class="ui">アドレス</span> の行に、ほかのコンピューターから届くアドレス（例：<code>http://192.168.1.20:3425</code>）が表示されます。</li>
-      <li><b>コンピューターごとにキーを作る</b><span class="ui">ゲートウェイ</span> → <span class="ui">ゲートウェイキー</span>、または <code>magpie gateway-key add "Laptop"</code>。<code>sk-magpie-key-…</code> が表示されます。キーごとに日・週・月の上限と使えるモデルを決められ、呼び出しはその名前で集計されます。</li>
+      <li><b>コンピューターごとにキーを作る</b><span class="ui">ゲートウェイ</span> → <span class="ui">ゲートウェイキー</span>、または <code>magpie gateway-key add "Laptop"</code>。<code>sk-magpie-key-…</code> が表示されます。キーごとに日・週・月の上限と使えるモデルを決められ、呼び出しはその名前で集計されます。MCP ゲートウェイ用のキーには<b>モデルなし</b>（<code>magpie gateway-key models &lt;id&gt; none</code>）を選べます。MCP サーバーだけを使え、モデルは使えません。</li>
     </ol>
     <p>共有がオフの間、デスクトップの magpie は自分のコンピューターでしか待ち受けず、ほかのコンピューターからは届きません。Docker の magpie は公開したポートから届き、共有のオン・オフにかかわらず、コンテナの外からの呼び出しすべてにゲートウェイキーを求めます。<a href="/docs/ja/docker#share">Docker</a> を参照してください。</p>
 
@@ -261,11 +261,23 @@ curl -s -X POST http://127.0.0.1:3425/v1/magpie/admin/gateway-keys/add-key \
     <p>アプリ自身のページと同じ処理が <code>/v1/magpie/admin/</code> の下にあります。<code>GET providers</code>、<code>POST provider/{save,delete,on,off,name,…}</code>、<code>POST keys/…</code>（プロバイダーのキー）、<code>GET</code>/<code>POST gateway-keys[/{add-key,rename-key,limit-key,models-key,remove-key,…}]</code>、<code>GET</code>/<code>POST account-groups[/…]</code>、<code>GET routing-groups[/{id}]</code> と <code>POST routing-groups/{create,update,delete,switch,…}</code>（ルーティングページのグループと組み合わせ。検証はアプリと同じで、<code>update</code> は送ったフィールドだけを変えます）、そして <code>POST signin</code>（<code>{"agent":…}</code>）は、ベンダーのページと入力するコードを返し、パスワードは受け取りません。ブラウザーのあるコンピューターで開いてください。保存済みのキーとゲートウェイキーの秘密は再び返されず、このコンピューターのほかのアプリを変更する操作も提供しません。サインインはエクスポートしません。すべてのアカウントの秘密を渡すことになるからです。</p>
     <p>読み取り専用キー、拡張機能のキー、発行されたキーや短期キー、共有キーは使えません。キーの有無にかかわらず Web ページからは呼べません（<code>Origin</code> や <code>Sec-Fetch-*</code> を持つリクエストはすべて拒否）。このコンピューターの別名で届いたリクエストも拒否されます。ネットワーク越しに共有している場合、<code>any</code> のキーだけが通ります。</p>
 
+    <h2 id="memory"><a class="anchor" href="#memory">ほかのコンピュータからのメモリー</a></h2>
+    <p>Magpie Memory はこのコンピュータのエージェントに応えます。ほかのコンピュータのエージェントにも読み書きさせるには、そのエージェント専用のゲートウェイキーを作って許可します。アプリのキーのメニュー › 詳細設定 › Magpie Memory から、またはコマンドラインで:</p>
+    <div class="code">
+      <span class="lang">Shell</span>
+      <button class="copy" data-copy="ex-memory">コピー</button>
+      <pre id="ex-memory">magpie gateway-key add remote-box
+magpie gateway-key memory &lt;id&gt; on</pre>
+    </div>
+    <p>magpie を共有している間、そのエージェントは <code>http://&lt;このコンピュータ&gt;:3425/mcp/magpie/memory</code> を <code>Authorization: Bearer &lt;キー&gt;</code> 付きで使うか、MCP ルーターで <code>magpie-memory</code> を見つけます。保存した内容はここのすべてのエージェントの指示に入るため、ほかのキーには渡しません。共有キー、読み取り専用・発行された・短期のキー、キーの有無にかかわらず Web ページも使えません。アプリでは、共有キーの詳細設定に Magpie Memory がオフの状態で表示され、その理由が書かれます。</p>
+    <p>MCP ルーターを通すと、同じキーにはライブラリのスキル（<code>get_skill</code>）も渡されます。モデル、アカウント、利用額の制限があっても、MCP サーバーの制限がなければ渡されます。<a href="/docs/ja/docker#skills">他のコンピュータのスキル</a> を参照してください。<code>127.0.0.1</code> では <code>get_skill</code> はありません。そこにいるのはこのコンピュータのエージェントで、ライブラリがスキルをそのエージェント自身のフォルダに置いているためです。</p>
+    <p>MCP ルーターを通したライブラリのほかの MCP サーバーについて：モデル、アカウント、利用額の制限があるキーには、共有しているコンピュータでプログラムとして動くサーバーは渡されません。<a href="/docs/ja/mcp-router#away">別のコンピュータから</a> を参照してください。</p>
+
     <h2 id="api"><a class="anchor" href="#api">統計 API</a></h2>
     <p>使用量ページの内容は JSON でも、このコンピューターに、また magpie を共有している間はゲートウェイキー付きのリクエストに提供されます。予算、モデル、アカウントで制限されたキーには、自分のリクエストと上限だけが返ります。持ち主がそのキーの<span class="ui">残量</span>をオンにすると（<code>magpie gateway-key quotas &lt;id&gt; on</code>）、使えるもののクォータも返ります。</p>
     <ul>
-      <li><code>/v1/magpie/usage?period=today|7d|30d|all</code>：合計と、モデル、エージェント、プロバイダー、アカウント、ゲートウェイキーごとの内訳。</li>
-      <li><code>/v1/magpie/usage/requests</code>：リクエストログ。<code>period</code>、<code>day</code>、<code>offset</code>、<code>limit</code> と、絞り込みの <code>model</code>、<code>agent</code>、<code>provider</code>、<code>account</code>、<code>callerKey</code>、<code>failed=1</code>、<code>retried=1</code>、<code>q</code>。</li>
+      <li><code>/v1/magpie/usage?period=today|7d|30d|all</code>：ゲートウェイを通ったリクエストだけの集計です。合計と、モデル、エージェント、プロバイダー、アカウント、ゲートウェイキーごとの内訳を含みます。エージェント自身のセッションファイルから読むリクエストは含みません。</li>
+      <li><code>/v1/magpie/usage/requests</code>：セッションファイルのリクエストも含む完全なリクエストログです。<code>period</code>、<code>day</code>、<code>offset</code>、<code>limit</code> と、絞り込みの <code>model</code>、<code>agent</code>、<code>provider</code>、<code>account</code>、<code>callerKey</code>、<code>failed=1</code>、<code>retried=1</code>、<code>q</code>、<code>via</code> に対応します。<code>limit=1</code> でも、合計、<code>through</code>、<code>direct</code>、<code>by</code> は一致するすべてのリクエストを対象にします。</li>
       <li><code>/v1/magpie/usage/requests?cursor=start</code>：同じリクエストを変更として読み、自前の台帳を保てます。安定した <code>id</code> で upsert する <code>rows</code>（<code>original_ids</code> 付き）、<code>deleted</code>、<code>next_cursor</code>、<code>has_more</code>。<code>cursor=now</code> はそれ以降だけを読み、再開できないカーソルは <code>code</code> 付きで拒否され、黙って飛ばされることはありません。</li>
       <li><code>/v1/magpie/quotas</code>：各サブスクリプションのウィンドウ（<code>?kept=1</code> でベンダーに問い合わせない）。<code>/v1/magpie/quotas/history?days=</code>：残量の履歴、最大 45 日。</li>
       <li><code>/v1/magpie/limit</code>：キー自身の上限、有効期限、発行元キーの上限。制限されたキーには、何で制限されているか（<code>heldTo</code>）、使えるモデル（<code>models</code>）、クォータが返るか（<code>quotas</code>、<code>quotaProviders</code>）も。</li>

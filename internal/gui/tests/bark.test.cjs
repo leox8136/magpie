@@ -3,7 +3,8 @@
 // and a device key are saved, and a daily summary beside it once a key is
 // set. The page never has the key back: after it is saved only dots show,
 // and the key is in no text of the page. Test pushes, Remove takes the key
-// and the summary away. Every language, wide and narrow, both engines; the
+// away, and the summary with it when nothing else is set (the server says
+// so: alert-channels.test.cjs has Telegram and Discord). Every language, wide and narrow, both engines; the
 // API is faked here, and nothing reaches the network.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -14,6 +15,8 @@ const { watchSettingsReads, settingsDrawn, reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const KEY = "AbCdEf123456secretkey";
+// the browser's zone, sent with the daily time it is typed in (plugins#1346)
+const ZONE = "Asia/Shanghai";
 
 function server(lang, posts) {
   const fixed = {
@@ -57,16 +60,16 @@ function server(lang, posts) {
 }
 
 const words = {
-  en: { name: "Bark", daily: "Bark daily summary", key: "Device key", test: "Test", save: "Save", remove: "Remove", off: "Off", on: "On", sent: "Sent to Bark" },
-  zh: { name: "Bark", daily: "Bark 每日汇总", key: "设备密钥", test: "测试", save: "保存", remove: "移除", off: "关闭", on: "开启", sent: "已发送到 Bark" },
-  "zh-TW": { name: "Bark", daily: "Bark 每日彙總", key: "裝置金鑰", test: "測試", save: "儲存", remove: "移除", off: "關閉", on: "開啟", sent: "已傳送到 Bark" },
-  ja: { name: "Bark", daily: "Bark の毎日のまとめ", key: "デバイスキー", test: "テスト", save: "保存", remove: "削除", off: "オフ", on: "オン", sent: "Bark に送信しました" },
-  de: { name: "Bark", daily: "Bark-Tagesübersicht", key: "Geräteschlüssel", test: "Testen", save: "Speichern", remove: "Entfernen", off: "Aus", on: "An", sent: "An Bark gesendet" },
+  en: { name: "Bark", daily: "Daily summary", key: "Device key", test: "Test", save: "Save", remove: "Remove", off: "Off", on: "On", sent: "Sent to Bark" },
+  zh: { name: "Bark", daily: "每日汇总", key: "设备密钥", test: "测试", save: "保存", remove: "移除", off: "关闭", on: "开启", sent: "已发送到 Bark" },
+  "zh-TW": { name: "Bark", daily: "每日彙總", key: "裝置金鑰", test: "測試", save: "儲存", remove: "移除", off: "關閉", on: "開啟", sent: "已傳送到 Bark" },
+  ja: { name: "Bark", daily: "毎日のまとめ", key: "デバイスキー", test: "テスト", save: "保存", remove: "削除", off: "オフ", on: "オン", sent: "Bark に送信しました" },
+  de: { name: "Bark", daily: "Tagesübersicht", key: "Geräteschlüssel", test: "Testen", save: "Speichern", remove: "Entfernen", off: "Aus", on: "An", sent: "An Bark gesendet" },
 };
 
 async function open(engine, width, lang, posts, t) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
-  const page = await (await browser.newContext({ viewport: { width, height: 700 }, reducedMotion: "reduce" })).newPage();
+  const page = await (await browser.newContext({ viewport: { width, height: 700 }, reducedMotion: "reduce", timezoneId: ZONE })).newPage();
   t.after(async () => {
     if (process.env.ARTIFACT_DIR) {
       await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
@@ -134,12 +137,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.locator("#barkDailySegs .opt.on").textContent(), w.off);
         await reach(page, opts.nth(1));
         await opts.nth(1).click();
-        assert.deepEqual(await posted(2), { path: "bark", daily: "21:00" });
+        assert.deepEqual(await posted(2), { path: "bark", daily: "21:00", zone: ZONE }, "the time with the browser's zone (plugins#1346)");
         await page.locator("#barkDailySegs input.at").waitFor();
         assert.equal(await page.locator("#barkDailySegs input.at").inputValue(), "21:00");
         await page.locator("#barkDailySegs input.at").fill("07:45");
         await page.locator("#barkDailySegs input.at").blur();
-        assert.deepEqual(await posted(3), { path: "bark", daily: "07:45" });
+        assert.deepEqual(await posted(3), { path: "bark", daily: "07:45", zone: ZONE });
 
         // Test pushes, and says so
         await page.locator("#barkBox .bark-test").click();
@@ -155,7 +158,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         await reach(page, page.locator("#barkBox .bark-remove"));
         await page.locator("#barkBox .bark-remove").click();
-        assert.deepEqual(await posted(5), { path: "bark", key: "", daily: "" });
+        assert.deepEqual(await posted(5), { path: "bark", key: "" });
         await keyField.waitFor();
         assert.equal(await page.locator("#barkDailyRow").isHidden(), true, "no summary without a key");
         assert.deepEqual(errors, []);

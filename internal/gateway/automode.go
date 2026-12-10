@@ -1,11 +1,11 @@
 package gateway
 
 import (
+	"net/http"
 	"slices"
 	"strings"
 
-	"github.com/tidwall/gjson"
-
+	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -70,14 +70,14 @@ func isServerReviewBeta(b string) bool { return strings.HasPrefix(b, serverRevie
 // no model (the model in Bedrock's path), or goes to Anthropic's own API,
 // is Claude's.
 func (s *Server) serverReview(p provider.Provider, asked []string, body []byte) ([]string, []byte) {
-	model := gjson.GetBytes(body, "model").String()
+	model := topGet(body, "model").String()
 	claude := model == "" || AutoModeReviewed(p, model)
 	if !claude {
 		asked = slices.DeleteFunc(slices.Clone(asked), isServerReviewBeta)
 	}
 	betas := s.betas(p, asked)
 	if !claude || slices.ContainsFunc(asked, isServerReviewBeta) && !slices.ContainsFunc(betas, isServerReviewBeta) {
-		if gjson.GetBytes(body, "safeguards").Exists() {
+		if topGet(body, "safeguards").Exists() {
 			body = withoutFields(body, "safeguards")
 		}
 	}
@@ -240,7 +240,7 @@ func autoModeClassifierBody(model string, body []byte) []byte {
 	if anthropicModel.MatchString(model) || !autoModeClassifierAsk(body) {
 		return body
 	}
-	asked := gjson.GetBytes(body, "max_tokens").Int()
+	asked := topGet(body, "max_tokens").Int()
 	if asked <= 0 || asked >= classifierRoom {
 		return body
 	}
@@ -256,6 +256,27 @@ func autoModeClassifierAsk(body []byte) bool {
 	}
 	req, err := parseAnthropic(body)
 	return err == nil && autoModeClassifier(req)
+}
+
+// capsPass reports whether r, a request agent sent, isn't held by the
+// usage caps the user set on accounts and keys: Claude Code's auto mode
+// check (maoye_eth on X). A user caps an account's main use to keep the
+// room above the cap for the check, which the cap held too. Told by the
+// classifier's own request (autoModeClassifierAsk), not by its model or
+// headers: Claude Code sends the check's class as "auxiliary", as it does
+// a title's. Only with no gateway key: a request on a key shared with
+// others is held as before, whatever its body says.
+func capsPass(r *http.Request, agent string, from provider.Protocol, body []byte) bool {
+	return agent == "claude" && from == provider.Anthropic && access.Caller(r.Context()).KeyID == "" && autoModeClassifierAsk(body)
+}
+
+// capsPassing is ms with each member's provider set to pass the caps.
+func capsPassing(ms []provider.Member) []provider.Member {
+	ms = slices.Clone(ms)
+	for i := range ms {
+		ms[i].Provider.CapsPassed = true
+	}
+	return ms
 }
 
 // ClassifierStandIn is the model Claude Code's auto mode classifier goes

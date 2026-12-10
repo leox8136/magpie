@@ -50,13 +50,25 @@ func loopbackPorts(page string) []string {
 }
 
 // readPorts gives add each port page names, and reads the web addresses
-// in its query the same way, depth pages deep.
+// in its query (or a hash-routed SPA fragment's query, as LobsterAI puts
+// redirect_uri in #/login?...) the same way, depth pages deep.
 func readPorts(page string, depth int, add func(string)) {
 	u, err := url.Parse(page)
 	if err != nil {
 		return
 	}
-	for k, vs := range u.Query() {
+	readQueryPorts(u.Query(), depth, add)
+	// the fragment as it was written, not decoded: its query is decoded
+	// once, as a query is
+	if _, fq, ok := strings.Cut(u.EscapedFragment(), "?"); ok {
+		q, _ := url.ParseQuery(fq)
+		readQueryPorts(q, depth, add)
+	}
+}
+
+// readQueryPorts is readPorts for a query already parsed.
+func readQueryPorts(q url.Values, depth int, add func(string)) {
+	for k, vs := range q {
 		for _, v := range vs {
 			r, err := url.Parse(v)
 			if err == nil && r.Scheme == "http" && isLoopback(r.Hostname()) {
@@ -231,7 +243,7 @@ func (s *signInFlow) pastedPluginKey(raw string) error {
 	}
 	ctx, cancel := context.WithTimeout(s.via(context.Background()), time.Minute)
 	defer cancel()
-	saved, err := plugin.APIKey(ctx, s.pluginKey.id, s.pluginKey.method, nil, key, plugin.NewAccount)
+	saved, err := plugin.APIKeyAgain(ctx, s.pluginKey.id, s.pluginKey.method, nil, key, PluginAccountKey(s.pluginKey.id, s.user))
 	if err != nil {
 		s.mu.Lock()
 		s.claimed = false // the browser's own may still come, or a right key

@@ -34,6 +34,9 @@ type fakeService struct {
 	host string
 	path string
 	more chan struct{}
+	// why the event stream's request ended before "more" (#6370): the
+	// cause of its context, so a red says who cancelled it
+	cut error
 }
 
 func newFakeService(t *testing.T) *fakeService {
@@ -60,6 +63,9 @@ func newFakeService(t *testing.T) *fakeService {
 			select {
 			case <-f.more:
 			case <-r.Context().Done():
+				f.mu.Lock()
+				f.cut = context.Cause(r.Context())
+				f.mu.Unlock()
 				return
 			}
 			fmt.Fprint(rw, "data: second\n\n")
@@ -216,7 +222,7 @@ func TestPluginPageServiceProxied(t *testing.T) {
 	t.Setenv("MAGPIE_ADDR", "127.0.0.1:3425")
 	page := serviceMux(true)
 	p := listed(t, page)
-	srv := httptest.NewServer(webHandler("3430", onePortWebKey, 0, nil, page))
+	srv := httptest.NewServer(webHandler("3430", onePortWebKey, "", nil, page))
 	t.Cleanup(srv.Close)
 	base := srv.URL + strings.TrimSuffix(p.URL, "index.html") + pageServicePath
 	get := func(target string, hdr ...string) *http.Response {
@@ -309,11 +315,13 @@ func TestPluginPageServiceProxied(t *testing.T) {
 		t.Errorf("X-Accel-Buffering %q, want no (nginx would hold the stream)", sres.Header.Get("X-Accel-Buffering"))
 	}
 	lines := make(chan string, 8)
+	var readErr error
 	go func() {
 		sc := bufio.NewScanner(sres.Body)
 		for sc.Scan() {
 			lines <- sc.Text()
 		}
+		readErr = sc.Err()
 		close(lines)
 	}()
 	select {
@@ -330,7 +338,12 @@ func TestPluginPageServiceProxied(t *testing.T) {
 		got += l + "\n"
 	}
 	if !strings.Contains(got, "data: second") {
-		t.Errorf("the rest of the stream: %q", got)
+		f.mu.Lock()
+		cut := f.cut
+		f.mu.Unlock()
+		// #6370: which side ended it, the client's read or the
+		// service's request (cancelled, and by what)
+		t.Errorf("the rest of the stream: %q (the client's read: %v; the service's request ended: %v)", got, readErr, cut)
 	}
 }
 
@@ -411,7 +424,7 @@ func TestPluginPageServiceMountedPolicy(t *testing.T) {
 	servicePlugins(t, `{"port": `+strconv.Itoa(f.port)+`}`, nil)
 	page := serviceMux(true)
 	p := listed(t, page)
-	srv := httptest.NewServer(gateway.MountBasePath("/magpie", webHandler("3430", onePortWebKey, 0, nil, page), false))
+	srv := httptest.NewServer(gateway.MountBasePath("/magpie", webHandler("3430", onePortWebKey, "", nil, page), false))
 	t.Cleanup(srv.Close)
 	path := "/magpie" + strings.TrimSuffix(p.URL, "index.html") + pageServicePath
 	res, err := http.Get(srv.URL + path)

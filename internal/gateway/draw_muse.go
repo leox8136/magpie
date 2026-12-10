@@ -35,9 +35,9 @@ func (s *Server) drawMuse(ctx context.Context, p provider.Provider, model string
 		}
 		input = []map[string]any{{"role": "user", "content": parts}}
 	}
-	body, _ := json.Marshal(map[string]any{"model": model, "input": input, "store": false})
+	body, _ := json.Marshal(map[string]any{"model": provider.UpstreamName(p, model), "input": input, "store": false})
 	url := strings.TrimRight(p.Base(provider.Responses), "/") + "/responses"
-	return s.eachDrawing(max(d.N, 1), func() (drawn, int, error) {
+	return s.eachDrawing(ctx, max(d.N, 1), func(ctx context.Context) (drawn, int, error) {
 		b, code, err := s.send(ctx, p, url, "application/json", body, true)
 		if err != nil {
 			return drawn{}, code, err

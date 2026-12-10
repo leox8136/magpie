@@ -11,6 +11,7 @@ import (
 // (i18n.js), and these few are all the menu and the icon's tooltip show
 // (#301).
 var trayZh = map[string]string{
+	"Restart magpie":                       "重启 magpie",
 	"Open magpie":                          "打开 magpie",
 	"Version %s":                           "版本 %s",
 	"Restart to Update":                    "重启以更新",
@@ -26,6 +27,7 @@ var trayZh = map[string]string{
 	"%s left":                             "剩余 %s",
 	"pace %s":                             "增速 %s",
 	"resets in %s":                        "%s 后重置",
+	"reset at %s, not read since":         "%s 已重置，之后还没读过",
 	"%dd %dh":                             "%d 天 %d 小时",
 	"%dh %dm":                             "%d 小时 %d 分",
 	"%dm":                                 "%d 分钟",
@@ -42,10 +44,18 @@ var trayZh = map[string]string{
 	"%s tokens (%s)":                      "%s token（%s）",
 	"Today: no requests yet":              "今天：还没有请求",
 	"Today: %s":                           "今天：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude 的网络出口在 %s，不在 Anthropic 支持的地区内",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude 的网络出口在 %s，不在你允许的出口内",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie 不读取它的额度：读取可能导致账号被封",
+	"magpie reads its usage only when you refresh it":                         "magpie 只在你刷新时读取它的额度",
 }
 
 // trayZhTW is the tray menu in Traditional Chinese, with Taiwan's words.
 var trayZhTW = map[string]string{
+	"Restart magpie":                       "重新啟動 magpie",
 	"Open magpie":                          "開啟 magpie",
 	"Version %s":                           "版本 %s",
 	"Restart to Update":                    "重新啟動以更新",
@@ -61,6 +71,7 @@ var trayZhTW = map[string]string{
 	"%s left":                             "剩餘 %s",
 	"pace %s":                             "增速 %s",
 	"resets in %s":                        "%s 後重設",
+	"reset at %s, not read since":         "%s 已重設，之後還沒讀過",
 	"%dd %dh":                             "%d 天 %d 小時",
 	"%dh %dm":                             "%d 小時 %d 分",
 	"%dm":                                 "%d 分鐘",
@@ -77,10 +88,18 @@ var trayZhTW = map[string]string{
 	"%s tokens (%s)":                      "%s token（%s）",
 	"Today: no requests yet":              "今天：還沒有請求",
 	"Today: %s":                           "今天：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude 的網路出口在 %s，不在 Anthropic 支援的地區內",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude 的網路出口在 %s，不在你允許的出口內",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie 不讀取它的額度：讀取可能導致帳號被停權",
+	"magpie reads its usage only when you refresh it":                         "magpie 只在你重新整理時讀取它的額度",
 }
 
 // trayJa is the tray menu in Japanese.
 var trayJa = map[string]string{
+	"Restart magpie":                       "magpie を再起動",
 	"Open magpie":                          "magpie を開く",
 	"Version %s":                           "バージョン %s",
 	"Restart to Update":                    "再起動してアップデート",
@@ -96,6 +115,7 @@ var trayJa = map[string]string{
 	"%s left":                             "残り %s",
 	"pace %s":                             "増え方 %s",
 	"resets in %s":                        "%s 後にリセット",
+	"reset at %s, not read since":         "%s にリセット、以降は未取得",
 	"%dd %dh":                             "%d日 %d時間",
 	"%dh %dm":                             "%d時間 %d分",
 	"%dm":                                 "%d分",
@@ -112,10 +132,18 @@ var trayJa = map[string]string{
 	"%s tokens (%s)":                      "%s トークン（%s）",
 	"Today: no requests yet":              "今日：まだリクエストはありません",
 	"Today: %s":                           "今日：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude のネットワーク出口が %s にあり、Anthropic のサポート対象地域外です",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude のネットワーク出口が %s にあり、許可した出口に含まれていません",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie はこの利用枠を読み取りません：読み取るとアカウントが停止されるおそれがあります",
+	"magpie reads its usage only when you refresh it":                         "magpie はこの利用枠を更新したときだけ読み取ります",
 }
 
 // trayDe is the tray menu in German.
 var trayDe = map[string]string{
+	"Restart magpie":                       "magpie neu starten",
 	"Open magpie":                          "magpie öffnen",
 	"Version %s":                           "Version %s",
 	"Restart to Update":                    "Zum Aktualisieren neu starten",
@@ -131,6 +159,7 @@ var trayDe = map[string]string{
 	"%s left":                             "%s übrig",
 	"pace %s":                             "Tempo %s",
 	"resets in %s":                        "Reset in %s",
+	"reset at %s, not read since":         "Reset %s, seitdem nicht gelesen",
 	"%dd %dh":                             "%d T %d h",
 	"%dh %dm":                             "%d h %d min",
 	"%dm":                                 "%d min",
@@ -147,6 +176,13 @@ var trayDe = map[string]string{
 	"%s tokens (%s)":                      "%s Token (%s)",
 	"Today: no requests yet":              "Heute: noch keine Anfragen",
 	"Today: %s":                           "Heute: %s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claudes Weg ins Internet führt über %s, außerhalb der von Anthropic unterstützten Regionen",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claudes Weg ins Internet führt über %s, keinen der von dir erlaubten Ausgänge",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie liest dieses Kontingent nicht: Das Lesen kann das Konto sperren lassen",
+	"magpie reads its usage only when you refresh it":                         "magpie liest dieses Kontingent nur, wenn du es aktualisierst",
 }
 
 // trayWords are the tray menu's and the tray icon's tooltip's
@@ -199,7 +235,8 @@ func trayMenuLabels(lang, version, update string, paused bool) trayLabels {
 		open:    trayText(lang, "Open magpie"),
 		pause:   trayText(lang, "Pause Gateway"),
 		version: trayText(lang, "Version %s", version),
-		restart: trayText(lang, "Restart to Update"),
+		// no update waiting: magpie restarts as it is (restart.go)
+		restart: trayText(lang, "Restart magpie"),
 		quit:    trayText(lang, "Quit magpie"),
 	}
 	if update != "" {

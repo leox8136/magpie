@@ -74,8 +74,29 @@ var desktopApps = map[string]desktopApp{
 	// on Discord: ~/.dsh shown as "CLI not found" and wired as the web
 	// profile with that app in use); deepseek-harness-desktop-bin unpacks a
 	// .deb of it into /opt/DeepSeek Harness, electron-builder's folder.
+	//
+	// The community's DSH NEXT and DSH Desktop (github.com/anywhere-labs/
+	// dsh-desktop, dshdesktop.cn; not DeepSeek's) are Electron shells
+	// around the same dsh runtime, on the same home and profile: ~/.dsh,
+	// profiles/desktop (dsh-desktop-next/src/data-directory.ts and
+	// desktop-contract.ts's DEFAULT_PROFILE; dsh-plugin-desktop's
+	// product-identity.ts), so they are dsh's app too (tresgrosplan on X:
+	// DSH NEXT not detected). DSH NEXT 2.0.24-next's arm64 dmg holds DSH
+	// NEXT.app, ai.deepseek.dsh.desktop.next, with the dsh it runs in
+	// Contents/Resources/app/package.json (dshAppVersion). Their package.json
+	// build: per-user NSIS installers under %LOCALAPPDATA%\Programs, the
+	// folder changeable, registered under the UUID v5 of the appId; a deb
+	// into /opt/<productName> with executableName dsh-desktop-next and
+	// dsh-desktop, and no scheme of their own. DSH Desktop Beta
+	// (ai.deepseek.dsh.desktop.beta) is left out: it keeps ~/.dsh-beta.
 	"dsh": {id: "com.deepseek.dsh", names: []string{"DeepSeek Harness.app"}, win: filepath.Join("DeepSeek Harness", "DeepSeek Harness.exe"), guid: "1bf39983-50d0-5fe0-9ef4-cece76f67c5e",
-		onLinux: &linuxApp{dirs: []string{"/usr/lib/deepseek-harness-desktop", "/opt/DeepSeek Harness"}, exe: "deepseek-harness", name: "DeepSeek Harness", scheme: "dsh"}},
+		onLinux: &linuxApp{dirs: []string{"/usr/lib/deepseek-harness-desktop", "/opt/DeepSeek Harness"}, exe: "deepseek-harness", name: "DeepSeek Harness", scheme: "dsh"},
+		more: []desktopApp{
+			{id: "ai.deepseek.dsh.desktop.next", names: []string{"DSH NEXT.app"}, win: filepath.Join("DSH NEXT", "DSH NEXT.exe"), guid: "4a513c97-f710-5eb4-97f6-b8e556e2c341",
+				onLinux: &linuxApp{dirs: []string{"/opt/DSH NEXT"}, exe: "dsh-desktop-next", name: "DSH NEXT"}},
+			{id: "ai.deepseek.dsh.desktop", names: []string{"DSH Desktop.app"}, win: filepath.Join("DSH Desktop", "DSH Desktop.exe"), guid: "85820364-4c28-594e-b046-8896b3669248",
+				onLinux: &linuxApp{dirs: []string{"/opt/DSH Desktop"}, exe: "dsh-desktop", name: "DSH Desktop"}},
+		}},
 	// DS Bot's desktop app (app/electron-builder.yml, 0.3.0: appId
 	// io.github.fei2411.dsbot, productName DS Bot, DS Bot.app; DeepSeek
 	// Bot, its name before) runs a DSH of its own on its data folder
@@ -128,6 +149,15 @@ var desktopApps = map[string]desktopApp{
 	// above. Its deb installs /opt/Kun, with the kun:// scheme.
 	"kun": {id: "com.xingyuzhong.deepseekgui", names: []string{"Kun.app"}, win: filepath.Join("Kun", "Kun.exe"), guid: "af3c880c-15f8-5a1f-a7e8-6e299ab90803",
 		onLinux: &linuxApp{dirs: []string{"/opt/Kun"}, exe: "kun-gui", name: "Kun", scheme: "kun"}},
+	// cc-haha's desktop app, Claude Code Haha (NanmiCoder/cc-haha's
+	// desktop/package.json): electron-builder, appId
+	// com.claude-code-haha.desktop. Its Windows installer is an assisted
+	// per-user NSIS one, so it goes to %LOCALAPPDATA%\Programs\Claude Code
+	// Haha unless the user picks another folder; guid is the UUID v5 of the
+	// appId, as dsh's above. Its deb installs /opt/Claude Code Haha, whose
+	// executable is the package's name.
+	"cc-haha": {id: "com.claude-code-haha.desktop", names: []string{"Claude Code Haha.app"}, win: filepath.Join("Claude Code Haha", "Claude Code Haha.exe"), guid: "f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe",
+		onLinux: &linuxApp{dirs: []string{"/opt/Claude Code Haha"}, exe: "claude-code-desktop", name: "Claude Code Haha"}},
 	"penguin": {id: "com.prismshadow.penguinharness", names: []string{"PenguinHarness.app"}, win: filepath.Join("PenguinHarness", "PenguinHarness.exe"), guid: "8bb9acb7-2bdc-596b-9669-7b014ab1c47f"},
 	// The CodeBuddy IDE (Tencent's VS Code fork, 4.12.2: CodeBuddy.app,
 	// com.tencent.codebuddy, from codebuddy.ai; CodeBuddy CN.app,
@@ -136,9 +166,18 @@ var desktopApps = map[string]desktopApp{
 	// and needs no CLI. Its Windows install folder isn't known here, so on
 	// Windows only the rule that a desktop app's folder is never gone holds.
 	// Antigravity's app (antigravity.go), not Antigravity IDE
-	// (com.google.antigravity-ide). Its Windows and Linux installs aren't
-	// known here: there the file its backend writes finds it.
-	"antigravity": {id: "com.google.antigravity", names: []string{"Antigravity.app"}},
+	// (com.google.antigravity-ide). On Windows Google's
+	// Antigravity-x64.exe (2.32.1 from antigravity.google/download) is
+	// electron-builder's per-user NSIS installer, package antigravity: a
+	// real 2.30.0 install on the Windows box is
+	// %LOCALAPPDATA%\Programs\antigravity\Antigravity.exe, registered
+	// under HKCU's Uninstall\121a0be4-… (the UUID v5 of
+	// com.google.antigravity, as dsh's) with its DisplayVersion. A fresh
+	// install writes no ~/.gemini/antigravity, so with only the file its
+	// backend writes the app went unfound there (JJasonsun on Discord).
+	// Linux has only a tarball to unpack anywhere, which writes no desktop
+	// entry: there the file its backend writes finds it.
+	"antigravity": {id: "com.google.antigravity", names: []string{"Antigravity.app"}, win: filepath.Join("antigravity", "Antigravity.exe"), guid: "121a0be4-63bd-531e-acf8-fc3924c7e984"},
 	// MiniMax Code Desktop (3.1.10: MiniMax Code.app, com.minimax.agent.cn
 	// from filecdn.minimax.chat, com.minimax.agent from file.cdn.minimax.io;
 	// app-identity.js) runs the mcode runtime on ~/.minimax/config.yaml, as
@@ -148,8 +187,59 @@ var desktopApps = map[string]desktopApp{
 	// folder is the default's, not read from an install.
 	"minimax-code": {id: "com.minimax.agent.cn", names: []string{"MiniMax Code.app"}, win: filepath.Join("MiniMax Code", "MiniMax Code.exe"),
 		more: []desktopApp{{id: "com.minimax.agent", names: []string{"MiniMax Code.app"}}}},
+	// Vibe Desktop, Mistral Vibe's desktop app (vibe.go), from Mistral's
+	// own builds (storage.googleapis.com/mistralai-ci-desktop-app, the
+	// Homebrew cask mistral-vibe-app's source): 1.3.0's Vibe.app,
+	// ai.mistral.lechat.desktop, team 8FQF64XL6Y, package le-chat-desktop.
+	// Its Windows installer, vibe-1.3.0-setup.exe, is electron-builder's
+	// one-click per-user NSIS: its script installs to
+	// %LOCALAPPDATA%\Programs\le-chat-desktop\Vibe.exe and registers
+	// HKCU\Software\102a3a1f-… (the UUID v5 of the appId, as dsh's).
+	// There is no Linux build.
+	"vibe": {id: "ai.mistral.lechat.desktop", names: []string{"Vibe.app"}, win: filepath.Join("le-chat-desktop", "Vibe.exe"), guid: "102a3a1f-fbe2-52e4-bb21-8e6b977cc08e"},
+	// Nowledge Mem (0.10.121: Nowledge Mem.app, co.nowledge.mem.desktop, a
+	// Tauri app) keeps its config folder only once it has been opened.
+	"nowledge-mem": {id: "co.nowledge.mem.desktop", names: []string{"Nowledge Mem.app"}},
 	"codebuddy": {id: "com.tencent.codebuddy", names: []string{"CodeBuddy.app"},
 		more: []desktopApp{{id: "com.tencent.codebuddycn", names: []string{"CodeBuddy CN.app"}}}},
+	// The apps magpie is added to by an import link, each found by its
+	// data folder, which an uninstall leaves behind (macAppRemoved).
+	// Cindy 0.1.94's brand identity: com.xd.cindycn for its cn build (data
+	// in Cindy), com.xd.cindy for its global one (CindyGlobal), both
+	// Cindy.app. AionUi's and Cherry Studio's from their electron-builder.yml.
+	"cindy": {id: "com.xd.cindycn", names: []string{"Cindy.app"},
+		more: []desktopApp{{id: "com.xd.cindy", names: []string{"Cindy.app"}}}},
+	"aionui":       {id: "com.aionui.app", names: []string{"AionUi.app"}},
+	"cherrystudio": {id: "com.kangfenmao.CherryStudio", names: []string{"Cherry Studio.app"}},
+	// Orca (orca.go; v1.4.281's config/electron-builder.config.cjs: appId
+	// com.stablyai.orca, productName Orca, the orca:// scheme). Its
+	// Windows installer is a one-click per-user NSIS one, so it goes to
+	// %LOCALAPPDATA%\Programs\orca (package.json's name) with
+	// executableName Orca, registered under the UUID v5 of the appId. Its
+	// deb and rpm install /opt/Orca, executableName orca-ide, not orca:
+	// GNOME's screen reader has that name.
+	"orca": {id: "com.stablyai.orca", names: []string{"Orca.app"}, win: filepath.Join("orca", "Orca.exe"), guid: "2b325ec9-0ed1-575f-ad70-e08307aee879",
+		onLinux: &linuxApp{dirs: []string{"/opt/Orca"}, exe: "orca-ide", name: "Orca", scheme: "orca"}},
+	// OpenCode Desktop and OpenCode (Rune), each with opencode's CLI
+	// inside (opencode_desktop.go)
+	"opencode": openCodeDesktop,
+}
+
+// removedOS is the system macAppRemoved judges for; a var so a test on
+// another one can ask for a Mac's answer.
+var removedOS = runtime.GOOS
+
+// macAppRemoved says the desktop app of agent id is gone from this Mac: no
+// bundle of any of its builds in the app folders, or where Spotlight has
+// one. An app found by its data folder alone (Cindy, AionUi, Cherry
+// Studio) leaves the folder, and its database with magpie in it, behind
+// when it is uninstalled, and its row stayed on the Agents page, added,
+// with nothing to take it off (Alex on Discord, 11-25: Cindy). Never said
+// elsewhere: where these apps install on Windows and Linux is a path
+// magpie hasn't checked, and the folder is taken as it was.
+func macAppRemoved(id string) bool {
+	app, ok := desktopApps[id]
+	return ok && removedOS == "darwin" && !slices.ContainsFunc(app.builds(), macBundle)
 }
 
 // appFolders are where apps are installed; a var so tests can point it
@@ -195,6 +285,17 @@ func storePackages() []string {
 		return nil
 	}
 	return installedWindowsStorePackages()
+}
+
+// windowsStorePackageRoot is the registered install folder of a Store
+// package, empty when it cannot be read or the process is test-isolated
+var windowsStorePackageRoot = storePackageRoot
+
+func storePackageRoot(pkg string) string {
+	if proc.Isolated() {
+		return ""
+	}
+	return installedWindowsStorePackageRoot(pkg)
 }
 
 // windowsRegisteredApp is the folder and version an installer registered
@@ -651,9 +752,15 @@ func (app desktopApp) registered() (dir, version string) {
 // keeps a resource package (…_neutral_split.scale-125_…) of a version the
 // main package has moved past, so one is no sign the app is installed.
 func storeAppVersion(packages []string, name, publisher string) string {
+	_, version := storeAppPackage(packages, name, publisher)
+	return version
+}
+
+// storeAppPackage also keeps the package full name so its registered
+// install folder can be read without enumerating WindowsApps
+func storeAppPackage(packages []string, name, publisher string) (matched, found string) {
 	prefix, suffix := name+"_", "_"+publisher
 	var newest [4]uint64
-	found := ""
 	for _, pkg := range packages {
 		if !strings.HasPrefix(pkg, prefix) || !strings.HasSuffix(pkg, suffix) {
 			continue
@@ -677,10 +784,10 @@ func storeAppVersion(packages []string, name, publisher string) string {
 			}
 		}
 		if valid && (found == "" || slices.Compare(version[:], newest[:]) > 0) {
-			newest, found = version, fields[0]
+			newest, matched, found = version, pkg, fields[0]
 		}
 	}
-	return found
+	return matched, found
 }
 
 // HasApp reports whether the agent's desktop app is installed here: its

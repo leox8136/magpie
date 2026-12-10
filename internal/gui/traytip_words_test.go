@@ -51,7 +51,7 @@ func TestPluginWindowWordsSaidInEveryLanguage(t *testing.T) {
 		// units
 		"credits", "tokens", "requests", "questions",
 		// window names
-		"Credits", "Extra credits", "Prepaid credits", "Free model tokens", "deepseek-v4.1-flash tokens (est.)", // workbuddy
+		"Credits", "Extra credits", "Prepaid credits", "Free model tokens", "deepseek-v4.1-flash tokens (est.)", "deepseek-v4.1-flash tokens", // workbuddy
 		"Add-on credits", "Dedicated credits", "Shared credits", "Total credits", // qoder
 		"Monthly credits", "Purchased credits", "5-hour window", // agnes
 		"Promotional Credits",                         // gcp-ai
@@ -62,6 +62,7 @@ func TestPluginWindowWordsSaidInEveryLanguage(t *testing.T) {
 		"Neurons/day (free allowance)", // cloudflare-workers-ai
 		"AI Q&A",                       // orcaterm
 		"5 hours", "7 days",
+		"Spending limit", // a ChatGPT workspace seat's (provider.CodexSpendLimit, #8431)
 	}
 	for _, lang := range []string{"zh", "zh-TW", "ja", "de"} {
 		for _, w := range words {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/catalog"
 )
@@ -32,6 +33,12 @@ const (
 	// (advisor_serve.go): ID the call's, Text the advice, or Name an
 	// error_code and nothing in Text
 	Advice Kind = "advisor"
+	// Fetch is a page magpie's web_fetch read for the model in a Claude
+	// subscription's search turn (search_fetch_card.go): Text the call's
+	// input as JSON (the URL, and the offset and max_chars of a piece),
+	// Hits the page read (its title, the URL it was read
+	// from, the start of its text in Cited), or Name an error_code
+	Fetch Kind = "web_fetch"
 )
 
 // Part is one block of a message.
@@ -52,6 +59,12 @@ type Part struct {
 	ID   string
 	Name string
 	Args json.RawMessage // a JSON object
+
+	// opens is on the first part of a user message of its own that
+	// mergeTurns joined after tool results (a Responses client's next
+	// message after a turn's function_call_output items), so turnIn reads
+	// it as the message it was
+	opens bool
 
 	// tool_result
 	CallID     string
@@ -192,6 +205,9 @@ type Request struct {
 	// askedTTL is the longest TTL the request's own cache marks ask for
 	// (askedCacheTTL), "" for one that marks nothing or came in another API
 	askedTTL string
+	// bareTTL: askedTTL is five minutes only by marks that name no ttl
+	// (bareMarksNoPick)
+	bareTTL bool
 	// pickedTTL is the cache lifetime the user of the computer the
 	// request's Claude Code runs on picked, "default" for none, "" when
 	// unknown (claudeTTLOf)
@@ -209,8 +225,9 @@ type Request struct {
 	// another machine than the one the tools run on (envElsewhereNote).
 	envElsewhere bool
 	// envInTurns: that working directory is named in a message (Claude
-	// Code's environment as a {role: "system"} message), not in the
-	// caller's instructions (envTurnsNote).
+	// Code's environment as a {role: "system"} message, or as a
+	// <system-reminder> in the user's turn), not in the caller's
+	// instructions (envTurnsNote).
 	envInTurns bool
 	// envDir: that working directory, as the caller names it.
 	envDir string
@@ -233,6 +250,10 @@ type Request struct {
 	// reply made the calls this request answers after another request
 	// did: its run branches off it there (subscriptionBridge.branch).
 	branch *savedSession
+	// runTold, for the Claude bridge, sets what a run started for this
+	// request is told (its tools, magpie's search and answer tools)
+	// before its agent starts, so the first call it reads is named by them
+	runTold func(*subscriptionRun)
 	// told, for the Claude bridge's interactive mode, is a run's being
 	// told the conversation whole, not given it as a transcript
 	// (replaySession), as after Claude Code couldn't go on from one
@@ -266,6 +287,12 @@ type Request struct {
 	// video (videoInput): a video of an earlier turn is told of in words
 	// (attachmentText) where it would go as a video block (video_input.go)
 	videoOff bool
+	// audioOn is set on a request built for a plugin's model known to
+	// take audio (takesAudio): a sound given inline goes to it as an audio
+	// block on Messages. Anthropic's own API has none, and a vendor or
+	// relay speaking Messages may turn one away, so to any other it is
+	// told of in words.
+	audioOn bool
 	// signer, on a request built for chat completions, is the provider
 	// it goes to: a tool call's Gemini signature that provider gave goes
 	// back to it in extra_content, whatever its host (buildChat)
@@ -273,11 +300,22 @@ type Request struct {
 	// draws asks the model for images beside text: a drawing asked on
 	// Gemini's API of a model not named for images (drawCodeAssist).
 	draws bool
+	// hideThoughts marks a Gemini client that didn't ask includeThoughts:
+	// its whole reply goes without thought parts, as Google's does
+	// (render). A stream still carries them: the loop guard reads a
+	// stream as the client is sent it, and would miss a loop it isn't sent.
+	hideThoughts bool
 
 	// strictSaid has a Chat request's tools say strict as each is set,
 	// false included, as OpenCode's own do: Zen's free tier
 	// (zenFreeTools).
 	strictSaid bool
+
+	// openCodeOut, when not 0, has a Chat request's body go as OpenCode
+	// 2.4.4 sends it (openCodeChatBody), with this max_completion_tokens
+	// when the client named none: Zen's free tier and Go's free models
+	// (zenPrompt).
+	openCodeOut int
 
 	// subagent: the request is from a subagent the agent started, as
 	// Claude Code (x-claude-code-agent-id) and Codex (collab_spawn) tell
@@ -311,6 +349,9 @@ type Request struct {
 	ThinkOff  bool
 	Parallel  *bool // parallel tool calls allowed
 	WebSearch bool  // the client offered its provider's own web search
+	// WebSearchScoped is set when the client's web_search tool named
+	// allowed_domains or blocked_domains (search_deepseek.go).
+	WebSearchScoped bool
 	// GoogleTools are Gemini's own tools other than googleSearch (which
 	// is WebSearch) that the client offered, each one tool object as
 	// Google spells it — {"urlContext":{}}, {"codeExecution":{}},
@@ -410,6 +451,11 @@ type Request struct {
 	// (AI Studio's, or a proxy in front of it on this machine or the LAN),
 	// which gives the model's thoughts only when asked in thinking_config.
 	GeminiCompat bool
+	// googleRefused is a Gemini-looking Chat route (geminiCompat) whose
+	// backend said it takes no google field (googleFieldsRefused: Poe
+	// behind OmniRoute, #7821): its tool calls go without
+	// extra_content.google (#7935).
+	googleRefused bool
 	// OffLevel is the level such an API is asked to think at when the
 	// client turned reasoning off: Gemini 3 can't stop thinking, and thinks
 	// least at minimal, or at its lowest level where it has no minimal or
@@ -440,6 +486,12 @@ type Request struct {
 	// arguments reach the client with the stitched CR dropped
 	// (tool_args_cr.go).
 	CR bool
+	// Free is, for a Gemini model, each tool's free objects and untyped
+	// values, by its name: sent as JSON text, they reach the client read
+	// back with their original value kind (gemini_free_objects.go, #7363,
+	// #9073). nil once the reply comes from Gemini's own API or Code Assist,
+	// which are sent the schema whole.
+	Free map[string][]freeArgPath
 }
 
 // nsTool is a tool as a Responses client knows it: by its namespace and its
@@ -486,6 +538,11 @@ const (
 	// KAdvice: Claude Code's advisor run by magpie (advisor_serve.go), ID
 	// the call's, Text the advice, or Code its error_code
 	KAdvice
+	// KFetch: a page magpie's web_fetch read for the model
+	// (search_fetch_card.go), Text the call's input as JSON (the URL, and
+	// the offset and max_chars of a piece), Hits the page read,
+	// or Code its error_code
+	KFetch
 )
 
 // Event is one thing a streaming reply said.
@@ -498,6 +555,10 @@ type Event struct {
 	MsgID  string
 	Model  string
 	Stop   string // stop | length | tool | filter
+	// AnthropicStop is the Messages stop_reason before normalization, for
+	// reasons with no distinct Stop value; StopSequence is its stop word.
+	AnthropicStop string
+	StopSequence  *string
 	// Code: for KError, the source error or safety-filter code (rate_limit,
 	// server_error, bio_policy, content_filter…); RequestID: the vendor's id for the
 	// request the event is of, when it is known by then
@@ -517,10 +578,20 @@ type Event struct {
 	// Wait: for KError, how long the vendor said to wait before asking
 	// again, when it said; sent on as Retry-After
 	Wait time.Duration
+	// Resets: for KError, when the limit that refused the request renews,
+	// as Anthropic told Claude Code (its rate_limit_event's resetsAt);
+	// the account rests till then (resetsHeader)
+	Resets time.Time
 	// Said: for KError, the vendor's own error as {"error":{…}}, when it
 	// said the request itself is at fault; its code and param go to a
 	// client answered whole (writeVendorError)
 	Said json.RawMessage
+	// VendorCode: for KError, the upstream's own code for an error that
+	// is no refusal (server_is_overloaded, rate_limit_exceeded,
+	// insufficient_quota), for the client's error to say as the vendor
+	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
+	// reply with a Code is not continued, nor booked by its Status
+	VendorCode string
 }
 
 // Usage counts tokens.
@@ -544,8 +615,9 @@ type Usage struct {
 	// (a plugin's magpie_cache_unknown), so a CacheRead of 0 is not a miss
 	cacheUnknown bool
 	// searches: the web searches the reply says its model ran with its
-	// provider's own tool (searchTally), for the request log's Web search
-	// rows; told nowhere else
+	// provider's own tool (searchTally, Claude Code's WebSearch), for the
+	// request log's Web search rows and Anthropic's server_tool_use
+	// (#5448, #9584)
 	searches int
 	// restart: the usage of a request that goes on with a reply another
 	// began (after): its prompt counts are the reply's from now on, a
@@ -559,6 +631,11 @@ type Usage struct {
 	// Upstream: the provider an aggregator says answered behind it
 	// (OpenRouter's "provider": DeepInfra, Novita …), when it says one
 	Upstream string `json:"upstream,omitempty"`
+	// Counted: the model the reply's usage says the request was counted
+	// against (a usage.quota.model, as WorkBuddy's), which may name
+	// another than Served: deepseek-v4.1-flash-economy for a reply whose
+	// chunks say deepseek-v4.1-flash. Told in the request's details only
+	Counted string `json:"counted,omitempty"`
 	// RequestID: the id the vendor gave the request, from its reply's
 	// headers (Claude Code's own for a subscription); ErrType: what a
 	// failed request's error body called the error
@@ -574,13 +651,53 @@ type Usage struct {
 	// "" when it says none
 	Tier string `json:"tier,omitempty"`
 	// Deferred is what the reply counted of earlier requests of its
-	// conversation, which their own replies couldn't (cUsage's
-	// MagpieDeferred): billed with this one, never told as its prompt
+	// conversation or turn, which their own replies couldn't (cUsage's
+	// MagpieDeferred, Usage.after): billed with this one and told apart as
+	// magpie_deferred (billable, never context, #9584), never added to its
+	// prompt
 	Deferred *Usage `json:"deferred,omitempty"`
+	// Estimated is how much of the counts above is a plugin's estimate
+	// rather than its vendor's count (cUsage's MagpieEstimated,
+	// plugins#1615; aUsage's Estimated, its cache too, plugins#1917):
+	// told to the client, never booked (real, billed)
+	Estimated *Usage `json:"estimated,omitempty"`
 	// Credits is what the reply said the request cost in its plan's own
 	// credits, nil when it said none: WorkBuddy's usage.credit, the
 	// figure its app shows on each reply as "Credits Consumed" (#2512)
 	Credits *float64 `json:"credits,omitempty"`
+	// advised is what the reply says its server-side advisor's calls cost
+	// (Anthropic's usage.iterations, advisor_message entries): billed at
+	// the advisor model's rates and never in the counts above, so each is
+	// a usage row of its own (advisorRows, #6977). A pointer, so Usage is
+	// still compared as a value; nil when the reply listed no iterations.
+	advised *advisedUse
+}
+
+// advisedUse is the advisor calls one reply reported, in the order its
+// iterations listed them.
+type advisedUse struct {
+	// model is magpie's id of the advisor model the request named, which
+	// its rows are priced by; "" until the route names it (advisedAs)
+	model string
+	calls []advisorCall
+}
+
+// advisorCall is one advisor_message iteration: the model the vendor
+// says ran it and its own token counts.
+type advisorCall struct {
+	served string
+	use    Usage
+}
+
+// advisedAs is u with its advisor calls named by magpie's id of the
+// advisor model the request asked for: the iterations name the vendor's.
+func (u Usage) advisedAs(model string) Usage {
+	if u.advised != nil && model != "" {
+		a := *u.advised
+		a.model = model
+		u.advised = &a
+	}
+	return u
 }
 
 // billed is what the request is billed for: its own count, and what it
@@ -593,6 +710,7 @@ func (u Usage) cacheNotCounted() bool {
 }
 
 func (u Usage) billed() Usage {
+	u = u.real()
 	if d := u.Deferred; d != nil {
 		u.Input += d.Input
 		u.Output += d.Output
@@ -605,11 +723,56 @@ func (u Usage) billed() Usage {
 	return u
 }
 
+// real is u without what a plugin said it estimated (Estimated): only the
+// counts its vendor gave, which are what magpie books. The client was told
+// u as it was.
+func (u Usage) real() Usage {
+	if e := u.Estimated; e != nil {
+		u.Input = max(u.Input-e.Input, 0)
+		u.Output = max(u.Output-e.Output, 0)
+		// a window told as read or written (aUsage's Estimated)
+		u.CacheRead = max(u.CacheRead-e.CacheRead, 0)
+		u.CacheWrite = max(u.CacheWrite-e.CacheWrite, 0)
+		u.CacheWrite1h = min(u.CacheWrite1h, u.CacheWrite)
+		u.Estimated = nil
+	}
+	return u
+}
+
 // prompt is every token the prompt came to, as OpenAI's and Gemini's
 // counts have it: Anthropic's leaves out what was read from its cache and
 // what was written to it.
 func (u Usage) prompt() int {
 	return u.Input + u.CacheRead + u.CacheWrite
+}
+
+// promptCount is a stream's prompt as one count, for a wire whose prompt
+// count takes in what was read from the cache and written to it (Chat's
+// prompt_tokens, Gemini's promptTokenCount), when its chunks count it
+// more than once. A chunk naming the prompt but not its cache, after one
+// that named both, left Input the whole prompt beside the cache read
+// still held from before: the whole reply's usage (Usage.add keeps each
+// field's last non-zero) told the cache twice, and a Responses client's
+// input_tokens was the prompt and the cache together, its hit rate under
+// half (cyberestro on X). So the prompt, the cache read and the cache
+// write are each the last the reply named, and Input is what they leave.
+type promptCount struct{ prompt, read, write int }
+
+// fit is u, a chunk's usage whose whole prompt is prompt (0 if the chunk
+// didn't count it), with its prompt counts as the reply's so far.
+func (p *promptCount) fit(u Usage, prompt int) Usage {
+	if prompt > 0 {
+		p.prompt = prompt
+	}
+	if u.CacheRead > 0 {
+		p.read = u.CacheRead
+	}
+	if u.CacheWrite > 0 {
+		p.write = u.CacheWrite
+	}
+	u.Input = max(p.prompt-p.read-p.write, 0)
+	u.CacheRead, u.CacheWrite = p.read, p.write
+	return u
 }
 
 func (u *Usage) add(v Usage) {
@@ -643,6 +806,9 @@ func (u *Usage) add(v Usage) {
 	if v.Upstream != "" {
 		u.Upstream = v.Upstream
 	}
+	if v.Counted != "" {
+		u.Counted = v.Counted
+	}
 	if v.Tier != "" {
 		u.Tier = v.Tier
 	}
@@ -661,8 +827,16 @@ func (u *Usage) add(v Usage) {
 	if v.Deferred != nil {
 		u.Deferred = v.Deferred
 	}
+	if v.Estimated != nil {
+		u.Estimated = v.Estimated
+	}
 	if v.Credits != nil {
 		u.Credits = v.Credits
+	}
+	// a stream's message_delta lists every iteration so far, the earlier
+	// ones again: the latest list stands for the reply's
+	if v.advised != nil {
+		u.advised = v.advised
 	}
 }
 
@@ -672,6 +846,8 @@ type Result struct {
 	Model            string
 	Parts            []Part
 	Stop             string
+	AnthropicStop    string
+	StopSequence     *string
 	Usage            Usage
 	SafeguardResults json.RawMessage
 	StopDetails      json.RawMessage
@@ -694,6 +870,8 @@ type collector struct {
 	errStatus int
 	errCode   string
 	errSaid   json.RawMessage
+	errVendor string // the vendor's own code (Event.VendorCode)
+	errResets time.Time
 }
 
 func (c *collector) last(k Kind) *Part {
@@ -809,6 +987,7 @@ func (c *collector) add(ev Event) {
 	case KStop:
 		c.closeTool()
 		c.res.Stop = ev.Stop
+		c.res.AnthropicStop, c.res.StopSequence = ev.AnthropicStop, ev.StopSequence
 	case KUsage:
 		c.res.Usage.add(ev.Usage)
 		c.res.Usage.add(Usage{RequestID: ev.RequestID})
@@ -816,7 +995,8 @@ func (c *collector) add(ev Event) {
 			c.res.Model = ev.Model // another model went on with the reply
 		}
 	case KError:
-		c.err, c.errStatus, c.errCode, c.errSaid = ev.Text, ev.Status, ev.Code, ev.Said
+		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
+		c.errVendor = ev.VendorCode
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
@@ -826,6 +1006,9 @@ func (c *collector) add(ev Event) {
 	case KAdvice:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Advice, ID: ev.ID, Text: ev.Text, Name: ev.Code})
+	case KFetch:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: Fetch, Text: ev.Text, Hits: ev.Hits, Name: ev.Code})
 	}
 	switch ev.Kind {
 	case KStart, KUsage, KError, KAlive:
@@ -882,7 +1065,9 @@ func parseArgs(s string) json.RawMessage {
 	if s == "" {
 		return json.RawMessage("{}")
 	}
-	if json.Valid([]byte(s)) && strings.HasPrefix(s, "{") {
+	// checked where it lies: []byte(s) for json.Valid was a second copy
+	// of every call's arguments on every request a Chat client sent
+	if strings.HasPrefix(s, "{") && jsonCheck(unsafe.Slice(unsafe.StringData(s), len(s))) {
 		return json.RawMessage(s)
 	}
 	b, _ := json.Marshal(map[string]string{"input": s})

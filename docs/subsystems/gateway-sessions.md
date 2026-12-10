@@ -22,6 +22,12 @@ computed from the usage ledger and is not persisted. Window projections and
 routing summaries reuse versioned log snapshots; appends and rewrites invalidate
 them, and price/provider changes also invalidate priced projections. Single-session
 lookups use the cached identity index. Native exclusions are applied per caller.
+The kept projection goes with the Sessions page's stats, once no page has
+asked for two minutes or the app's page has gone away (`letGoStats`,
+`usage.ForgetGatewaySessions`); the next ask counts the ledger again. It was
+kept for the life of the process, and the start's warm-up builds it, so an
+idle app held it too: ~90 MB of a 140 MB idle heap over 250k calls in 17k
+gateway sessions (`TestForgetGatewaySessionsLetsGo`, `TestIdleStatsLetGo`).
 
 WorkBuddy and CodeBuddy Code name their conversation in `X-Conversation-ID`.
 The gateway reads it as a native session header, after the existing native
@@ -66,6 +72,36 @@ the session, and no vendor is sent either (`TestDshMarksSessionAndCompaction`).
 Both are read on Messages and Responses as on Chat Completions, which a
 user's own llm-deepseek row pointed at magpie relies on (#3298,
 `TestDshMarksOnEveryRoute`).
+
+Grok Build names its session in `x-grok-session-id`, read the same way after
+the others (`sessionIn`). A turn's requests carry the session's id, also after
+the session is resumed, and so does the title Grok asks with the whole
+conversation; all of them send `x-grok-conv-id` alike. A subagent's requests
+carry an id of their own, and nothing in them names the session that started
+it. The id is the name of the session's own folder (`sessions/<cwd>/<id>`), so
+a session seen through the gateway and its native row are one. Two requests
+name no session and are told apart by how they open, as before: the one Grok
+sends before a session exists, whose header is empty, and the summary it asks
+after a turn, which sends the session's id with a conv id of its own
+(`turn-summary-…`) on the turn's own model. Named for the session, the
+summary's short answer would be kept as the conversation's (the account's
+record under `stickKey`) and the next turn would be routed as if little were
+cached. Without the header every Grok conversation was known only by its
+opening, and Grok opens every conversation with the same message (`<user_info>`
+and `<rules>`, context alone, which `userWords` takes for the user's): all the
+conversations started in a folder on one day were one conversation, a subagent
+was its lead, and a plugin's fetch was told no session
+(`TestGrokBuildNamesItsSession`, on grok 1.0.89's and 1.0.92's own headers and
+first message; `TestPluginToldTheSession` checks the plugin fetch). Everything
+that goes by the session an agent names goes by
+Grok's from then on: the conversation an account is kept for, the usage
+record's session and its By session views, a recorded gateway session, the
+turn-done alert, what a provider's header template is given as the session,
+and the hop to a remote magpie, which is sent the header as it is the others'
+(`TestRemoteMagpieKeepsTheSession`). The accounts kept in `affinity.json`
+under the opening's hash are not carried over: a Grok conversation begun
+before the upgrade is, at its next turn, a conversation not seen before, and
+can choose an account anew, once. Usage recorded before is not backfilled.
 
 When the same identity is present in a native session, the native session wins
 and the gateway projection is omitted. A native session can stand for more
@@ -171,6 +207,16 @@ project move rewrites `relocatedCwd` and judges the session by its last
 move. See `TestClaudeCdListedUnderNewFolder` and the fixtures in
 `internal/sessions/testdata/claude-cd` (Claude Code 2.1.316's own lines,
 usrname1833 on Discord).
+A Claude Code fork subagent's file opens with a `fork-context-ref` line,
+then a copy of the parent's reply that started the fork, before the fork's
+first user line. The session and stats readers skip those copied replies,
+which the parent's file counts already, and count the fork's own replies
+after (`claudeLine`, `claudeFull`, `StateMore.ForkHead`). The flag is kept in
+the parse cache, so a scan that stops inside the copied head goes on
+skipping. Claude's `parseVersions` entry re-reads older parses once. An
+ordinary subagent has no marker and keeps every reply. Calls were already
+counted once, by message id. See `TestClaudeForkSubagentCountsParentReplyOnce`
+(#3735).
 Gateway projections have no path,
 resume command or terminal action: the agent's own files of them are not on
 this computer. Their rows carry `gateway: true`; the Sessions page groups them
@@ -226,6 +272,28 @@ Verification: `TestUsageAliasCountsTwoIdsAsOne`,
 `TestUsageFoundGroupNames`, `TestCodexEffortFoundGroupNames`,
 `TestLedgerFoundGroupNames`.
 
+The Usage page names a model as the Providers page does (lcy257 on X:
+Qoder's `jmodel` read as its id while the Providers page said Step-5).
+`provider.ShownNames` maps `provider/model` to the name the provider's list
+gives the model or the one the user gave it (`SetModelName`), for every
+ready provider, switched off ones too; a model called by its id alone isn't
+in it. usageapi reads it when a page is built
+([`model_names.go`](../../internal/usageapi/model_names.go)): a ledger row
+gets `model_name`, and `req_name` when the agent asked for a named model by
+`provider/model` (through `magpie/` or not), or for the row's model by its
+bare id; the split by
+model at a provider (`modelAt`), the speeds by provider and the overview's
+Models say the name, and the split by model alone and the speeds by model
+say it when every provider naming the model gives it one name. The log,
+the request cache (`rowSource`), filters and search keep the ids, so a
+rename shows on earlier calls at once and needs no rebuild; the Requests
+cells and a request's details show the id on hover. A model the user turned
+off isn't in the catalog and is read by its id. Under Model IDs as names
+the Providers page names a model by its id, so `ShownNames` keeps only the
+names the user gave (#8645). The TUI's usage table still lists `provider/model` ids.
+`TestUsageNamesModelsAsProvidersDo`, `TestUsageNamesFollowModelIDsAsNames`,
+`usage-model-names.test.cjs`.
+
 The Usage page can clear its figures (CrazyMouse_TT on X): a model's row's
 "…" has "Clear usage…", and "Clear all usage…" sits under the lists. Each
 asks first, then `POST /api/usage/clear` adds a mark to `usageCleared` in
@@ -247,6 +315,49 @@ of the same model or of everything takes an earlier one's place. Usage ›
 Sessions is not cleared. Verification: `TestClearedUsageLeavesThePages`,
 `TestClearUsageKeepsOneMarkAModel`, `TestUsageClearRoute`,
 `usage-clear.test.cjs`.
+
+A router model's calls are counted in the Models list by the model the
+router picked (shisheng00 on X: Fireworks Nexus's `auto` was one row
+whichever model answered). `usage.Picked` (picked.go) says a call's
+`Served` is the router's pick when its model is a router (bare `auto`,
+`default` or `free`, as catalog's `routerIDs`: Nexus's auto, OpenRouter's
+`openrouter/auto`, Copilot's and Cursor's auto) or another magpie's
+`group/` or `auto/` id, and the reply named a model that isn't the router.
+The overview (`summaryCounts.add`) and a page's own summary (`direct`)
+key such a group `provider/router → picked`, with Model the picked one;
+`Group.Asked` reads the router back from it, and usageapi names the row
+`auto → <model>` with the router in `asked`. A call whose reply named no
+model stays the router's row, and a model asked by its own name and
+answered under another (a swap, a dated name) stays under the one asked.
+The row's Set price… and Clear usage… act on the router, which its calls
+were made and are priced under. `/api/model-speeds` sums the picks back
+into the router's ref, the one an agent's picker offers. Only the summary
+changes: picked.go is in neither `rowSource` nor `logSource`, so no row or
+log cache is made again.
+
+The Requests page's Model speed table ranks the picks apart too:
+`speedRank.add` (speed_rank.go, in neither list) keys a router's call
+`router → picked` (`rankedModel`), and `ModelSpeed` gives the pick as
+Model and the router as `asked`, in the Models view and at each provider.
+usageapi names such a row as the Models list does, `auto → <model>`. Its
+Check… checks the router, the model a check can ask for, and the router's
+check shows on each of its picks. The counts are kept in page-v1.json,
+so the change raised `settledCountVersion` to 12: each user's settled
+page cells are counted once again on the first start, not the row or log
+caches. The chart's Split by (model, model · provider), its filter and
+the agents' models still go by the model asked: their keys are made in
+request_cells.go, ledger.go and request_page.go, which are rows' and log
+blocks' code, so splitting them would rebuild every user's
+requests-v1.bin and log index on upgrade. The Requests page's search
+finds the served name, and a request's detail shows it. Usage › Sessions
+lists a session's models by the model asked. Verification:
+`TestModelsCountARoutersCallsByTheModelItPicked`, `TestPicked`,
+`TestGroupAskedIsTheRouter`, `TestDirectCountsARoutersCallsByTheModelItPicked`,
+`TestModelsNameTheRouterAndTheModelItPicked`,
+`TestModelSpeedsSumARoutersPicks`, `TestModelSpeedRankByTheModelARouterPicked`,
+`TestSpeedsNameTheRouterAndTheModelItPicked`,
+`TestNexusAutoSpeedsByTheModelItPicked`, `TestSettledCountedAsVersioned`,
+`usage-picked-model.test.cjs`, `usage-speed-picked.test.cjs`.
 
 Claude Code's sessions are read from every folder it is run in
 (`appdir.ClaudeHomes`, `sessions.ClaudeDirs`): `$CLAUDE_CONFIG_DIR` or
@@ -295,6 +406,44 @@ call magpie had routed was counted again as a local session's whatever
 provider id ZCode wrote beside it (nori_tsukiji on X). Verification:
 `TestZCodeCallsPairWithTheGatewaysRecords`.
 
+Pairing needs the tokens and end time to agree, so a routed call they don't
+(a try the gateway and ZCode count differently) was still listed twice. A
+call whose provider is the gateway is left out of ZCode's calls before any
+pairing: the id magpie writes (`magpie`), and any provider the user added by
+hand whose base URL in `config.json` or `provider_config.json` is this
+machine (loopback, `localhost`, one of its addresses) at the gateway's port
+(`zcodeGateway`, `gatewayBase`; jiangshangmuyun on X: "new-provider" at
+`127.0.0.1:3425`, one call listed as "new-provider · Local session" among
+the gateway's rows). It reads the configuration as it is now, as
+`workbuddyGateway` does, once for a session's read (`zcodeGatewayIn`).
+Both read these files through `filememo`, and name a reading by a digest
+of its bytes (`bytesSum`): a file rewritten at the same size within one
+tick of the file system's clock keeps its size and mtime (Linux's coarse
+kernel clock, HFS+'s second), and a stamp of those alone read the new
+configuration as the old (#8273). filememo reads a file whose time is
+within `settled` of now again and compares its bytes. Verification:
+`TestZCodeHandAddedGatewayProvider`, `TestGatewayBase`,
+`TestZCodeGatewayProviderFileRewrittenInOneTick`.
+
+The tokens a session file's call pairs by are its input with its cache
+write, its output and its cache read, and also, when it read from the
+cache, that input less the cache read (`localMatchTokens` in
+[`request_page.go`](../../internal/usage/request_page.go)): an agent that
+speaks OpenAI's protocol to the gateway and writes its file in Anthropic's
+shape keeps `prompt_tokens`, cache read included, as `input_tokens`, while
+the gateway records the uncached part. Qoder and Qoder CN do (#7107:
+29,351 = 1,703 + 27,648), so every call they made through magpie was
+listed again under Not through magpie, at a ~50% cache hit (Toby5080 on
+X). The match must still be the only one both ways, and every agent's
+calls are paired so. A call whose model, or the model it asked for, is a
+routing group's id (`group/<id>`, also after `magpie/`) is the gateway's
+however it pairs, as a call under one of magpie's alias ids is
+(`viaGateway`, `magpieOnly` in
+[`gateway_alias.go`](../../internal/usage/gateway_alias.go)): only magpie
+serves one. A found group's `auto/<model>` is not taken, since a relay
+may name a model so. Verification: `TestQoderCallsThroughMagpieCountOnce`,
+`TestMagpieOnlyModels`.
+
 The Claude subscription bridge's own Claude Code runs save their sessions
 in a Claude folder the readers list (the user's own, or a saved account's
 under `claude-accounts`), often in the caller's project. They aren't the
@@ -334,6 +483,15 @@ neither does a Codex request whose parent was only matched by its prompt
 (`parentMatched`), since that match is a guess. Verification:
 `routing-session-title.test.cjs`.
 
+The stage's agent node names the reasoning effort after its model
+(aodlaodl261224 on X): the level its request was last sent at (the last
+try's `effort`), else the one the agent asked for (`effort`), with
+`effortNote`'s line (who asked for it, or a group's fixed level and what
+was asked) under the pointer. A long model name is cut short first and the
+level stays whole; a node standing for several folders, or for another
+computer, shows none, and a request with no level shows only its model.
+Verification: `routing-stage-effort.test.cjs`.
+
 A By session head reads as its title (flandern1211_58540 on Discord: a
 folder and an id told nothing): the agent, then the session's title on one
 line (whitespace folded), then its folder in a quieter `.dir`; with no title
@@ -363,20 +521,66 @@ a request in the last minute is refused as active. Restore moves the text back
 again on the same day is refused rather than overwritten) and unhides it; it
 accepts only items that are that session's identity folders in the store.
 Delete forever keeps it hidden. The recording's promises hold in the trash:
-the hourly cleanup erases trashed gateway text past the seven days, "Delete
+the hourly cleanup erases trashed gateway text past the days kept, "Delete
 saved conversations…" erases it too (the notes stay, so Restore can still
 list the session), and `HasGatewayConversations` counts it.
+A native session `sessions.Delete` moves to the trash hides the gateway's
+record of it the same way, by every id a request names it by (`GatewayKeys`)
+that the gateway has a record of (`DeleteSeen`), up to the delete
+(`hideGateway`; the note's `hid`): with its files gone, the
+record was listed in its place as seen only through the gateway, and its
+tab kept its count (handy on Discord). Restore takes those entries out
+(`unhideGateway`); a request after the delete lists it again. Test:
+`TestDeletedSessionIsNoGatewayRow`.
 Implementation: [`internal/sessions/gateway_delete.go`](../../internal/sessions/gateway_delete.go),
 `Restore` in [`internal/sessions/manage.go`](../../internal/sessions/manage.go), and
 [`internal/gui/sessions_manage.go`](../../internal/gui/sessions_manage.go).
-An agent whose sessions magpie cannot delete (OpenCode, Cline, Grok, Kimi, Hermes:
-rows in the agent's own database or store) and whose command is no longer on
-PATH (`cliGone`) is forgettable (_SekiBetu_ on X): its rows get Delete, which
+An agent whose sessions magpie cannot delete (OpenCode, Cline, Kimi, Hermes:
+rows in the agent's own database or store) and whose command is found nowhere
+(`cliGone`: not on PATH, in a user's tool folders or, on Windows, on the
+registry's PATH, as `proc.FindTool` and the Agents page look) is forgettable (_SekiBetu_ on X): its rows get Delete, which
 only hides them through the same hidden list (`sessions.Forget`, trash note
 marked `forgot`; the agent's own files are not touched), and no Resume
-(`resumeFor`). Restore unhides. With the command installed nothing changes.
-Tests: `TestUninstalledAgentSessionsAreForgotten`,
+(`resumeFor`), for any agent with a command (Pi too). Restore unhides.
+The tab of such an agent not shown counts its rows as its list does, without
+the hidden ones (`forgottenOffCounts`), and an agent with none left has no
+tab: `agentCounts` counts files, so the tab said 2 after both were deleted,
+0 once clicked and 2 again from another tab (handy on Discord,
+`TestForgottenSessionsLeaveTheirTabsCount`). With
+the command installed nothing changes: a Pi in a Node manager's folder that
+magpie's PATH doesn't reach keeps its Resume (eachgo on Discord).
+Tests: `TestUninstalledAgentSessionsAreForgotten`, `TestCLIFoundOffPath`,
 `TestManageDeleteOfAnUninstalledAgentTakesItOffTheList`, `sessions-forget.test.cjs`.
+Grok Build's sessions are deletable too (#3003 asked; #4595 had them listed
+with no Delete): a session is its folder, so `sessions.Delete` moves the whole
+of it under `<GROK_HOME>/sessions/<url-encoded cwd>/<id>/` — `updates.jsonl`,
+`summary.json`, the locks and the `terminal/` output Grok Build writes beside
+them — and its subagents' folders, which are folders of their own beside it
+and which `grokFiles` folds into the session it ran in. What is outside them
+stays: another session's folder, the `prompt_history.jsonl` of the cwd, and
+the index. Grok Build also copies each session's text into
+`<GROK_HOME>/sessions/session_search.sqlite` (`session_docs`, one row a
+session, over the FTS5 `session_docs_fts` its own triggers keep in step), so
+that file is the one copy of the text a folder delete would leave behind and
+its search would go on finding: `grokSearchRowsDrop` deletes the session's
+row and its subagents', waiting on Grok's own write lock
+(`BEGIN IMMEDIATE`, busy timeout 5 s), before any file is moved. A row that
+can't be taken out stops the delete, so the session stays whole rather than
+half gone; no index, or one without those tables, deletes as before. The rows
+are kept, every column as Grok Build had them, in the trash entry's
+`grok_search.json` (not in the note the Trash page lists, the text can be
+large); Restore puts them back (`INSERT OR IGNORE`, so a row Grok Build wrote
+again meanwhile is kept, and an index that can't be written doesn't stop the
+restore), and a delete that fails after dropping them puts them back too.
+Implementation:
+[`grok_search.go`](../../internal/sessions/grok_search.go), the `grok` branch
+of `sessionPaths` and `Delete` in
+[`manage.go`](../../internal/sessions/manage.go); tests
+`TestGrokDeleteRestore`, `TestGrokDeleteLeavesTheSessionWhenItsIndexRowCantGo`,
+`TestGrokSearchRowsDrop`, `TestGrokSearchRowsComeBackWhole` and
+`TestGrokSessionDeleteOnThePage`. The schema (session_docs: session_id, cwd,
+updated_at, title, content, content_hash; some versions add an offset column)
+was read from Grok Build 1.0.67's own index and binary.
 A deleted Codex session also leaves the Codex app's list (zhuddan on Discord).
 The app (ChatGPT.app's Codex, 26.x) lists threads from its own catalog,
 `<CODEX_HOME>/sqlite/codex.db` (`codex-dev.db` for a non-prod build), table
@@ -439,13 +643,35 @@ choice and the agents found (`sessions.Found`, by a stat of each agent's
 folder, nothing in it read; WSL distros are not looked into, Allow all
 covers them), and `sessions/manage` carries the same as `reads`. While
 `asked` is false the Sessions page shows the consent (`consentCard` in
-the sessions plugin): each agent found with a switch, off; Allow selected
+the sessions plugin, a card as wide as the gateway conversations card,
+which shows beside it since manage lists gateway sessions before any
+agent is read): each agent found a chip with its own switch, off, in a
+wrapping row, the buttons under it; Allow selected
 saves `all: false` with each agent picked or not, Allow all `all: true`.
+A choice with `all` false reads no agent it doesn't name. An agent off
+and found here is `new` in `found` unless it was turned off on its own:
+a post without `all` that sets it `false` (Keep off, a Settings ›
+Privacy row, `magpie sessions read off <agent>`) records it in
+`sessionReads.kept`, and one that sets it `true` takes it out. So an
+agent found after the first choice, and one left off in that choice's
+list (Antigravity 2.0 beside agy CLI: baysonfox on X, whose app calls
+made without magpie were counted nowhere), are asked about once more:
+on the Sessions page (`laterCard`, a card as wide as the gateway
+conversations card under it, its agents a wrapping row of chips beside
+the buttons: Show their sessions sends each `true`, Keep off `false`) and above Usage › Requests' rows (`readsLater`
+in the usage plugin's `page.js`: Count / Don't count, the same posts).
+An agent turned off in Settings before `kept` existed has no entry and
+is asked once (`TestSessionReadsUncheckedAgentAskedAgain`,
+`TestSessionReadsTurnedOffNotAskedAgain`).
 Settings › Privacy, *Agents' session history* (`renderSessionReads` in
 the sessions plugin's `settings.js`), has *Agents found later* (`all`, sent with each listed agent
 at the value its row shows) and a row per agent.
 `magpie sessions read [on|off all|<agent>…]` shows and changes the same
-choice from the CLI (`sessionReadsTo`); while it is not asked,
+choice from the CLI (`sessionReadsTo`). Its `on|off all` is every
+agent (`sessions.SetEveryRead`): `all`, each agent found, and each one a
+choice was saved for, its folder there or not, since an agent's own
+entry is asked before `all` (#8794,
+`TestSessionsReadAllIncludesAbsentSavedAgents`). While it is not asked,
 `magpie sessions` says so on stderr and the TUI's empty Sessions page
 says how (`sessNothing`). With no provider set up, Claude Code's and Codex's sessions, and each
 call's tokens and duration, need only this consent: the session files are
@@ -482,12 +708,25 @@ computers' agents that use this gateway, and Settings › Privacy leaves
 requests name one in a header (`sessionOf`: `X-Magpie-Session`, or the
 agent's own, `sessionHeaders`), under the agent its User-Agent names
 (`usage.AgentOf`, magpie's agents and plugins' agents; another client by
-its product name).
+its product name; one with no User-Agent or a library's or browser's by
+the name of the gateway key the user made for it, the Electron app its
+User-Agent names, or its web page's site, `unnamedClient` in
+[`client_unnamed.go`](../../internal/gateway/client_unnamed.go), else
+`other`).
 The stats' `keys` name these sessions too (`MergeExternalStats`), since
 Usage › Sessions lists only the keys it is given (linkaww on Discord: a
 Docker magpie in gateway mode listed almost none;
 `TestGatewayStatsNameTheGatewaySessions`,
-`TestGatewayModeStatsNameTheGatewaySessions`). Usage › Context's Tuned for
+`TestGatewayModeStatsNameTheGatewaySessions`). The stats are kept per
+range and read again behind once 10 s old (`statsForGen`), but the
+gateway's part follows the usage log at once: each range keeps its native
+stats, native keys and the log's version they were merged at
+(`statsBase`), and an ask after a call was written merges the gateway's
+sessions again onto them before answering (`gatewayNow`). Before, a new
+gateway session was in `/api/sessions` but not in the kept keys, so the
+page left it out until a later poll, and a Reload within seconds found
+nothing new (gakiclin1 on X: Requests kept updating, Sessions didn't;
+`TestStatsNameANewGatewaySessionAtOnce`). Usage › Context's Tuned for
 you is left out (`/api/tune` says `gateway: true`, and Use and Undo are
 refused): it replays this computer's agent files, so it said Claude Code
 made 0 requests (`TestTuneInGatewayModeIsLeftOut`,
@@ -505,12 +744,169 @@ Codex's newest rollout's last line before magpie restarts Codex
 `TestSettleReadsKeepsWhatWasThere`, `TestSessionReadsRoutes`,
 `sessions-reads.test.cjs`.
 
+LiveAgent's sessions (#6741,
+[`liveagent.go`](../../internal/sessions/liveagent.go)) are K-brain's
+`<root>/sessions/<project>/<id>/session.jsonl` (older ones right under
+`sessions`; `.runs` and `.deleted-history` are skipped), the root found by
+the rule `agent.liveAgentDir` uses (`sessions.LiveAgentDirIn`:
+`$LIVEAGENT_HOME`, `$K_BRAIN_HOME`, `~/.liveagent/data-dir.json`,
+`~/.liveagent`). K-brain rewrites the whole file, so it is parsed whole.
+Its first line, `session_meta`, gives the id, title, cwd and the running
+totals (`usage_in` with cache reads and writes in it, `usage_cached`,
+`usage_out`, `model_usage` by `"<model> @ <provider>"`); each reply's own
+`usage` counts on its day, and what the totals hold beyond those replies
+(a compaction's call, a rewound reply) plus `sub_usage` counts on the last
+message's day. A fork's copies (`seq` up to `fork_seq`) are its source's
+and count in neither. A subagent's session (`task-<parent>-<task>`,
+`task_id` set) is filed under its parent with its tools but no tokens:
+they are the parent's `sub_usage`. There is no Calls reader, as the
+gateway's own record of LiveAgent's calls carries no session, and no
+resume command or delete. Tests: `TestLiveAgentSessions` (the issue's
+literal `session_meta`), `TestLiveAgentTranscript`, `TestLiveAgentRoot`.
+
+Devin CLI's sessions (cryingLiu on X: its calls were counted, but a search
+found nothing it said; [`devin.go`](../../internal/sessions/devin.go)) are
+the sessions its calls are read from (`devinCallFiles`,
+[`calls_devin.go`](../../internal/sessions/calls_devin.go)): a row of
+`<data>/devin/cli/sessions.db` as `sessions.db#<id>`, or a folder store's
+`sessions/<id>/log.jsonl` with `meta.json` beside it, a session in both
+listed once from the one written last. Either is parsed whole. The title
+column (or `meta.json`'s) is its name, the first message with
+`is_user_input` its prompt title, `working_directory` its folder. Devin
+writes a prompt again each time it builds its context
+(`compact/prior_node_ids`) and each reply twice, so a message is read once by
+its `message_id`, and a request's tokens once by its `request_id`, as
+Usage counts them. The transcript has what the user typed (a user message
+Devin wrote itself is context), and the agent's words and tool calls. The
+sessions testdata/devin holds (Devin CLI 3000.11.234) have no other kind
+of message, so what a tool answered and a compaction's summary are not
+read. `linesFile` is false for Devin, since a database row is no file to
+prefilter; the said index reads a changed session whole. No resume command
+or delete. Tests: `TestDevinSessions`, `TestDevinTranscript`,
+`TestDevinSearch`.
+
+CatPaw's sessions (KenyonCode on X,
+[`catpaw.go`](../../internal/sessions/catpaw.go)) are the conversations
+Meituan's CatPaw IDE keeps in `~/.sankuai/CatPawAI/sqliteDB/globalCache.sqlite`
+(SQLite in WAL mode, `%USERPROFILE%` on Windows): `t_conversations` (id,
+`parent_conversation_id`, title, `workspace_id`) and `t_ui_messages`, each
+message's `content` the agent's message object as JSON. A conversation is
+listed once it has a `user_prompt`; a subagent's (one with a parent) is
+filed under its parent, with its tools and tokens but not its prompt. A
+response's thinking, text and tools each carry its `tokenUsage`, so it
+counts once by `responseId`, at the largest usage seen; a cache read
+named on its own (`cache_read_tokens`) is apart from `prompt_tokens`, one
+from `prompt_tokens_details` inside it. The title is CatPaw's unless it is
+a placeholder of its own (`新对话`, `对话 <date>`, its 50-character cut),
+and the folder is `workspace_id`'s (a `.code-workspace` file's folder,
+none for `defaultWorkspace`). Read only, no resume or delete. Tests:
+`TestCatPawSessions`, `TestCatPawTranscript` (rows made by CatPaw's own
+CREATE statements and message shapes; no signed-in conversation was had).
+
+Dim alpha's sessions (#7990, [`dim.go`](../../internal/sessions/dim.go))
+are the rows of `rust/dimcode.sqlite` in Dim's folder: `DIMCODE_HOME`
+as given, else `.dimcode-alpha` in the home folder (`USERPROFILE` on
+Windows), one helper (`sessions.DimDirIn`) for this reader and
+`internal/agent`'s Connect. It is one store for every session, written
+by Dim's daemon in WAL mode (format 53): `agent_sessions` (config,
+`leader_session_id`), `session_metadata` (title), `session_catalog`
+(cwd, preview, `updated_at_ms`) and `timeline_events` (kind and a JSON
+body: one event, or the text and thinking deltas of one request in one
+row). A session is listed once it has an `input/message` with
+`data.user` (Dim's own test of a prompt; agents' messages and reports
+come as raw blocks). A collaboration's member (`leader_session_id` set)
+is filed under its leader, with its tools and tokens but not its task.
+A fork's main line copies its source's through its `session/forked`
+event, so the rows up to it count in the source only. A call's own
+events (`parent_call_id`) are no prompt or reply. Tokens are
+`model/usage`, once per session and `request_id` (the largest), by the
+model its `model/call` asked: `promptTokens` holds the cache reads and
+writes, so Input is what is left. A `<dim-…>` block a capability put
+after the first (a skill, a hook's context) is not the user's words
+(markup.rs). The listing and each session's parse run in a read-only
+transaction on a read-only connection; magpie never writes, locks or
+migrates the file. A read that fails (Dim's daemon holding it) is
+"unknown", not "no sessions": the last listing stands, cold, and so does
+each parse (`parseDim` is a grow parser and gives back the last one).
+Dim sends no session header and no `prompt_cache_key` (its session and
+request ids stay in its own recording), so its requests are matched to
+these sessions by the first prompt typed in the session: every request
+carries it as the first user text after Dim's `<dim-state>` messages,
+and the session keeps it as the first text block of its first
+`input/message`. The gateway keys a Dim route by it (`Route.Conv` =
+`sessions.DimConv`, read from the body as Dim sent it, `dimConv`), the
+session lists the same id among its `Convs`, and the Routing page names
+the route by it as it does dsh's (`convAgents`; quentin_hsu on X). The
+listing that names such routes (`routeSessions`) is made in the
+background, never in the page's trace: a first listing, or one after an
+upgrade that parses every session again, took seconds to minutes over a
+large history, and the Routing page stayed blank waiting for it
+(yyhhyyyyyy on X). A trace waits `convsWait` (1s) for it, then goes out
+with the owners known so far and their listing's `owners` count; the page
+sends that back, and a listing come since sends every kept route again,
+named (`TestRoutingTraceNeverWaitsForTheListing`,
+`routing-owners-again.test.cjs`). Two
+sessions opened with the same words name neither; a fork repeats its
+source's first prompt, so its requests and its source's name neither
+once both are listed; a member's requests (its task) and Dim's own
+title and suggestion calls are not matched. Read only, no resume or
+delete. Tests: `TestDimSessions`, `TestDimTranscript`,
+`TestDimBusyKeepsLastRead`, `TestDimDir` (rows made from Dim's own
+CREATE statements and event types), `TestDimSessionConvIsItsFirstPrompt`
+and the gateway's `TestDimRequestsAreKeyedByTheirFirstPrompt` and
+`TestDimRoutesCarryTheirFirstPrompt` (the rows and requests real dim
+0.1.0-alpha.30 wrote and sent against a local endpoint in a sandbox
+home), gui's `TestRoutingDimRoutesNameTheirSession`.
+
+Hermes Agent keeps its sessions as rows in each profile's `state.db`
+(SQLite in WAL mode): the home (`HERMES_HOME`, else `~/.hermes`, else
+`%LOCALAPPDATA%\hermes` on Windows) and each `profiles/<name>`
+(`HermesDirs`). A session's path is the database and `#` its id. What
+was said is read from the same rows its counts are (`hermesTranscript`,
+through `eachMessageOf`): a rewind's dropped rows and model-only
+scaffolding are left out, a compaction's archived turns are kept once,
+and a row Hermes never shows (`display_kind` `hidden`) is skipped. A
+row's content is Hermes's `_encode_content` (the text, or `\x00json:`
+and its parts); an assistant's `reasoning` (or `reasoning_content`) is
+its thinking, its OpenAI `tool_calls` its tool uses, and a `tool` row's
+answer is named by its `tool_name`. A compaction's handoff summary is
+context and the turn after its end marker is said (`hermesDisplayText`).
+Before, Hermes had no transcript, so Show conversation, search and
+memory learning passed every Hermes session over (CFK on Discord).
+Read only, no resume or delete. Tests: `TestHermesTranscript` (Hermes's
+own CREATE statements, schema 31, and row encodings; no real Hermes
+conversation was read), `TestHermesSessionsRead` in memdistill.
+
+ZCode keeps its CLI sessions in OpenCode's tables in
+`~/.zcode/cli/db/db.sqlite`, and a session's path is that database and
+`#` its id. Since #8032 (nonamelane) what was said is read from its rows
+(`zcodeTranscriptRows`, in `transcript_zcode.go`). The store is opened by
+`zcodeFileOf` for an entry `<ZCode's db>#<id>` only, never another path an
+entry names, and without the listing's `COUNT` join over every message
+(seconds on a large database); a session no longer in the database has no
+transcript. A message's id is its row's, not its JSON's. Rows are read in
+ZCode's `sequence` and then `rowid` order: a fork or side chat copies the
+original rows with their first timestamps after its own, so time order
+would put them out of place; a database without `sequence` falls back to
+`rowid`. A user text part whose `semantics.origin` is not `real_user`
+(`agent_runtime`, `system`) is context, not said, so search and memory
+learning skip it; a synthetic part is dropped. A row that doesn't parse,
+or a part over 8 MiB, is skipped and the rest is read. Before, ZCode had no
+transcript, so Show conversation, search and memory learning passed every
+ZCode session over (an X report). Read only. Tests: `TestTranscriptZCode`,
+`TestZCodeTranscriptSearches`, `TestZCodeTranscriptWithoutSequence`,
+`TestZCodeTranscriptSkipsBadRows`, `TestZCodeTranscriptSkipsOversizedPart`,
+`TestHasTranscriptZCode`, `TestZCodeFileOfDoesNotJoin`,
+`TestZCodeFileOfOnlyItsDB` (ZCode 0.2's schema as the reporter gave it; no
+real ZCode conversation was read), `TestZCodeSessionsRead` in memdistill.
+
 ## Local Gateway Conversation Recording
 
 The Sessions page offers an explicit, default-off recording switch. Confirmation
 discloses that prompts, replies and tool results can contain private files and
 code. The switch is a card above the session list that says what is kept and
-where (this computer only, up to 7 days and 256 MiB). It shows only where it
+where (this computer only, and for how long and how much, `gatewayKeepWords`
+in `plugins/sessions/settings.js`). It shows only where it
 applies: on an agent whose list has gateway sessions (`gateway` on a
 `/api/sessions/manage` row), in gateway mode, or while recording is on or text
 is kept. Its "Delete saved conversations…" shows while
@@ -556,20 +952,39 @@ stored. Known secrets and secret-named JSON
 fields are scrubbed, but arbitrary sensitive text is not guaranteed removable.
 Response capture uses an 8 MiB temporary spool; input is bounded to 8 MiB too.
 Normalized turns are bounded to 1 MiB on disk, individual parts to 64 KiB,
-and each daily session file to 256 MiB. A full daily session file rejects further
-recording that day. Hourly background cleanup removes expired buckets and the
-oldest files above 256 MiB; this is a soft store limit between cleanup passes.
+and each daily session file to 256 MiB, or the store's limit when that is
+lower. A full daily session file rejects further recording that day. Hourly
+background cleanup removes expired buckets and the oldest files above the
+store's limit; this is a soft store limit between cleanup passes.
 Saving a turn does not rescan the whole store, and background traversal and
 sorting do not hold the save lock.
 Capture, parsing or persistence failure does not change the model response;
 filesystem failures are logged without conversation bodies.
 
-Content older than seven days is excluded from reads. The serving gateway
+Content older than the days kept is excluded from reads. The serving gateway
 cleans up expired UTC-day buckets at startup and hourly, including with recording
 off; the daily layout means physical cleanup can lag the read cutoff by one day.
 Disable-and-clear and writes share a lock and recheck the consent generation,
 preventing an in-flight request from refilling a cleared store even if recording
 is enabled again before that request completes.
+
+How long and how much is kept is the user's (wangdepan on X):
+`Settings.GatewayKeepDays` and `GatewayKeepMB`, machine-local (`KeepOwn`),
+0 for the defaults (7 days, 256 MiB) and -1 for for ever or no limit, up to
+36500 days and 1 TiB (`Save` refuses past them). They are set in Settings ›
+Privacy's Advanced (`renderGatewayKeep`), which the Sessions page's
+Settings › names wherever the recording card shows, gateway mode included,
+and with `magpie settings set gatewayKeepDays|gatewayKeepMB`. A save that
+doesn't send them keeps them (`settingsapi.Merge`). Fewer days hide what
+falls outside at once (reads, titles), and the next hourly cleanup removes
+it, with the oldest files over a lowered size; raising either removes
+nothing, and with for ever nothing expires, the trash's text included. With no day limit the reads list the store's day
+folders instead of counting back seven, and a listing's titles index the
+store once (`gatewayWhere`). Tests: `internal/sessions/gateway_keep_test.go`,
+`TestGatewayKeepKeptAndBounded`, `TestGatewayKeepKeptUnlessSent`,
+`TestGatewayKeepListed` (the Sessions listing's `keepDays`/`keepMB`, which
+the recording card and the trash note word); browser
+`gateway-keep.test.cjs`, `sessions-to-settings.test.cjs`.
 
 `GET /api/sessions/transcript` still prefers a matching native session. Otherwise
 it reads a known gateway session's last 128 retained exchanges. A full exact
@@ -589,11 +1004,106 @@ and otherwise a known gateway session from what its transcript reads
 (`sessions.WriteGatewayMarkdown`, "Recorded by: magpie's gateway", with a note
 when turns or a part's end weren't kept). A magpie that others reach as a
 remote magpie has no file of their agents' sessions, so this is the only way
-it can export them. Verification: `TestGatewaySessionExportsMarkdown`.
+it can export them. Both take `only=said` (the Sessions page's Export
+Markdown menu, "Messages only"; usrname1833 on Discord): `sessions.KeepSaid`
+keeps the user's and the agent's text and images, leaves out thinking, tool
+calls and results and context, says so under the heading, and names the file
+`…-messages.md`. Any other `only` exports the whole conversation.
+Verification: `TestGatewaySessionExportsMarkdown`, `TestSessionExportOnlySaid`,
+`TestMarkdownKeepSaid`, `TestGatewayMarkdownKeepSaid`; browser
+`sessions-export.test.cjs`.
+
+The conversation sheet (`drawTalk` in the sessions plugin's `client.js`)
+draws each turn as the user's words (`sess-ask`), one fold of its steps
+(`details.sess-steps`, "N steps": thinking, tool calls and results, context
+and what the agent said on the way), and its last words (`sess-final`, the
+turn's last assistant text). A turn with no last words shows its fold only.
+In the fold each step is a line (thinking, context) or its first three lines
+(`brief`), and a click or Enter shows it whole. Which folds and steps were
+opened survives a redraw (`stepsOpen`, `stepFull`); a search hit inside a fold
+opens it. A fold's steps are drawn when it is first opened (the summary's
+click, before the fold shows, so it never opens empty), or at once when it is
+open from before or holds the hit. `[data-turn]` is on the user's messages,
+always drawn, so it still counts the turns. With 300 turns of 8 tool calls,
+the sheet has 4,233 nodes instead of 30,933. It opens in 199ms instead of
+245ms in Chromium, and 227ms instead of 361ms in WebKit. Verification: browser
+`sessions-talk-steps.test.cjs`.
+
+A transcript holds the first `transcriptMax` (400,000) characters of its
+parts, thinking and tool output included, and says `cut` when there was
+more. The sheet then ends in "Show the rest": it asks
+`GET /api/sessions/transcript?…&after=<n>` (`TranscriptAfter`,
+`SubagentTranscriptAfter`; n is `from` plus the parts it holds), adds what
+comes back and draws the turns again, until a read is not cut. Before, the
+sheet stopped at the cut with a muted line and no way on, so a long
+session's last turns couldn't be seen (usrname1833 on Discord). A gateway
+session's cut is turns the gateway didn't keep, with nothing after to
+read: it keeps the line and gets no button. `SessionText` (`magpie sessions
+show`, the sessions MCP's `read_session`) reads from `from` the same way;
+it used to read the cut start again, so its "go on from" past the cut never
+reached the end. The Markdown export reads the whole file and was never
+cut. Verification: `TestTranscriptAfterReadsTheRest`,
+`TestSessionTextReadsPastTheCut`; browser `sessions-talk-rest.test.cjs`.
+
+A `from` that was given wins over `find`, 0 included (`ReadAsk.FromSet`):
+`--from 0` (or `from: 0`, `"0"` in `read_session`) starts at the first
+message. Without `from` (or with `null`), `find` starts a few messages
+before the words. Before, 0 couldn't be told from no `from`, so `--from 0
+--find …` started at the words and left the session's start out (#8103,
+ManTouMT). Verification: `TestSessionsShowExplicitFromZero`,
+`TestSessionsMCPReadAtTheWords`.
+
+Each part of a transcript is cut to its first `partMax` (8,000)
+characters, its `cut` the characters left off, while the search index
+reads the whole text, so a hit can be past the cut. A read asked
+`ReadAsk.Whole` (`magpie sessions show --full`, `read_session`'s
+`full`) keeps every part whole (`keepAs`); parts are numbered the same
+either way, since only an empty part is left out. Without it,
+`SessionText` says under a cut message how many characters were left off
+and how to read it whole (`TextHow.Whole`), and shows tool calls and
+answers whole only with it. `magpie sessions show --json` reads through
+`ReadTranscript`, the same read as the text: from `--from`, else at
+`--find`, a page of `--max-chars` when given (else up to
+`transcriptMax`, as before), with `next` the `--from` of the rest and
+`notes` naming `--full` when a message was cut. Before, `--json` read
+from the start whatever `--from` said, and nothing could show a message
+past 8,000 characters (hdhfhf_hdh219 on X). The sheet
+(`/api/sessions/transcript`) still shows a long message's first 8,000
+characters with no note; its Markdown export is whole. Verification:
+`TestReadTranscriptWhole`, `TestSessionTextWhole`,
+`TestReadTranscriptPages`, `TestSessionsShowJSONFrom`,
+`TestSessionsShowFull`, `TestSessionsMCPReadFull`.
+
+`magpie sessions show agent:id` finds its session with `sessions.FindOne`,
+not `Find`: each run is a new process with no listing kept (`keptList`),
+and `Find` lists every agent's files and puts the newest 200 sessions
+together for the one asked for, 4-5s a page over ~3000 sessions
+(hdhfhf_hdh219 on X). A Claude Code session is read from every Claude
+Code session's own file (what `ccFamily` judges copies and branches by)
+and its own subagents' and workflow agents' files; a Codex thread from
+the Codex rollouts on this computer (its identity and task title). No
+other agent's folders and no WSL distro are listed. What it gives is
+`Find`'s, with `copies` set as the listing sets them, also for a session
+older than the listing's 200; any other agent, or a session not found
+so, is `Find`'s. Verification: `TestFindOneIsFindWithoutAFullPass`,
+`TestSessionsShowListsOneAgent`.
+
+The sheet's "turn i / N" counts the whole session. A first read that is cut,
+or starts past the start (a search's, `from` > 0), carries `turns`, the
+user's text messages in the whole file, and `turnsBefore`, those among the
+`from` parts it skipped (`sessions.Counted`, `SubagentCounted`; a turn is
+the `turn` of `TurnsOf`, the same parts the sheet marks `[data-turn]`).
+They cost a second scan of the file, so a read that holds the whole session
+and a `after=` read (the sheet has N already) aren't counted, and
+`TranscriptOf`'s other callers (memdistill, the CLI) never pay it. Before,
+N was the turns drawn, about 18 of a long real session (usrname1833 on
+Discord). Verification: `TestCountedCountsTheWholeFile`,
+`TestSessionTranscriptCountsEveryTurn`; browser
+`sessions-talk-turns.test.cjs`.
 
 A gateway session without a saved Desktop name is titled by what it was
 first asked (YOU on Discord), not its `ses_…` id: `sessions.GatewayTitle` reads the first 8 complete turns of
-the oldest recorded file of it in the 7 days kept, takes the first user text
+the oldest recorded file of it in the days kept, takes the first user text
 part that isn't a `<…>` context tag, `# AGENTS.md` or an image, and makes it one
 line (`untagged`). A finished file's answer is cached by path; a growing
 `turns.jsonl` with no title yet is read again. With nothing recorded at all
@@ -606,12 +1116,25 @@ in them, for the Sessions page's filter. The query is lowered and its spaces
 made one (`sessions.NeedleOf`); under 2 runes it searches nothing. Native
 sessions of an agent whose files are read (`HasTranscript`) are read from their
 own file (`SearchSession`), first through a byte prefilter (`mayHold`: the
-query's longest word, ASCII case folded without a copy, in 1 MiB chunks;
+query's longest word, in pieces between what a URL may escape (`rawWords`:
+`api.example.com/v1` is `api.example.com` and `v1`), ASCII case folded
+without a copy, in 1 MiB chunks;
 skipped for zstd files, for queries JSON may escape, and for a session whose
 path isn't the file its conversation is in, `linesFile`: an OpenCode session's
 info file or database, a Cursor chat's SQLite store, whose newest pages sit in
 its `-wal`; `search_db_test.go`), then decoded only to
-the first match in what the user or the model said. Of a Claude or Codex file
+the first match in what the user or the model said, else in a tool's call or
+answer. A query of several words matches a part holding every one of them,
+anywhere in it; words in double quotes must be side by side as typed
+(`needleTerms`, `matchIn`; `client.js`'s `termsOf` marks the same words).
+Before, the query was one phrase, so "alpha beta" missed "alpha 和 beta"
+(cryingLiu on X). A part with URL escapes is also matched with them undone
+(`matchText`, `urlUnescaped`; `client.js`'s `holds`), so `api.example.com`
+finds `%2Fapi.example.com` (lucgry on Discord); a run of escapes that makes
+no character is left as it is. A word typed with letters that aren't
+ASCII is not found where a URL holds it escaped: the prefilter looks for
+it as typed. The match shown runs from the first word to the last
+when they are within 80 runes, else is the first word. Of a Claude or Codex file
 only the lines holding every word of the query are decoded (`readTranscriptOf`,
 a part being one line's); Pi's tree is read whole. Without that, one 1.3 GB
 Claude session took the whole 8 seconds; with it, all 58 of the owner's (3 GB)
@@ -640,9 +1163,15 @@ for the line filter), `TestContainsFold`, `TestMayHoldSkipsAFileWithoutTheWords`
 The same search over every agent at once (cryingLiu on X) can't read the
 files each query: this computer's Claude Code history alone is 29 GB in
 7,390 files. `sessions.SearchSaid` asks an index of the words said in them,
-`said-v1.db` beside `sessions.json`: an SQLite FTS5 table with no text kept,
+`said-v3.db` beside `sessions.json`: an SQLite FTS5 table with no text kept,
 only which words are in which session (`content=''`, `detail='none'`; the
-user's and the model's text, about 1% of the bytes). It is made the first
+user's and the model's text, and each tool's call and answer, `indexed`,
+each also with its URL escapes undone). `said-v1.db` held the text alone,
+so a domain or a word only a command or its output had was found by
+nothing (cryingLiu on X); `said-v2.db` held the words as written, so
+`%2Fapi.example.com` was `2fapi` and `api` didn't find it (lucgry on
+Discord). Both are deleted when `said-v3.db` is opened (`saidOld`) and the
+new one is made again. It is made the first
 time a search asks, in the background, the newest sessions first, from the
 sessions `sessions.json` already lists (`saidSessions`), and brought up to
 date by the next search more than 10 s on (`saidStale`): a Claude Code or
@@ -658,6 +1187,15 @@ the MCP server reads an empty first answer as "no session says it". Words are le
 two characters side by side (`saidWords`, `saidTerms`). The index only says
 which sessions are worth reading: those are read newest first with
 `SearchSession` for the hit and the words round it, to `limit` hits.
+`SaidFound.Cut` says there may be more, and `Slow` that the reads ran out
+of time; `SaidText` then names the most one search gives (`TextHow.Most`)
+and how to narrow it (`TextHow.Narrow`), and never says to ask for a
+higher limit at that most or out of time.
+An agent is asked for by its id or any name it goes by, in any case, its
+spaces and dashes left out (`sessions.AgentOf`, names from
+`agent.All()` through `AgentNames`): `Codex`, `claude code`. One it doesn't
+know is an error naming the agents with sessions here, where an agent
+typed as `Codex` used to find nothing and say nothing said the words.
 An agent magpie may not read (`Reads`, Settings › Sessions and gateway
 mode) is left out of every answer at once and out of the index on its next
 update; turning gateway mode on or off closes the index (`Reset` →
@@ -675,11 +1213,20 @@ update; turning gateway mode on or off closes the index (`Reset` →
   the browser has it, and the sheet, never the page, scrolled to it once.
 - The `magpie-sessions` MCP server (`SessionsMCPPath`,
   `/mcp/magpie/sessions`, [`sessions_mcp.go`](../../internal/gateway/sessions_mcp.go))
-  gives an agent `search_sessions(query, agent?, limit)` and
-  `read_session(session, find?, from?, max_chars?)`, as text: each hit's
+  gives an agent `search_sessions(query, agent?, days?, limit)` (at most
+  50 hits) and
+  `read_session(session, find?, from?, max_chars?, full?)`, as text: each hit's
   `agent:id`, title, folder, time and the words round it; a read numbers
   each message, shortens tool calls and answers, leaves thinking out, and
-  says how to go on (`from=`). Like Magpie Memory it answers the agents on
+  says how to go on (`from=`). A read with `find` shows the part holding
+  the words first: whole when it fits, else the words with what fits of
+  the part round them (`hitText`, `hitWindow`), then the messages before
+  it that fit `max_chars`. Before, it read from a few messages before the
+  words and was cut at `max_chars` before reaching them. A `find` no part
+  holds is an error (`ErrNotSaid`) naming `from=0`, where it gave the
+  session's start as if the words were there. `ReadTranscript` (`--json`)
+  holds the found part the same way, cut round the words when it is past
+  `partMax`. Like Magpie Memory it answers the agents on
   this computer alone, never another computer's key or a web page. The
   Library offers it as opt-in, run as `magpie mcp sessions`
   (`browsermcp.RunSessions`).
@@ -689,7 +1236,10 @@ Implementation: [`internal/sessions/said_index.go`](../../internal/sessions/said
 the `said` route in [`sessions_manage.go`](../../internal/gui/sessions_manage.go).
 Verification: `TestSearchSaid*` (`TestSearchSaidReadsAGrownFileFromWhereItEnded`,
 `TestSearchSaidLeavesOutAgentsNotRead`), `TestSaidWords`, `TestSaidTerms`,
-`TestTranscriptAtStartsBeforeTheHit`, `TestSessionsMCP*`,
+`TestSearchFindsWordsInsideURLEscapes`, `TestSaidIndexTakesTheOldOneAway`,
+`TestTranscriptAtStartsBeforeTheHit`, `TestSessionsMCP*`
+(`TestSessionsMCPFindsWhatCodexSaidAndRan`, a Codex rollout with Windows'
+line ends), `TestReadFind*`, `TestAgentOf`, `TestSaidTextAtTheMost`,
 `TestSessionsServerInDiscover`, `TestGatewayModeListsNoOwnSessions`;
 browser `sessions-said.test.cjs`, `library-sessions-mcp.test.cjs`.
 
@@ -713,10 +1263,16 @@ are two kinds:
 
 - **From the file as it is.** oh-my-pi forks a Pi session: `Carry.Command`
   is `omp --fork <file>` run in the session's folder (#845).
-- **Converted** (`Carry.Convert`, no command). A Claude Code session can go
-  on in Codex, and a Codex one in Claude Code, when the other agent is
-  installed (`agentThere`: its binary on the PATH or its config folder,
-  checked at most every 30s). Listing converts nothing. When the user picks
+- **Converted** (`Carry.Convert`, no command). Claude Code, Codex,
+  OpenCode, Grok Build, Pi and omp sessions each go on in any of the other
+  five (`convertsTo`; OpenCode, Grok Build, Pi and omp from @Crayon_CN on
+  X), except Pi for omp, which forks it as it is. Raft's and Cindy's
+  agents (Pi's own files; omp forks them as it is too) and Qoder's CLI
+  (`qoder`, `qoder-cn`, Claude Code's form) are read the same way and go
+  on in those six; nothing is written for them, since their sessions are
+  opened by their own app or need a sign-in magpie can't try. Offered when that
+  agent is installed (`agentThere`: its binary on the PATH or its config
+  folder, OpenCode's binary only, checked at most every 30s). Listing converts nothing. When the user picks
   it, `POST /api/sessions/carry` `{agent, id, to, open}` calls
   `sessions.CarryOver`
   ([`carry_convert.go`](../../internal/sessions/carry_convert.go)). It writes
@@ -733,16 +1289,38 @@ What a conversion carries:
   caveat. For Codex, the `response_item`s, or a `compacted` line's
   `replacement_history` in place of what came before it. Codex's
   `<environment_context>`, `<user_instructions>`, AGENTS.md and developer
-  messages are left out.
+  messages are left out. For OpenCode
+  ([`carry_opencode.go`](../../internal/sessions/carry_opencode.go)),
+  OpenCode 2's `session_message` rows in order, or OpenCode 1's messages
+  and parts; a completed compaction's summary stands for what came before
+  it, and synthetic and system rows and a skill's text are left out. For
+  Grok Build ([`carry_grok.go`](../../internal/sessions/carry_grok.go)),
+  `chat_history.jsonl` beside the listed `updates.jsonl`: a user line's
+  `<user_query>` only (the rest is Grok Build's folder, rules and saved
+  paths), and no line with no `prompt_index`, a `synthetic_reason`, or of
+  type system or reasoning. For Pi and omp
+  ([`carry_pi.go`](../../internal/sessions/carry_pi.go)), the entries from
+  the leaf back by `parentId`, as Pi builds its context: the latest
+  `compaction` is its summary in Pi's own words, then the entries from
+  `firstKeptEntryId`; a `branch_summary` the same way; `context_edit`
+  drops or replaces a message; a `!` command (`bashExecution`) is the text
+  Pi sends for it, unless `excludeFromContext` (`!!`). Custom entries
+  (omp's reminders, digests and exits) are left out.
 - **Pasted images**, as data URLs, into the target's own image block.
 - **Shell calls**, in the target's native shape with their output: Claude
-  Code's Bash and Codex's `exec_command`, `shell`, `shell_command` and
-  `local_shell_call`. Any other tool (Read, Edit, Write, `apply_patch` as a
+  Code's Bash, Codex's `exec_command`, `shell`, `shell_command` and
+  `local_shell_call`, OpenCode's `shell` (`bash` in OpenCode 1, and a `!`
+  command the user ran), Grok Build's `run_terminal_command`, and Pi's and
+  omp's `bash`. A
+  failed shell call stays failed, except from Grok Build, whose results
+  have no error flag. Any other tool (Read, Edit, Write, `apply_patch` as a
   custom tool, MCP tools) is written as the agent's own text: its name,
   input and result in fences. A result is cut at 64 KiB.
 - **Not carried:** thinking, reasoning, signatures and encrypted content, and
-  a compaction encrypted by OpenAI. Of compactions, only magpie's own
-  summary is read.
+  a compaction encrypted by OpenAI. Of Claude Code and Codex compactions,
+  only magpie's own summary is read. OpenCode's attached files that aren't
+  images, and images Grok Build dropped (it keeps only a notice of them in
+  `chat_history.jsonl`). The model: every target goes on with its own.
 
 What it writes:
 
@@ -758,6 +1336,38 @@ What it writes:
   `response_item`s are written, plus the `event_msg` user and agent messages
   the TUI shows as history. Codex indexes the file into its state database
   itself on resume, so magpie writes no index. `codex resume <id>` opens it.
+- **OpenCode:** its database is written by OpenCode alone, so the
+  conversation goes to its own importer, `opencode session import
+  --standalone --directory <cwd> <file>` (OpenCode 2), as a session export
+  in a temp file that is removed after. Ids are minted as OpenCode mints
+  them, and the importer must say the one magpie made. Assistant messages
+  have model `carried` under the source agent's id, with no tokens or
+  cost; the session has no model, so OpenCode goes on with its own.
+  `CarryResult.Path` is `<opencode.db>#<id>`. `opencode --session <id>`
+  opens it. OpenCode 1, with no importer, gets the importer's error.
+- **Grok Build:** `<GROK_HOME>/sessions/<cwd with every byte but A-Z a-z
+  0-9 - . _ ~ %-escaped>/<uuidv7>/`: `chat_history.jsonl` (what it resumes
+  from, the prompt in `<user_query>`), `summary.json` (with
+  `current_model_id`, without which `grok --resume` says the session
+  doesn't exist: the newest session's model, else config.toml's
+  `[models].default`, else `default`) and `updates.jsonl` last, which its
+  history view and magpie's listing read. No `turn_completed` is written,
+  so nothing counts as spent. `grok --resume <id>` opens it.
+- **Pi:** `<PI_CODING_AGENT_SESSION_DIR, else ~/.pi/agent/sessions/--<cwd
+  with / \ : as ->-->/<time>_<uuidv7>.jsonl`, a `session` header (version
+  3) and entries chained by `parentId` with 8-hex ids. Assistant messages
+  have api and provider `carried` and model `<synthetic>` with zero usage;
+  a shell call is a `bash` toolCall (`cd <dir> && ` when it ran
+  elsewhere) and its `toolResult`. A last `model_change` names the
+  provider and model of the project's `.pi/settings.json` over
+  `~/.pi/agent/settings.json`, so Pi resumes on the user's model, not the
+  carried one; with none set, none is written. `pi --session <id>` opens
+  it.
+- **omp:** the same entries under `~/.omp/agent/sessions/<cwd as omp names
+  it>/` (`$XDG_DATA_HOME/omp/sessions` when that folder exists, not on
+  Windows), headed by omp's 256-byte title slot and a header with the
+  session's title. No `model_change`: omp skips `<synthetic>` and goes on
+  with its default role. `omp --resume <id>` opens it.
 
 The source file is only read. The new file is written to a temp file
 beside it, synced and renamed, and is never written over an existing path.
@@ -765,14 +1375,30 @@ beside it, synced and renamed, and is never written over an existing path.
 the new file exists, so asking twice for an unchanged session gives the
 same one.
 
-Not converted: Pi, omp, OpenCode, Kimi, Cursor and the other agents, and
-sessions in WSL.
+Not converted: Kimi, Cursor and the other agents, and sessions in WSL. Grok Build's sessions still have no transcript (`TranscriptOf`).
 
 Verification: `TestCarryClaudeToCodex`, `TestCarryCodexToClaude` (real
 Claude Code 2.1.310 and Codex 0.162.1 files in `testdata/carry`),
-`TestCarryConvertOffered`, `TestCarryImagesAndCompaction` and
-`TestCarryPiToOmp`; browser `sessions-convert.test.cjs` and
-`sessions-talk.test.cjs`.
+`TestCarryConvertOffered`, `TestCarryImagesAndCompaction`,
+`TestCarryPiToOmp`; `TestCarryGrokRead`, `TestCarryGrokToCodexAndClaude`,
+`TestCarryClaudeToGrok`, `TestGrokCarryModel`, `TestCarryOpenCodeRead`,
+`TestCarryOpenCodeOut`, `TestCarryToOpenCode`, `TestOpenCodeImportedID`
+and `TestCarryGrokCutAndEmpty` (a real Grok Build 1.0.67 session in
+`testdata/carry/grok-tools` and real OpenCode 2.3.2 rows in
+`opencode-v2.jsonl`); browser `sessions-convert.test.cjs` and
+`sessions-talk.test.cjs`. Each direction was opened and continued once in
+the real Grok Build 1.0.67 and OpenCode 2.3.2 against a local fake model.
+Pi and omp: `TestCarryPiRead`, `TestCarryPiBranchAndEdits`,
+`TestCarryPiCutAndEmpty`, `TestCarryClaudeToPi`, `TestPiCarryModel`,
+`TestCarryOmpRead`, `TestCarryCodexToOmp`, `TestCarryPiOmpRound`,
+`TestOmpTitleSlot` and `TestOmpFolderName` (a real Pi 1.7.0 session with a
+compaction in `testdata/carry/pi-tools.jsonl`, a real omp 19.3.0 one in
+`omp-tools.jsonl`); `TestCarryFromRaftCindyQoder` (qodercli 1.1.89's
+lines in `testdata/qoder-1.1.89`). Real Claude Code, Codex, OpenCode and Grok Build
+sessions were converted to Pi and omp and resumed in Pi 1.7.0 and omp
+19.3.0, and real Pi and omp sessions converted to the other four and
+resumed in OpenCode, Grok Build, Codex and Pi, against a local fake
+model.
 
 ## Usage over the gateway, and subagents
 
@@ -781,13 +1407,34 @@ Claude Code 2.1.310 and Codex 0.162.1 files in `testdata/carry`),
 the Usage page's summary and request ledger from the same builders as the
 window's `/api/usage` and `/api/usage/requests`
 ([`internal/usageapi`](../../internal/usageapi/usageapi.go)), read-only and
-without conversation text. They follow `/v1/magpie/quotas`' guard: this
+without conversation text. The summary is the gateway's calls alone
+(`usageapi.State` and `usage.Summarize`). The complete request ledger
+includes the agents' own calls read from their session files, and its
+totals, `through`, `direct` and `by` cover every matching request even
+when `limit=1` limits `rows` to one. They follow `/v1/magpie/quotas`'
+guard: this
 machine, or another with an enabled gateway key, behind the same Host check.
 A key that is held (`heldKey`: a budget, models or accounts) is refused the
 summary and gets the ledger filtered to its own `CallerKey`, with its filter
 lists cut to its own rows (`usageapi.OwnPage`): the ledger's facets are drawn
 from every call in the period, so without the cut they would name other keys.
 `TestUsageOverGateway` covers both, and a red when either cut is removed.
+`TestUsageSummaryIsGatewayOnlyAndRequestsIncludeSessions` fixes the two
+scopes over the real gateway handlers and `lanGuard` (#8311, zane668).
+A page of the ledger, the heatmap and a key's own page take a turn before
+they read anything (`usage.QueryPageContext`, `HeatmapOfContext`,
+[`query_gate.go`](../../internal/usage/query_gate.go)): three are worked
+out at once and 32 more wait; one past them is a 503 with `Retry-After: 1`
+(`usageBusy`, `usageUnread` in the window), and one whose reader goes while
+it waits lets go of its place, reads nothing and is answered nothing. A page
+already being worked out when its reader goes is finished and kept for the
+next ask. Before, each ask read its blocks first and then waited for
+`holdBigBuild` with no end, past its reader's going: x_iucai's v0.1.5052
+held 4,437 of them at once and was killed for its memory 12 times in two
+days (`TestPagesPastTheirTurnReadNothing`, `TestGoneUsageReaderReadsNothing`).
+The window's cold-start wait (`coldTurn`) ends when its reader goes too. The
+tray's totals, warm-up and the day plugin's `SpanOf` call `QueryPage`
+directly and take no turn.
 Each gateway row keeps the address its request came from
 (`Record.ClientIP`, set in `appendUsage` from `peerAddr`: the connection's
 own, never a forwarding header). The window's `/api/usage/requests` has it
@@ -797,6 +1444,12 @@ out, so it never leaves this computer. CSV export, OTel and middleware
 points name their columns and don't carry it. `rowText` packs it, or the
 ledger's cache reads it back empty
 (`TestUsageRowsKeepTheClientsAddress`, `TestClientIPKeptHereNotShared`).
+Beside it, `Record.ClientFwd` keeps the client a proxy said it passed on
+(`clientFwd`, a forwarding header's address; justforlxz on X, magpie in a
+cluster behind an ingress). It is only shown, on the request's page as
+"192.168.50.5 via 10.42.0.7" with "as the proxy reported it" under the
+pointer, and is kept and left out wherever `ClientIP` is. Adding it to
+`rowText` re-keys the request cache, so every ledger rebuilds it once.
 A held key is refused (`refuseHeld`, 403 `provider.KeyHeldCode`) the
 quotas, their history, kept cards and refresh, and `/v1/magpie/concurrency`
 (#1981); `/v1/magpie/route` tells it only routes whose `callerKey` is its
@@ -870,8 +1523,8 @@ A call an agent made without magpie reaches Usage only when its own files
 are read (`sessions.Calls`, from `callSources` in
 [`calls.go`](../../internal/sessions/calls.go)). The readers are Claude
 Code's, Claude Desktop's and Cowork's, Codex's (and both in WSL), and,
-read a file at a time (`wholeCallReaders` in
-[`call_cache.go`](../../internal/sessions/call_cache.go)), OpenCode's
+through the format-specific readers in
+[`call_cache.go`](../../internal/sessions/call_cache.go), OpenCode's
 (#680), ZCode's, DeepSeek Harness's (`dsh`), WorkBuddy's, WorkBuddy
 AI's (the international build's own `~/.workbuddy-ai`, read as
 WorkBuddy's with its own models.json, listed and deletable under its own
@@ -884,7 +1537,14 @@ Code's (#1779; its sessions are on the Sessions page too, from the same
 `TestCodeBuddySessionsListedUnderTheirName`), MiniMax Code's (#1605), Kimi Code's (#1607,
 [`calls_kimi.go`](../../internal/sessions/calls_kimi.go)) and Pi's,
 Raft's Pi agents' and omp's, here and in WSL (#1951,
-[`calls_pi.go`](../../internal/sessions/calls_pi.go)). Each skips the
+[`calls_pi.go`](../../internal/sessions/calls_pi.go)), and Qoder's and
+Qoder CN's (`~/.qoder`, `~/.qoder-cn`), read as Claude Code's are
+(`ccCallAgent`; eating_dream on X). Qoder writes a reply on its own models
+(`auto` among them) with every count 0 unless `QODER_EXPOSE_TOKEN_USAGE`
+is set (qodercli 1.1.0 on, and the app's worker), and with the reply's
+`credits`: such a call has no tokens and no price, and its `Credits` are
+summed as a plan's credits are; a reply written with no usage at all is no
+call (`TestQoderCalls`, `TestDirectQoderCallsByCredits`). Each skips the
 calls the agent made through magpie's own entry, which the gateway logged
 with the account that answered: Kimi Code's are the ones whose
 `usage.record` model begins `magpie/`. Kimi Code's calls are its
@@ -950,6 +1610,26 @@ reporter's real wire files), `TestCodeBuddyCalls`, `TestWorkBuddyCalls*`,
 `TestPiCalls*` (Pi 1.1.0's and omp 18.9.1's own files) and
 `TestWSLSessionsListed`.
 
+WorkBuddy, WorkBuddy AI and CodeBuddy Code append JSONL replies, so their
+calls use `lineCallReaders`: only complete new lines are parsed, and an
+unfinished last line waits for its newline. `buddyCallCarry` keeps the last
+usage line's message id in memory and in the call shard. An appended update
+of that reply replaces its call and patches the shard; a zero-token usage
+line still ends the previous reply's run. A truncated or overwritten file,
+or a changed models.json on the next append, rebuilds the calls from the
+start. The carry's `ModelsStamp` is the digest of models.json's bytes
+(`buddyGatewayIDs`), not its size and time, so a rewrite within one mtime tick at the same
+size is seen too (#8273); a shard kept with the size-and-time stamp it held
+before is read again once. The lines of one read go by one reading of models.json, taken
+no earlier than the stamp: a change in between leaves the stamp behind, and
+the next append reads the session again. A shard the whole-file reader saved
+has no carry, so it is read again once (`buddyCallsKept`);
+`callParseVersions` is not raised, so no other agent's calls and none of
+usage's caches are rebuilt. See `TestBuddyCallsAppendAndResume`,
+`TestBuddyCallsWaitForWholeLine`, `TestBuddyCallsRecheckGatewayOnAppend`,
+`TestBuddyCallsModelsChangedMidRead` and
+`TestBuddyCallsReadModelsOncePerRead`.
+
 Antigravity CLI's (agy's) conversations are sessions too (RickyWei on
 Discord): one per `brain/<conversation id>/` of `~/.gemini/antigravity-cli`,
 read from the same `transcript_full.jsonl` its calls are (`agyFiles`,
@@ -969,10 +1649,67 @@ no tokens and no conversation to open (`readable`). Resume is `agy --conversatio
 picks it up from any folder; when agy is set to use magpie it is the
 agent's launch command (the gateway's variables and `--model`) with
 `--conversation` after it (`sessions.AgyStart`, set by package agent).
-Subagents (`parent_conversation_id`) and agy in WSL are not read.
+Subagents (`parent_conversation_id`) are not read. On Windows, agy's
+conversations in a WSL distro's `~/.gemini/antigravity-cli` are read with
+the distro's other sessions (`wslScan`, `TestWSLAntigravityApp`).
+Cindy runs agy ACP as a plugin with an isolated data folder for each
+Antigravity account. `cindyAgyDirs` lists
+`<Cindy data>/owners/*/plugin-engine-accounts/_root__cindy-antigravity-acp/agy/*/.gemini/antigravity-cli`,
+for both the `Cindy` and `CindyGlobal` builds, under the exact plugin id.
+Their conversations are sessions and call sources as agy's own are, and
+`Dirs`, `Found` and Memory's listed-conversation reader take them from the
+same `agySessionDirs`/`agyDataDirs` path (sevenqcx, #8547,
+`TestCindyIsolatedAgySessions`). Each account's conversation ids have a
+stable `cindy-<path hash>-` prefix, and agy parent links are folded inside
+one data folder alone, so equal ids or a parent id from another account
+stay separate (`TestCindyIsolatedAgyAccountsKeepParentsAndIDsApart`).
+Calls carry the prefixed session and their transcript path, and Memory
+reads each from that transcript. They are read only and offer no resume,
+since plain `agy --conversation` would open agy's own account rather than
+the isolated one Cindy selected. A sibling Cindy plugin's agy-shaped folder
+is not read.
+agy's calls and discovery also include the default ACP server's
+`~/.gemini/antigravity-acp` folder, beside the CLI's folder
+(`agyCallOnlyDirs`, [`calls_agy.go`](../../internal/sessions/calls_agy.go);
+#8355, `TestAgyCallsInDefaultFolders`, using agy 1.5.10's ACP output).
+This folder is a call source alone: resuming with `agy --conversation`
+would look in the CLI's folder.
+agy's calls are also read from the profile T3 Code gives each of its
+Antigravity instances (`t3AgyDirs`): T3 Code runs `agy acp --gemini-dir
+<profile> --app-data-dir antigravity-acp` on the instance's own Google
+sign-in, the profile under `<T3 Code's folder>/userdata/providers/antigravity/`
+(or `dev/…` for its dev server; the folder is `$T3CODE_HOME` or `~/.t3`,
+`appdir.T3Code`), and those requests go to Google, not through the gateway
+(zzzkl on X; `TestAgyCallsInT3Code`, on what agy 1.5.10 wrote run that way).
+`Found` lists agy for those folders too. The Sessions page doesn't list
+them: `agy --conversation` would look in agy's own folder. T3 Code run in
+a WSL distro keeps its profiles under the distro's `~/.t3`, read with the
+distro's listing as call sources alone (`wslT3Agy`, entries marked
+`callsOnly`; tovelo on Discord, `TestWSLAgyCallsInT3Code`); a
+`$T3CODE_HOME` set in the distro can't be read from Windows.
 Verification: `TestAgySessions`, `TestAgyTitleLater`, `TestAgyGrows`,
 `TestAgyTranscript`, `TestAgyFolder`, `TestAgyRowOnly`, on conversations agy 1.3.5 and 1.4.7
 wrote in a sandbox.
+
+A request's details in Usage › Requests read what was said in an agy call
+from its step (`agyContent` in
+[`content_agy.go`](../../internal/sessions/content_agy.go), wodtroz on X):
+the input is what came after the call step before it (the user's words, the
+tools' results), the output the step's own thinking, words and tool calls,
+a step agy wrote again read as written last. agy sends no session header,
+so a gateway row names no conversation; `/api/usage/requests/content` takes
+its counts (`in`, `out`, `cache_read`, `cache_write`) and `FindAgyStep`
+finds the one step whose counts are the row's and that began in the window
+usage's matcher pairs them in (`AgyStepLongest`, held to `agyStepLongest`
+by `TestAgyStepWindowIsTheMatchers`); two such steps, or none, say no
+session was named. The conversation found is shown as the row's Session ID.
+`ContentAgents` lists the agents whose files say what was said in a call
+(Claude Code, Claude Desktop, Codex, Qoder, Qoder CN, agy); another agent's
+row names them, from that list, and points to the Sessions page when its
+whole conversations are read there (`HasTranscript`). Nothing here is part
+of the call cache or of rowSource, so the request cache keeps its key.
+Verification: `TestContentOfAgy`, `TestFindAgyStep`, `TestContentOfQoder`,
+`TestUsageRequestContentAgy`, `usage-ledger-content.test.cjs`.
 
 The Antigravity desktop app's stable and Insiders stores are read by
 [`antigravity_app.go`](../../internal/sessions/antigravity_app.go):
@@ -983,14 +1720,41 @@ The Antigravity desktop app's stable and Insiders stores are read by
 store. Each conversation takes its title and workspace from the
 `conversation_summaries.db` beside its own store, including later title
 updates. Model calls reuse the app's read-only SQLite/protobuf reader,
-including response folding and gateway matching. Insiders session ids
+including response folding and gateway matching. A call counts once by
+the vendor's response id its step names (`antigravityCallID`), in
+whichever conversation's database it is: a subagent's call is written in
+its database and its parent's, and was counted once for each
+(Taytay_19891213 on X). A step with no response id counts by its
+conversation and step. The Sessions page, its stats and one session's
+read count the shared call in the same conversation as Usage does, the
+earliest database by modification time, then path: each parse keeps its
+response ids and their usage (`StateMore.AntigravityCalls`), and
+`antigravityUsage` gives a later database's listing a copy with the
+shared calls taken out, leaving the cached parse whole (#7980).
+Insiders session ids
 have an `insiders-` prefix in magpie, leaving stable ids unchanged and
 keeping equal UUIDs in the two stores from sharing a session or call id.
 The files themselves are not renamed. Sessions stay read-only with no
-terminal resume command; encrypted conversation text is not read.
+terminal resume command. The database's step text is encrypted and not
+read; what was said is read from the plain-text transcript the app writes
+beside it, `brain/<id>/.system_generated/logs/transcript_full.jsonl` in the
+same store (`antigravityTranscript`), in agy's format and through agy's
+reader (`agyTranscript`): the user's turns, the replies, each tool call and
+its result, on the session viewer, search and the Markdown export
+(@yansheng1003 on X: only the title and preview showed). Its size and time
+are counted into the session file's with the `-wal`'s, so a step it adds
+reads the session again. A conversation with no transcript is
+`ErrNoTranscript`, as before.
 Verification: `TestAntigravityInsidersSessions` covers Insiders alone,
 both stores with the same UUID, per-model tokens, call ids, summary refresh
 and turning the existing reading choice off, using #2190's real step bytes.
+`TestAntigravityAppSubagentCallOnce` puts one of those steps in a second
+conversation's database beside a call alike in all but its response id,
+and checks that Sessions, its daily usage, `List` and `Get` hold the same
+tokens per conversation as `Calls`.
+`TestAntigravityAppTranscript` reads a conversation the app's 2.30 language
+server had with a read_file call (testdata/antigravity-2.30-tools) from
+stable, Insiders and a WSL distro's store; `TestAntigravityAppNoTranscript`.
 
 A read of every call decodes each file's cached shard, and over a long
 history that is tens of thousands of files (#2278: 68k shards, 415 MB).
@@ -1008,6 +1772,97 @@ writes rebuilt the whole ledger, and the app grew to 85 GB. Verification:
 `TestConcurrentCallsShareOneRead`, `TestAgentCallsReadsOneAgent`,
 `TestCodexModelEffort*` in `codex_effort_shared_test.go` (the codex-only
 answer equals the whole ledger's), and `sessions-overview-once.test.cjs`.
+
+The same holds for every long read the Usage page makes (`readOnce`):
+the sessions, their stats and the Overview's `/api/usage`. A Sessions
+first read under way is joined, not started again (`loadSessions`), so
+there is one watch of `/api/sessions/progress`. The page's open and the
+window's first refresh each began one, five long calls and two watches
+beside the page's others, and a browser sends six calls at a time to one
+address: the watch's next look could wait behind them (13.6 s in a
+sandbox), and its show stood on its last figures, as yyhhyyyyyy's on X
+did at "8 / 8 files, 99 %". A first read that failed is read
+again by the timer or the reload, which before read only a page already
+drawn. Verification: `sessions-first-read-once.test.cjs`.
+
+The calls a Sessions read rides along for an idle Claude Code session
+(not changed within the hour) it reads from the start go to a pack
+(`calls-v15/*.pack`), not to a shard of the session's own: one file for
+every such session the pass read, written when the pass ends (and every
+32 MB, and in `Saved`), with each session's frames as its shard would
+hold them and an index with a CRC at its end. A session being written
+keeps its shard and `.rev`, which the lines it gains are appended to.
+A session's own shard, which any later read of it writes whole (a pack is never appended to), is read before the pack. A
+pack that can't be read whole is as if it were not there, and its
+sessions are read again; the hourly sweep removes a pack none of whose
+sessions is listed. Before this, a cold read of 12,000 sessions made
+~21,000 files, and on Windows Defender scanned each as it closed: a
+cold page took 20.7 to 31.7 s on xiaomi-gpu, against 5.7 to 5.9 s with
+the pack, and 2.0 to 2.2 s on a restart (shangyuan0818 on X). See
+[`internal/sessions/call_pack.go`](../../internal/sessions/call_pack.go),
+`TestColdSessionsReadWritesOnePack`, `TestPackedCallsServeRequests` and
+`TestPackedSessionGrows`.
+
+A session deleted from the Sessions page keeps what its calls spent
+(naibo303 on Discord: agy's numbers went with its sessions). Before
+`sessions.Delete` moves a file, it reads the calls of every call source
+that is one of the session's paths or in one (`keepCallsIn` in
+[`manage.go`](../../internal/sessions/manage.go)) and keeps their numbers
+in `kept-calls/<agent>/<YYYY-MM>.json` in the config folder, each tagged
+with the trash entry; a delete that can't keep them moves nothing, and a
+move that fails takes them out again. The trash note lists the month files
+written (`kept_calls`), and Restore takes that entry's calls out of them
+once the files are back, so nothing counts twice. Delete forever and
+Empty trash keep them. Every reader of the agents' calls reads them:
+`sharedCalls` adds them to the live calls (`withKept`; so the Usage
+overview, per-agent numbers, the CSV, sync's own days and Codex's
+model/effort), and `CallSources` lists each month file as one more source,
+read by `ReadCallSource`, for the Requests page and the heatmap. A kept
+call that a live one is too (the same Claude message id, or the same
+response id, or session, time, model and tokens: `keptKey`) is left out.
+Only numbers and ids are kept (`numbersOnly`: no error text, folder or
+file path), the files are 0600 and local (neither sync nor a backup
+carries `kept-calls/`), and they are written through `lastgood.Keep` and a
+renamed temp file under a lock across magpies. A month file that doesn't
+parse reads as its `.bak`, or counts nothing when that doesn't parse
+either, and the next write copies it aside (`.bad-<time>`) before
+replacing it. A kept call is ~300 bytes, so a month of 1,000 deleted
+calls a day is ~9 MB, and a read of the last 30 days opens at most two
+files an agent; nothing is pruned by age, as Usage's All shows every day.
+A kept call has no file, so the Requests page shows it with no subagent
+and no conversation, and the Sessions page's totals, which count the
+sessions listed, don't count it. See
+[`internal/sessions/kept_calls.go`](../../internal/sessions/kept_calls.go),
+`TestDeleteKeepsWhatCallsSpent`, `TestRestoreDropsKeptCalls`,
+`TestKeptCallsHoldNoText`, `TestKeptCallsFileUnreadable`,
+`TestKeptCallsLastGood` and `TestKeptCallsAreASource`.
+
+A session file that goes on its own (Claude Code's cleanup of old
+sessions, a session removed in the agent or by hand) keeps what its calls
+spent the same way, untagged. The sweep in `pruneCalls`, before it removes
+a shard no listed file owns, and for each packed session not listed (once
+a process, `goneSeen`), keeps the calls the cache holds (`keepGone` in
+[`kept_gone.go`](../../internal/sessions/kept_gone.go)); nothing is read
+again from the agent's files, so only what magpie read before is kept. A
+file counts as gone only when it surely is (`surelyGone`): its agent is
+read, `Lstat` says it doesn't exist (any other error is unknown), its
+folder or the one above can be read, and it isn't in a WSL distro
+(`inWSL`), whose files are out of reach while it is stopped. A row of a
+file of many (OpenCode, Cursor's editor, ...) counts only with its file,
+so a session removed inside a database that is still there keeps nothing.
+A shard whose calls can't be written is left for the next sweep. A file
+moved, archived or put back is listed again under its new name, and the
+calls it has are taken out of the kept ones as soon as they are read:
+`dropRelisted` in `callSourcesOf`, before the Requests page reads its
+sources, and `withKept` (`keptDrop`) for the other readers, so nothing
+counts twice. A shard written before its agent's `callParseVersions` was
+raised is kept as that parser read it (`loadGoneCalls`): a file gone
+between a sweep and an update can't be read again, and the shard is its
+only record (maoye_eth on X, `TestGoneFileKeepsItsCallsAcrossAParseRaise`).
+A call-cache version raise that drops every shard keeps nothing of files
+already gone. See `TestGoneFileKeepsItsCalls`,
+`TestMovedFileCountsOnce`, `TestGoneInWSLKeepsNothing` and
+`TestGoneUnknownKeepsNothing`.
 
 ### Calls an app reports itself
 
@@ -1118,17 +1973,53 @@ arguments are never kept, not even masked.
   server, the Requested cell the tool, and the status Succeeded or
   Failed. The Purpose filter names `kind:mcp` "MCP tool"
   (`purposeKinds`, `purposes.js`).
+- **Counted by tool:** while the Purpose filter is `kind:mcp`
+  (`Filter.picksMCP`), a requests page also holds `Tools` (`tools` in
+  `/api/usage/requests`, `mcp_tools.go`; tomtanir and lyl50478600 on X):
+  each server and tool's calls among the rows the filter keeps, how many
+  failed, the last, and `per_day`, the calls over the days from the tool's
+  first call in the period to its end (now for one not ended), one at
+  least, or over the one day of a day's page. It is read from the probe
+  chunk only (`mcpTools`; the ledger path tallies its own rows), and for
+  no other purpose, so the cells, their cache and `settledCountVersion`
+  don't change. The page shows it as the Tool calls card under the chart
+  (`drawLedTools`, `#ledTools`), the most called first, and its
+  "MCP calls ›" opens the Library's view below on the page's period.
+  `TestMCPToolCallsCounted` and `usage-mcp-tools.test.cjs` cover it.
+- **Over a period** (`GET /api/usage/mcp?period=24h|7d|30d`,
+  `usage.MCPActivityOf` in [`mcp_activity.go`](../../internal/usage/mcp_activity.go);
+  the owner, 11-27 and 11-29): every call in the probe lane over the
+  last 24 hours by the hour, or the last 7 or 30 days by the local day,
+  read from the probe chunks alone. Totals, failed, p50 and p95 of
+  `Millis`, a count a bucket with its failed part, and the period before's
+  calls for the comparison; then each server (`Host`) with its tools
+  (`Requested`, the router's `server__` taken off, `mcpToolName`), each
+  agent's calls, and the failures, one a server, tool and message, the
+  one failed last first, counting every call and keeping its last
+  `mcpFailedCallsKept` (8), at most `mcpFailuresKept` (20). The Library's
+  MCP page shows each server's week on its row and the router's week
+  under the router; either opens the MCP calls view (`openMCPCalls` in
+  plugins/library/client.js), which Usage reaches through the library's
+  `mcpCalls` action. A server each agent runs itself makes no call
+  magpie sees, so the page shows it no count and the view names it.
+  `TestMCPActivity`, `TestMCPFailuresByMessage` and
+  `library-mcp-calls.test.cjs` cover it.
 
 ### Claude Code's helper requests and the largest cache write
 
 Claude Code's AgentSummary ("Describe your most recent action in 3-5
 words.") and its auto mode classifier name themselves nowhere in the
 request, so `inferredKind` (observe.go) tells them by their content, for
-a `claude-cli/` request on the Messages API only, and the ledger row's
+a Claude Code request on the Messages API only, and the ledger row's
 Kind is `agent_summary_inferred` or `auto_mode_check_inferred`
 (`usage.InferredSuffix`). The name says "(inferred)"; both spellings share
 the plain kind's purpose, which a client marker would use. Anything else
-stays unmarked.
+stays unmarked. Claude Code's request is told by its `claude-cli/`
+User-Agent, or, from another magpie, by the agent's User-Agent that magpie
+names (`ClientUAHeader`, `claudeCodeAsks`); until 11-26 a Remote magpie
+recorded the relayed helpers unmarked (recih, #7852). The header counts
+only on a magpie's request, so a direct one that sets it is not taken for
+Claude Code's.
 
 A requests page also holds `BigWrite` (big_write.go): the gateway-served
 row that wrote the most to the cache, kept per chunk (`chunkPart.big`) and
@@ -1325,8 +2216,10 @@ for the session) and `start`/`last`; its file is never sent.
   (task tool, opencode 2.0.25), and a default `Child session - <time>` is no
   title. OpenCode 2 names the agent in `session_v2.agent` (2.0.29), which
   is the kind when set, the title's `@<agent>` otherwise (`ocV2DB.agent`,
-  kept once found; #2290). ZCode shares the parser but has no transcript,
-  so lists none.
+  kept once found; #2290). ZCode shares the parser and, since #8032, has a
+  transcript, but its child sessions are not listed as subagents yet
+  (`subagentsOf` has no ZCode case; #4505).
+
 - Kimi Code: each `agents/agent-<n>/wire.jsonl`. 1.5's `subagent.spawned`
   record, written in the starting agent's wire, gives `subagentName`,
   `description` and `parentAgentId` (`kimiWireOf`, read again only when the
@@ -1375,8 +2268,29 @@ listed session is drawn, as a session with its own details, Resume and
 Delete, under its parent in the same fold; a loop of parents, a chain deeper
 than eight or a parent not listed leaves it on top. A Claude branch is drawn
 under its session the same way, and the fold names them apart ("2
-branches · 1 subagent"). The folder's count and
-checkbox cover the sessions under others. See `sessions-subagents.test.cjs`.
+branches · 1 subagent"). The folder's checkbox covers the sessions under
+others.
+
+Every count of sessions is of conversations, as Claude Code's are (a Claude
+session's subagents are files of it): a Codex thread whose chain of
+`parent_session` reaches a session in the same set is part of that one,
+nested at any depth, and its row there shows it summed in (`Session.Whole`).
+The agent picker's counts (`agentCounts`, and `CountConversations` for the
+agent shown), the folder's count, the select bar and the Delete dialog's
+count and names (`convs` in plugins/sessions/client.js), Usage › Sessions'
+list and its note (`sessConversations`), the overview's count, days, median,
+shape, tools, skills and top (`conversationsOf`, which adds each thread's
+spend, messages, calls and active time into its conversation, as Claude
+Code's subagent files are added into theirs), and the CLI's and TUI's lists
+(`Conversations`) all count it so (shangyuan0818 on X: a conversation with 86
+subagents counted 87). A Claude branch is a conversation of its own, and so
+is a thread whose conversation isn't in the set (a search found it alone), a
+loop of parents or a chain past 64. The token, cost and day totals are the
+calls', each spent once, as before. The Context tab's sessions stay a context
+window each. See `TestCodexConversationIsSummedWhole`,
+`TestCodexSubagentsCountOnce`, `TestOverviewFoldsSubagents`,
+`TestManageCountsCodexConversations`, `sessions-conversations.test.cjs` and
+`sessions-subagents.test.cjs`.
 
 Codex keeps the existing session-title precedence. Only when that leaves the
 title empty may a child thread use its parent's `spawn_agent` `task_name`,
@@ -1446,7 +2360,7 @@ in [reference.md](../reference.md); the code is
   identical lines. A native row is keyed by what the agent's file gave
   (`Record.MessageID` comes from the call's `Msg` and is not persisted).
   Adding a field to a key changes every id: don't.
-- **Changes.** Every read runs the whole-ledger `LedgerOfAt(All, …)` (memo
+- **Changes.** A read runs the whole-ledger `LedgerOfAt(All, …)` (memo
   only for the next page of a read that had more), compares each id's
   `feedVersion` (tokens, outcome, names; not the price) with the journal's,
   and gives each new or changed id the next `seq`; an id no longer in the
@@ -1458,8 +2372,22 @@ in [reference.md](../reference.md); the code is
   dropped; a bad line elsewhere is a new epoch (`cursor_reset`). Tombstones
   older than `FeedKeep` (30 days) are dropped, the floor raised, and a cursor
   under the floor is `cursor_expired`.
-- **Cost.** A read costs a ledger read; poll in minutes. Not tried: a very
-  long history (700k+ requests) on the first read, and the journal's size.
+- **Caught up.** A read whose cursor is at the newest change, or `now`,
+  reads no ledger while `readRequestState`'s key (the log's snapshot, the
+  session files' sizes and times, other computers' days, the settings and
+  names the rows are read under, the day) is the one the last whole read
+  was of (`feed.scanned`, `feedStateKey`, `feedCaughtUp`): nothing it is
+  made of changed, so nothing is new (x_iucai on X; before, each such poll
+  read the whole ledger to find nothing). The Requests page's cache trusts
+  the same key. `TestCaughtUpFeedReadsNoLedger` counts a caught-up poll's
+  allocations over 10 and 4,000 rows.
+- **Turns.** Reads take turns, one at a time beside 16 waiting
+  (`FeedReadContext`, `takeTurn`); one more is a 503 with `Retry-After: 1`,
+  and one whose reader goes while it waits reads nothing and is answered
+  nothing.
+- **Cost.** A read with changes costs a ledger read; poll in minutes. Not
+  tried: a very long history (700k+ requests) on the first read, and the
+  journal's size.
 - **Scope.** A cursor carries a fingerprint of its filter and key. A held key
   sees its own rows and tombstones only. `TestUsageRequestsFeedOverGateway`
   and the `TestFeed…` tests in `internal/usage/feed_test.go` guard these.

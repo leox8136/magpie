@@ -15,7 +15,9 @@ package provider
 // swapVersion, encrypted, accounts: [{email, uuid, organizationUuid,
 // organizationName, credentials: {claudeAiOauth: {…}}, config:
 // {oauthAccount: {…}}, alias, kind}]} (see cswapEntry). A bare refresh token
-// a line is taken too. They all sign in with the agents' own OAuth clients, the ones
+// a line is taken too, and for Claude a setup-token a line (what `claude
+// setup-token` prints, sk-ant-oat…): that one is added as the setup-token
+// path adds it (AddClaudeSetupToken), never taken for a refresh token. They all sign in with the agents' own OAuth clients, the ones
 // magpie uses.
 //
 // A ChatGPT one is checked the way a sign-in is finished: its refresh token
@@ -35,6 +37,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -55,6 +58,28 @@ type loginImport struct {
 	// milliseconds, 0 when it doesn't say: a refresh gives a later one,
 	// so it tells which of two sign-ins of one account is the newer
 	expiresAt int64
+	// setupToken: a Claude setup-token pasted on a line of its own
+	// (claude_setup_token.go), added as one, never as a sign-in
+	setupToken string
+}
+
+// bareImport is one token a line (or a JSON string) holds: a refresh
+// token, or for Claude a setup-token. A setup-token is told by its own
+// prefix, so it is never sent anywhere as a refresh token, nor an API key.
+func bareImport(agent, line string) loginImport {
+	tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+	tok = strings.Trim(strings.TrimPrefix(tok, "CLAUDE_CODE_OAUTH_TOKEN="), `"'`)
+	switch {
+	case strings.HasPrefix(tok, "sk-ant-oat") && agent != "claude":
+		return loginImport{err: "a Claude setup-token, not a ChatGPT sign-in"}
+	case strings.HasPrefix(tok, "sk-ant-oat"), strings.HasPrefix(tok, "sk-ant-api") && agent == "claude":
+		t, err := checkClaudeSetupToken(tok)
+		if err != nil {
+			return loginImport{err: err.Error()}
+		}
+		return loginImport{setupToken: t}
+	}
+	return loginImport{refreshToken: strings.TrimSpace(line)}
 }
 
 // jsonMillis is the number under key, 0 when there is none.
@@ -123,7 +148,7 @@ func parseLoginImport(agent, data string) ([]loginImport, error) {
 				}
 				out = append(out, loginEntry(agent, x))
 			case string:
-				out = append(out, loginImport{refreshToken: strings.TrimSpace(x)})
+				out = append(out, bareImport(agent, x))
 			default:
 				out = append(out, loginImport{err: "not an account"})
 			}
@@ -133,6 +158,10 @@ func parseLoginImport(agent, data string) ([]loginImport, error) {
 		for _, line := range strings.Split(s, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if e := bareImport(agent, line); e.refreshToken == "" {
+				out = append(out, e) // a setup-token, or why it isn't one
 				continue
 			}
 			// an address (a sign-in's callback among them) is never sent to
@@ -337,7 +366,55 @@ func sub2apiEntry(agent string, x, c map[string]any) loginImport {
 // accounts from other tools' files (see above), each file's text one
 // element of files, and says what became of each.
 func ImportLogins(ctx context.Context, agent string, files []string) ([]ImportedAccount, error) {
-	return importLogins(ctx, agent, files, false)
+	return ImportLoginsWith(ctx, agent, files, ImportOptions{})
+}
+
+// ImportOptions are an import's choices beyond its files (xjdata on X:
+// an outside tool that signs an account in again hands magpie the new
+// login, for that account and no other).
+type ImportOptions struct {
+	// AccessOnly keeps ChatGPT accounts access token only
+	// (ImportCodexAccessOnly).
+	AccessOnly bool
+	// Proxy, when set, is the one this import's requests go through (a
+	// ChatGPT sign-in's refresh), as netproxy.With takes it: "direct"
+	// for none, an address, or a saved proxy. It is this import's alone,
+	// kept as no account's proxy nor the global one. Unset, each goes
+	// through the proxy of the account it is (importLogin).
+	Proxy *string
+	// Target, when set, is the one account the import may update. An
+	// entry for another, or one whose file doesn't say whose it is, is
+	// "rejected" with nothing asked of the vendor, and so is every entry
+	// while magpie has no such account: nothing is added.
+	Target *ImportTarget
+}
+
+// ImportTarget names an account magpie has by email and workspace: a
+// ChatGPT account's chatgpt_account_id (auth.json's tokens.account_id),
+// a Claude account's organization uuid. One email's Plus and Team seat
+// are two accounts.
+type ImportTarget struct {
+	Email     string `json:"email"`
+	Workspace string `json:"workspace"`
+}
+
+// ImportLoginsWith is ImportLogins with an import's choices.
+func ImportLoginsWith(ctx context.Context, agent string, files []string, o ImportOptions) ([]ImportedAccount, error) {
+	if o.Proxy != nil {
+		if err := settings.CheckProxy(*o.Proxy); err != nil {
+			return nil, err
+		}
+		p := strings.TrimSpace(*o.Proxy)
+		o.Proxy = &p
+	}
+	if t := o.Target; t != nil {
+		t = &ImportTarget{Email: strings.TrimSpace(t.Email), Workspace: strings.TrimSpace(t.Workspace)}
+		if t.Email == "" || t.Workspace == "" {
+			return nil, errors.New("a target names the account's email and its workspace")
+		}
+		o.Target = t
+	}
+	return importLogins(ctx, agent, files, o)
 }
 
 // ImportCodexAccessOnly is ImportLogins for ChatGPT accounts kept access
@@ -345,10 +422,11 @@ func ImportLogins(ctx context.Context, agent string, files []string) ([]Imported
 // the file has, never refreshed, so the sign-in it came from stays signed
 // in. One whose access token has run out isn't taken.
 func ImportCodexAccessOnly(ctx context.Context, files []string) ([]ImportedAccount, error) {
-	return importLogins(ctx, "codex", files, true)
+	return ImportLoginsWith(ctx, "codex", files, ImportOptions{AccessOnly: true})
 }
 
-func importLogins(ctx context.Context, agent string, files []string, accessOnly bool) ([]ImportedAccount, error) {
+func importLogins(ctx context.Context, agent string, files []string, o ImportOptions) ([]ImportedAccount, error) {
+	accessOnly := o.AccessOnly
 	if accessOnly && agent != "codex" {
 		return nil, fmt.Errorf("only ChatGPT accounts can be kept access token only")
 	}
@@ -408,6 +486,9 @@ func importLogins(ctx context.Context, agent string, files []string, accessOnly 
 		if t := loginAccessToken(l); t != "" {
 			haveAccess[t] = l.User
 		}
+		if t := claudeSetupToken(l.Auth); t != "" && agent == "claude" {
+			have["setup:"+t] = l.User
+		}
 	}
 	loginsMu.Unlock()
 
@@ -428,6 +509,14 @@ func importLogins(ctx context.Context, agent string, files []string, accessOnly 
 		case e.err != "":
 			out[i] = ImportedAccount{User: name, File: e.file, Status: "failed", Error: e.err}
 			continue
+		case o.Target != nil:
+			if why := offTarget(agent, e, *o.Target, kept); why != "" {
+				who, _ := importWho(agent, e)
+				out[i] = ImportedAccount{User: cmp.Or(who, name), File: e.file, Status: "rejected", Error: why}
+				continue
+			}
+		}
+		switch {
 		case accessOnly && e.accessToken == "":
 			out[i] = ImportedAccount{User: name, Status: "failed", Error: "no access_token in it"}
 			continue
@@ -438,6 +527,15 @@ func importLogins(ctx context.Context, agent string, files []string, accessOnly 
 			out[i] = ImportedAccount{User: name, Status: "failed", Error: "in the files twice"}
 			continue
 		case accessOnly:
+		case e.setupToken != "" && have["setup:"+e.setupToken] != "":
+			out[i] = ImportedAccount{User: have["setup:"+e.setupToken], Status: "exists"}
+			continue
+		case e.setupToken != "":
+			key = "setup:" + e.setupToken
+			if seen[key] {
+				out[i] = ImportedAccount{User: claudeTokenName(e.setupToken), Status: "failed", Error: "in the files twice"}
+				continue
+			}
 		case e.refreshToken == "":
 			out[i] = ImportedAccount{User: name, Status: "failed", Error: "no refresh_token in it"}
 			continue
@@ -460,7 +558,11 @@ func importLogins(ctx context.Context, agent string, files []string, accessOnly 
 				out[i] = importAccessOnly(e, name, kept)
 				return
 			}
-			out[i] = importLogin(c, agent, e, name, kept)
+			if e.setupToken != "" {
+				out[i] = importSetupToken(e.setupToken)
+				return
+			}
+			out[i] = importLogin(c, agent, e, name, kept, o)
 		}()
 	}
 	wg.Wait()
@@ -553,10 +655,22 @@ func importAccessOnly(e loginImport, name string, kept []savedLogin) ImportedAcc
 			break
 		}
 	}
-	if _, err := addLogin(l); err != nil {
+	if _, err := addImportedLogin(l); err != nil {
 		return fail(err.Error())
 	}
 	return ImportedAccount{User: l.User, Status: status, Plan: l.Plan}
+}
+
+// importSetupToken adds a pasted Claude setup-token as the setup-token
+// path does: kept for Claude Code's CLAUDE_CODE_OAUTH_TOKEN, nothing asked
+// of Anthropic. Its name is the token's short hash; the token is never
+// said back.
+func importSetupToken(token string) ImportedAccount {
+	user, err := AddClaudeSetupToken(token)
+	if err != nil {
+		return ImportedAccount{User: claudeTokenName(token), Status: "failed", Error: err.Error()}
+	}
+	return ImportedAccount{User: user, Status: "added"}
 }
 
 // claudeImportOlder is why a Claude sign-in in a file wasn't taken.
@@ -592,8 +706,45 @@ func claudeNewerKept(e loginImport, kept []savedLogin, l savedLogin) (savedLogin
 	return savedLogin{}, false
 }
 
+// importWho is whose account the file says e is, before anything is
+// asked of the vendor: a ChatGPT entry's email and workspace from its
+// id_token, else the file's own email and account_id; a Claude entry's
+// email and organization. Either is "" when the file doesn't say.
+func importWho(agent string, e loginImport) (email, workspace string) {
+	if agent == "claude" {
+		return e.email, e.claudeOrg
+	}
+	id := jwtClaims(e.idToken)
+	return cmp.Or(claimString(id, "email"), e.email), cmp.Or(claimString(id, "https://api.openai.com/auth", "chatgpt_account_id"), e.accountID)
+}
+
+// importOwner is the ChatGPT account in kept the file says e is
+// (importWho): "" when it says none, or two could be it (one email's
+// Plus and Team seat, the file naming no workspace).
+func importOwner(e loginImport, kept []savedLogin) string {
+	email, ws := importWho("codex", e)
+	if email == "" {
+		return ""
+	}
+	user := ""
+	for _, k := range kept {
+		if k.Agent != "codex" {
+			continue
+		}
+		ke, kw := codexWho(k.Auth)
+		if !strings.EqualFold(ke, email) || (ws != "" && kw != ws) {
+			continue
+		}
+		if user != "" && !strings.EqualFold(user, k.User) {
+			return ""
+		}
+		user = k.User
+	}
+	return user
+}
+
 // importLogin checks one account as a sign-in is finished and keeps it.
-func importLogin(ctx context.Context, agent string, e loginImport, name string, kept []savedLogin) ImportedAccount {
+func importLogin(ctx context.Context, agent string, e loginImport, name string, kept []savedLogin, o ImportOptions) ImportedAccount {
 	fail := func(msg string) ImportedAccount {
 		return ImportedAccount{User: name, Status: "failed", Error: msg}
 	}
@@ -608,6 +759,15 @@ func importLogin(ctx context.Context, agent string, e loginImport, name string, 
 	var err error
 	switch agent {
 	case "codex":
+		// through the proxy the account's requests go through: its own
+		// when the file says it is one magpie has, else the
+		// subscription's, never the global one alone (xjdata on X: a
+		// Docker magpie reaching ChatGPT only through the account's)
+		if o.Proxy != nil {
+			ctx = netproxy.With(ctx, *o.Proxy)
+		} else {
+			ctx = ViaLogin(ctx, "codex", importOwner(e, kept))
+		}
 		raw := map[string]any{"tokens": map[string]any{"refresh_token": e.refreshToken}}
 		if _, err := codexRefresh(ctx, raw, codexRefreshForced); err != nil {
 			return refused("ChatGPT", err)
@@ -653,6 +813,12 @@ func importLogin(ctx context.Context, agent string, e loginImport, name string, 
 	if err != nil {
 		return fail(err.Error())
 	}
+	if t := o.Target; t != nil && agent == "codex" {
+		// what ChatGPT says the sign-in is, over what the file said
+		if email, ws := codexWho(l.Auth); !strings.EqualFold(email, t.Email) || ws != t.Workspace {
+			return ImportedAccount{User: l.User, Status: "rejected", Error: fmt.Sprintf("ChatGPT says this sign-in is %s in workspace %s, not the target; it was not kept, so sign in to the target again", email, ws)}
+		}
+	}
 	status := "added"
 	for _, k := range kept {
 		if sameLogin(k, l) {
@@ -660,8 +826,38 @@ func importLogin(ctx context.Context, agent string, e loginImport, name string, 
 			break
 		}
 	}
-	if _, err := addLogin(l); err != nil {
+	if _, err := addImportedLogin(l); err != nil {
 		return fail(err.Error())
 	}
 	return ImportedAccount{User: l.User, Status: status, Plan: l.Plan}
+}
+
+// offTarget is why entry e can't update target: "" when the file says it
+// is the target's sign-in and magpie has that account (kept). Nothing
+// has been asked of the vendor yet, so a sign-in refused here is left
+// working where it came from.
+func offTarget(agent string, e loginImport, t ImportTarget, kept []savedLogin) string {
+	if e.setupToken != "" {
+		return "a setup-token says no account: it can't update the target"
+	}
+	email, ws := importWho(agent, e)
+	if email == "" || ws == "" {
+		return "the file doesn't say which account and workspace this sign-in is for, so it can't be checked against the target"
+	}
+	if !strings.EqualFold(email, t.Email) || ws != t.Workspace {
+		return fmt.Sprintf("this sign-in is %s in workspace %s, not the target", email, ws)
+	}
+	for _, k := range kept {
+		var ke, kw string
+		switch k.Agent {
+		case "codex":
+			ke, kw = codexWho(k.Auth)
+		case "claude":
+			ke, kw = claudeWho(k.Profile)
+		}
+		if k.Agent == agent && strings.EqualFold(ke, t.Email) && kw == t.Workspace {
+			return ""
+		}
+	}
+	return fmt.Sprintf("magpie has no %s account %s in workspace %s to update", map[string]string{"codex": "ChatGPT", "claude": "Claude"}[agent], t.Email, t.Workspace)
 }

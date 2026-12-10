@@ -50,9 +50,21 @@ func helpFor(args []string) string {
 		if len(args) > 1 && (args[1] == "project" || args[1] == "projects") {
 			return "  " + libraryProjectUsage
 		}
+		if len(args) > 1 && (args[1] == "plugin" || args[1] == "plugins") {
+			return "  " + libraryPluginUsage
+		}
 		return "  " + libraryUsage
 	case "plugin", "plugins":
 		return pluginUsage
+	case "provider", "providers":
+		return providerUsage
+	case "agent", "agents":
+		if len(args) > 1 && args[1] == "uninstall" {
+			return agentUninstallUsage
+		}
+		if cmd == "agent" || len(args) > 1 && args[1] == "config" {
+			return agentConfigUsage
+		}
 	case "quota", "quotas":
 		return quotaUsage
 	case "statusline":
@@ -63,6 +75,8 @@ func helpFor(args []string) string {
 		return mtlsUsage
 	case "https":
 		return httpsUsage
+	case "lan":
+		return lanUsage
 	case "heap":
 		return heapUsage
 	case "cpu":
@@ -72,9 +86,17 @@ func helpFor(args []string) string {
 	case "log", "logs":
 		return logUsage
 	case "sessions":
+		if len(args) > 1 && args[1] == "search" {
+			return sessionsSearchUsage
+		}
+		if len(args) > 1 && args[1] == "show" {
+			return sessionsShowUsage
+		}
 		return sessionsUsage
 	case "search":
 		return searchUsage
+	case "artifacts", "artifact":
+		return artifactsUsage
 	case "tool", "tools":
 		return toolUsage
 	case "visible":
@@ -85,6 +107,8 @@ func helpFor(args []string) string {
 		return s3Usage
 	case "github":
 		return githubUsage
+	case "azure":
+		return azureUsage
 	case "claude-code":
 		return claudeCodeUsage
 	case "settings":
@@ -131,14 +155,15 @@ func agentHelp(a *agent.Agent) string {
 	var b strings.Builder
 	id := a.ID
 	fmt.Fprintf(&b, "%s\n\n", a.Name)
-	fmt.Fprintf(&b, "  magpie %s                  show it\n", id)
+	fmt.Fprintf(&b, "  magpie %s                  show its current settings\n", id)
 	if len(a.Fields) == 0 {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "  magpie %s <model>          set its model   (magpie models %s lists them)\n", id, id)
 	fmt.Fprintf(&b, "  magpie %s <field>          show one field\n", id)
 	fmt.Fprintf(&b, "  magpie %s <field> <value>  set another field\n", id)
-	fmt.Fprintf(&b, "  magpie %s default          take magpie out: back on what it had before\n", id)
+	fmt.Fprintf(&b, "  magpie %s disconnect       take magpie out and restore its previous settings\n", id)
+	fmt.Fprintf(&b, "  magpie %s default          disconnect if connected, otherwise reset its model\n", id)
 	fmt.Fprintf(&b, "  magpie %s <field> default  that field back to its own default\n", id)
 	if a.Start != nil {
 		bin := a.Start().Bin

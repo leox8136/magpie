@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -64,6 +65,17 @@ const codexSocketBeta = "responses_websockets=2026-02-06"
 // spoken HTTP before it is tried again.
 var codexSocketShun = 10 * time.Minute
 
+// codexRelayShun is how long a relay (provider.SocketRelay) that refused
+// the socket is spoken HTTP: most relays never take it (tried 11-21:
+// DeepSeek 405, OpenRouter, AiHubMix and OpenCode Go 404), and asking
+// every ten minutes cost each a refused handshake ahead of a turn. A
+// passing fault (429, 5xx) is still codexSocketShun's.
+var codexRelayShun = 6 * time.Hour
+
+// codexDeltaLapse is how long a relay that answered a delta not as one
+// (codexDeltaIgnored) is sent each turn whole, on its socket still.
+var codexDeltaLapse = 24 * time.Hour
+
 // codexSocketDial bounds the handshake, as Codex's own
 // websocket_connect_timeout does.
 var codexSocketDial = 30 * time.Second
@@ -78,7 +90,35 @@ var (
 	// codexTooBig is the smallest message a host closed 1009 on, and
 	// until when messages that big go to it over HTTP; under codexShunMu.
 	codexTooBig = map[string]tooBig{}
+	// codexNoDelta is until when a relay's turns go whole
+	// (codexDeltaIgnored); under codexShunMu.
+	codexNoDelta = map[string]time.Time{}
 )
+
+// codexDeltaIgnored notes that host answered a turn sent after
+// previous_response_id without saying it followed that response, as a
+// relay that drops the field would; its turns go whole for
+// codexDeltaLapse.
+func codexDeltaIgnored(host string) {
+	codexShunMu.Lock()
+	_, was := codexNoDelta[host]
+	codexNoDelta[host] = time.Now().Add(codexDeltaLapse)
+	codexShunMu.Unlock()
+	if !was {
+		log.Printf("codex: %s answered a turn after previous_response_id without naming it; its turns go whole for %s", host, codexDeltaLapse)
+	}
+}
+
+func codexDeltaLapsed(host string) bool {
+	codexShunMu.Lock()
+	defer codexShunMu.Unlock()
+	until, ok := codexNoDelta[host]
+	if ok && time.Now().After(until) {
+		delete(codexNoDelta, host)
+		return false
+	}
+	return ok
+}
 
 type tooBig struct {
 	size  int
@@ -123,13 +163,15 @@ func codexShunned(host string) bool {
 	return ok
 }
 
-func shunCodexSocket(host string, why string) {
+func shunCodexSocket(host string, why string, d time.Duration) {
 	codexShunMu.Lock()
-	_, was := codexShun[host]
-	codexShun[host] = time.Now().Add(codexSocketShun)
+	until, was := codexShun[host]
+	if t := time.Now().Add(d); !was || t.After(until) {
+		codexShun[host] = t
+	}
 	codexShunMu.Unlock()
 	if !was {
-		log.Printf("codex: %s refused the WebSocket (%s); its turns go over HTTP for %s", host, why, codexSocketShun)
+		log.Printf("codex: %s refused the WebSocket (%s); its turns go over HTTP for %s", host, why, d)
 	}
 }
 
@@ -139,6 +181,8 @@ func shunCodexSocket(host string, why string) {
 // goes through next.
 type codexSocket struct{ next http.RoundTripper }
 
+type translatedSocketInputKey struct{}
+
 func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	if codexSocketOff.Load() || req.Method != http.MethodPost || req.GetBody == nil {
 		return t.next.RoundTrip(req)
@@ -147,7 +191,7 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !turn || (shun && codexShunned(req.URL.Host)) {
 		return t.next.RoundTrip(req)
 	}
-	res, err := t.overSocket(req, shun)
+	res, err := t.overSocket(req, shun, shun && provider.SocketRelay(req))
 	if res != nil && res.StatusCode == http.StatusOK && res.Header.Get("Content-Type") == "" &&
 		!provider.CodexTurnURL(req.URL) {
 		// what a Responses provider's stream is said to be over HTTP;
@@ -158,8 +202,9 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // overSocket is RoundTrip for a turn that may go over the socket; shun
-// says a refused handshake leaves the host to HTTP for a while.
-func (t codexSocket) overSocket(req *http.Request, shun bool) (*http.Response, error) {
+// says a refused handshake leaves the host to HTTP for a while, and relay
+// that it is a relay's (provider.SocketRelay).
+func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Response, error) {
 	overHTTP := false
 	toSocket(req.Context())
 	defer func() { sentOnSocket(req.Context(), !overHTTP) }()
@@ -171,12 +216,26 @@ func (t codexSocket) overSocket(req *http.Request, shun bool) (*http.Response, e
 		return t.next.RoundTrip(req)
 	}
 	body, ok := codexSocketMessage(req)
-	if !ok {
+	copilot := provider.CopilotSocketTurn(req)
+	if !ok || (copilot && !provider.CopilotSocketModel(topGet(body, "model").String())) {
 		return viaHTTP()
 	}
-	msg := codexCreate(body)
+	create := codexCreate
+	if copilot {
+		initiator := "agent"
+		if strings.EqualFold(req.Header.Get("X-Initiator"), "user") {
+			initiator = "user"
+		}
+		create = func(body []byte) []byte { return copilotCreate(body, initiator) }
+	}
+	msg := create(body)
 	var shape *codexTurnShape
 	key := codexKeepKey(req, body)
+	if key == "" && copilot {
+		// Copilot is sent no conversation's id: the conversation is how
+		// it opens, as a delta goes only after the turn it carries on
+		key = codexKeepKeyOf(req, conversationID(req.Header, body), "")
+	}
 	if key != "" {
 		if s, ok := codexShape(body); ok {
 			shape = s
@@ -184,15 +243,25 @@ func (t codexSocket) overSocket(req *http.Request, shun bool) (*http.Response, e
 			key = ""
 		}
 	}
-	if k := codexKeepTake(key); k != nil {
-		send := msg
-		if d, ok := k.delta(body, shape); ok {
-			send = codexCreate(d)
+	if k := codexKeepTake(key); k != nil && netproxy.FreshAsked(req.Context()) {
+		// asked again on a connection of its own (FirstToken's one more
+		// try): the kept socket may be the one that stalled
+		k.close()
+	} else if k != nil {
+		send, after := msg, ""
+		translated, _ := req.Context().Value(translatedSocketInputKey{}).(bool)
+		if relay && codexDeltaLapsed(req.URL.Host) {
+			// it answered a delta not as one lately: whole on its socket
+		} else if d, ok := k.delta(body, shape, translated); ok {
+			send = create(d)
+			if relay {
+				after = k.replyID
+			}
 		}
 		if codexMessageTooBig(req.URL.Host, len(send)) {
 			k.close()
 		} else {
-			res, err := t.turn(req, k, send, shape, true)
+			res, err := t.turn(req, k, send, shape, true, after)
 			if !errors.Is(err, errCodexSocketAgain) {
 				return res, err
 			}
@@ -201,7 +270,17 @@ func (t codexSocket) overSocket(req *http.Request, shun bool) (*http.Response, e
 	if codexMessageTooBig(req.URL.Host, len(msg)) {
 		return viaHTTP()
 	}
-	res, err := t.socket(req, msg, key, shape, shun)
+	res, err := t.socket(req, msg, key, shape, shun, relay, copilot)
+	if errors.Is(err, errCodexSocketRelayError) {
+		// a relay's socket answered a new turn with an error: HTTP
+		// answers it, and a relay whose HTTP takes the turn it refused
+		// is one whose socket isn't to be asked
+		res, err := viaHTTP()
+		if err == nil && res.StatusCode < 400 {
+			shunCodexSocket(req.URL.Host, "an error frame its HTTP route answered", codexRelayShun)
+		}
+		return res, err
+	}
 	if errors.Is(err, errCodexSocketFallBack) {
 		return viaHTTP()
 	}
@@ -214,6 +293,9 @@ var (
 	// errCodexSocketAgain says a kept socket failed before the reply was
 	// handed on, and the turn goes whole on a new one.
 	errCodexSocketAgain = errors.New("codex: on a new socket")
+	// errCodexSocketRelayError says a relay's new socket answered with
+	// an error frame ahead of the reply: the turn goes over HTTP.
+	errCodexSocketRelayError = errors.New("codex: a relay's error over HTTP")
 )
 
 // codexSocketMessage is req's turn as the body of the socket's
@@ -244,7 +326,7 @@ func codexSocketMessage(req *http.Request) ([]byte, bool) {
 	if len(body) < 2 || body[0] != '{' || !gjson.ValidBytes(body) {
 		return nil, false
 	}
-	if !gjson.GetBytes(body, "stream").Bool() || gjson.GetBytes(body, "type").Exists() {
+	if !topGet(body, "stream").Bool() || topGet(body, "type").Exists() {
 		return nil, false
 	}
 	// what Codex says in a header over HTTP and in client_metadata here
@@ -272,10 +354,33 @@ func codexCreate(body []byte) []byte {
 	return append(out, rest...)
 }
 
+// copilotCreate is body, a JSON object, as Copilot's response.create
+// message: without stream, and with whether the user or the agent asked
+// the turn (initiator, said in X-Initiator over HTTP), as Copilot Chat
+// sends it (chatWebSocketManager.ts sendRequest).
+func copilotCreate(body []byte, initiator string) []byte {
+	who, _ := json.Marshal(initiator)
+	out := make([]byte, 0, len(body)+48)
+	out = append(out, `{"type":"response.create","initiator":`...)
+	out = append(out, who...)
+	gjson.ParseBytes(body).ForEach(func(k, v gjson.Result) bool {
+		switch k.String() {
+		case "stream", "type", "initiator":
+			return true
+		}
+		out = append(out, ',')
+		out = append(out, k.Raw...)
+		out = append(out, ':')
+		out = append(out, v.Raw...)
+		return true
+	})
+	return append(out, '}')
+}
+
 // withoutClientMetadata is body with key gone from its client_metadata,
 // every other byte as it was, and body itself when it has no such key.
 func withoutClientMetadata(body []byte, key string) []byte {
-	cm := gjson.GetBytes(body, "client_metadata")
+	cm := topGet(body, "client_metadata")
 	if !cm.IsObject() || cm.Index <= 0 || !cm.Get(gjson.Escape(key)).Exists() {
 		return body
 	}
@@ -297,7 +402,7 @@ func withoutClientMetadata(body []byte, key string) []byte {
 // withClientMetadata is body with meta's keys set in its client_metadata,
 // every other byte as it was.
 func withClientMetadata(body []byte, meta map[string]string) ([]byte, bool) {
-	cm := gjson.GetBytes(body, "client_metadata")
+	cm := topGet(body, "client_metadata")
 	have := map[string]any{}
 	if cm.Exists() && cm.Type != gjson.Null {
 		if !cm.IsObject() || json.Unmarshal([]byte(cm.Raw), &have) != nil {
@@ -331,7 +436,10 @@ func withClientMetadata(body []byte, meta map[string]string) ([]byte, bool) {
 }
 
 // codexSocketHeaders are req's headers as the handshake carries them.
-func codexSocketHeaders(req *http.Request) http.Header {
+// Copilot's carries no OpenAI-Beta, as Copilot Chat's
+// (createResponsesWebSocket in @vscode/copilot-api), and no X-Initiator,
+// which each turn's message says.
+func codexSocketHeaders(req *http.Request, copilot bool) http.Header {
 	h := http.Header{}
 	for k, vs := range req.Header {
 		switch http.CanonicalHeaderKey(k) {
@@ -343,9 +451,14 @@ func codexSocketHeaders(req *http.Request) http.Header {
 		if hopHeader(k) || strings.HasPrefix(http.CanonicalHeaderKey(k), "Sec-Websocket-") {
 			continue
 		}
+		if copilot && http.CanonicalHeaderKey(k) == "X-Initiator" {
+			continue
+		}
 		h[k] = vs
 	}
-	h.Set("OpenAI-Beta", codexSocketBeta)
+	if !copilot {
+		h.Set("OpenAI-Beta", codexSocketBeta)
+	}
 	return h
 }
 
@@ -353,17 +466,19 @@ func codexSocketHeaders(req *http.Request) http.Header {
 // carries on with key's conversation is kept for its next turn. A host
 // that refuses the handshake is left to HTTP for a while when shun says
 // so (a provider's Socket "on" never is).
-func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *codexTurnShape, shun bool) (*http.Response, error) {
+func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *codexTurnShape, shun, relay, copilot bool) (*http.Response, error) {
 	// the socket may outlive the request, kept for the next turn: only
 	// the handshake ends with it
 	ctx, cancel := context.WithCancel(context.WithoutCancel(req.Context()))
 	stop := context.AfterFunc(req.Context(), cancel)
 	timer := time.AfterFunc(codexSocketDial, cancel)
 	u := *req.URL
+	k := &codexKept{key: key, host: u.Host, copilot: copilot, relay: relay, wire: &codexWire{}}
 	c, hs, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPClient:      &http.Client{Transport: t.next, CheckRedirect: provider.KeepsCredentials},
-		HTTPHeader:      codexSocketHeaders(req),
+		HTTPClient:      &http.Client{Transport: codexWireTrip{t.next, k.wire}, CheckRedirect: provider.KeepsCredentials},
+		HTTPHeader:      codexSocketHeaders(req, copilot),
 		CompressionMode: websocket.CompressionNoContextTakeover,
+		OnPongReceived:  func(context.Context, []byte) { k.hear() },
 	})
 	stopped := timer.Stop()
 	going := stop()
@@ -375,13 +490,28 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		switch {
 		case !shun:
 			// tried again next turn
+		case hs == nil && relay:
+			// a relay that never answers the handshake costs a turn
+			// codexSocketDial each time it is asked
+			shunCodexSocket(u.Host, err.Error(), codexRelayShun)
 		case hs == nil:
-			shunCodexSocket(u.Host, err.Error())
-		case hs.StatusCode == http.StatusUnauthorized || hs.StatusCode == http.StatusTooManyRequests ||
-			hs.StatusCode >= 500:
-			// the account's or a passing fault: HTTP says it as it is
+			shunCodexSocket(u.Host, err.Error(), codexSocketShun)
+		case relay && (hs.StatusCode == http.StatusTooManyRequests || hs.StatusCode >= 500):
+			shunCodexSocket(u.Host, hs.Status, codexSocketShun)
+		case relay:
+			// a 401 too: a relay that answers HTTP with the same key
+			// may answer the socket's path with anything
+			shunCodexSocket(u.Host, hs.Status, codexRelayShun)
+		case hs.StatusCode == http.StatusUnauthorized || hs.StatusCode == http.StatusPaymentRequired ||
+			hs.StatusCode == http.StatusTooManyRequests || hs.StatusCode >= 500:
+			// the account's or a passing fault: HTTP says it as it is,
+			// and the account rests on it. A 402 too: Copilot's quota
+			// spent (copilotQuotaOut) is one account's, and shunning the
+			// host sent every account there over HTTP for 10 minutes,
+			// the spent one's socket tried again each time it ended
+			// (plugins#2123)
 		default:
-			shunCodexSocket(u.Host, hs.Status)
+			shunCodexSocket(u.Host, hs.Status, codexSocketShun)
 		}
 		return nil, errCodexSocketFallBack
 	}
@@ -405,14 +535,17 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		}
 		header[k] = vs
 	}
-	k := &codexKept{c: c, cancel: cancel, key: key, host: u.Host, header: header, opened: time.Now()}
-	return t.turn(req, k, msg, shape, false)
+	k.c, k.cancel, k.header, k.opened = c, cancel, header, time.Now()
+	k.start(ctx)
+	return t.turn(req, k, msg, shape, false, "")
 }
 
 // turn sends msg on k and reads the frames ahead of the reply proper. On
 // a kept socket (reused), whatever fails before the reply is handed on
-// is errCodexSocketAgain.
-func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *codexTurnShape, reused bool) (*http.Response, error) {
+// is errCodexSocketAgain. after is the response a relay's delta was sent
+// after: its reply is handed on only once response.created names it
+// (provider.SocketRelay); one that doesn't is sent again whole.
+func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *codexTurnShape, reused bool, after string) (*http.Response, error) {
 	ended := func(err error) error {
 		if req.Context().Err() != nil {
 			return req.Context().Err()
@@ -424,16 +557,30 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		return err
 	}
 	trace := socketTrace(req, reused)
-	if err := k.c.Write(req.Context(), websocket.MessageText, msg); err != nil {
+	k.writing.Store(true)
+	err := k.c.Write(req.Context(), websocket.MessageText, msg)
+	k.writing.Store(false)
+	if err != nil {
 		k.close()
 		return nil, ended(err)
+	}
+	if reused {
+		// it waited since its last turn: a dead one is found now, while
+		// the turn can still go on a new one
+		k.probed()
 	}
 	wroteSocket(req.Context(), len(msg))
 	if trace != nil && trace.WroteRequest != nil {
 		trace.WroteRequest(httptrace.WroteRequestInfo{})
 	}
 	header := k.header.Clone()
-	body := &codexSocketBody{c: k.c, ctx: req.Context(), k: k, shape: shape}
+	if reused {
+		// the handshake's cookies were kept from its first turn; said
+		// again on a later one they would put back what a reply since
+		// changed (codex_cookies.go)
+		header.Del("Set-Cookie")
+	}
+	body := &codexSocketBody{ctx: req.Context(), k: k, shape: shape}
 	for i := range codexSocketPrelude {
 		frame, err := body.frame()
 		if i == 0 && err == nil && trace != nil && trace.GotFirstResponseByte != nil {
@@ -447,12 +594,12 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		if frame == nil { // dropped
 			continue
 		}
-		kind := gjson.GetBytes(frame, "type").String()
+		kind := topGet(frame, "type").String()
 		switch kind {
 		case "codex.rate_limits":
 			codexLimitHeaders(header, frame)
 		case "codex.response.metadata":
-			gjson.GetBytes(frame, "headers").ForEach(func(k, v gjson.Result) bool {
+			topGet(frame, "headers").ForEach(func(k, v gjson.Result) bool {
 				if header.Get(k.String()) == "" {
 					header.Set(k.String(), v.String())
 				}
@@ -465,14 +612,27 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 				body.Close()
 				return nil, errCodexSocketAgain
 			}
+			if k.relay {
+				body.Close()
+				return nil, errCodexSocketRelayError
+			}
 			// ahead of the reply: it stands for the HTTP route's status
-			if res, fall := codexSocketError(req, header, frame); fall || res != nil {
+			if res, fall := codexSocketError(req, header, frame, k.copilot); fall || res != nil {
 				body.Close()
 				if fall {
 					return nil, errCodexSocketFallBack
 				}
 				return res, nil
 			}
+		}
+		if after != "" && kind != "codex.rate_limits" && kind != "codex.response.metadata" &&
+			(kind != "response.created" || topGet(frame, "response").Get("previous_response_id").String() != after) {
+			// a relay that answers the new input alone as a whole
+			// conversation: nothing has been handed on, and the turn goes
+			// whole on a new socket
+			body.Close()
+			codexDeltaIgnored(k.host)
+			return nil, errCodexSocketAgain
 		}
 		body.pending = append(body.pending, sseEvent(kind, frame)...)
 		if kind != "codex.rate_limits" && kind != "codex.response.metadata" {
@@ -536,17 +696,21 @@ func codexSocketEnded(host string, size int, err error) error {
 // codexSocketError is the HTTP reply an error frame that comes ahead of
 // the reply stands for, and true when the turn is to go over HTTP
 // instead; neither for one the stream carries on with.
-func codexSocketError(req *http.Request, header http.Header, frame []byte) (*http.Response, bool) {
-	code := gjson.GetBytes(frame, "error.code").String()
+func codexSocketError(req *http.Request, header http.Header, frame []byte, copilot bool) (*http.Response, bool) {
+	code := topGet(frame, "error").Get("code").String()
 	if code == "websocket_connection_limit_reached" {
 		return nil, true
 	}
-	status := int(gjson.GetBytes(frame, "status").Int())
+	status := int(topGet(frame, "status").Int())
 	if status == 0 {
-		status = int(gjson.GetBytes(frame, "status_code").Int())
+		status = int(topGet(frame, "status_code").Int())
 	}
 	if status < 400 || status > 599 {
-		return nil, false
+		// Copilot's error frames name no status
+		// ({"type":"error","error":{"code":"bad_request",...}}): the
+		// turn is asked over HTTP, whose reply has the status the
+		// account's resting and retries read
+		return nil, copilot
 	}
 	h := header.Clone()
 	for _, path := range []string{"headers", "error.headers"} {
@@ -557,7 +721,7 @@ func codexSocketError(req *http.Request, header http.Header, frame []byte) (*htt
 	}
 	h.Set("Content-Type", "application/json")
 	var b []byte
-	if e := gjson.GetBytes(frame, "error"); e.IsObject() {
+	if e := topGet(frame, "error"); e.IsObject() {
 		b = []byte(`{"error":` + e.Raw + `}`)
 	} else {
 		b = frame
@@ -652,11 +816,12 @@ func sseEvent(kind string, frame []byte) []byte {
 
 // codexSocketBody is the socket's frames read as server-sent events.
 type codexSocketBody struct {
-	c       *websocket.Conn
-	ctx     context.Context
-	k       *codexKept
-	shape   *codexTurnShape // nil: the socket isn't kept after the turn
-	output  []itemSum
+	ctx    context.Context
+	k      *codexKept
+	shape  *codexTurnShape // nil: the socket isn't kept after the turn
+	output []itemSum
+	// sealed: which of output are reasoning items (codexKept.sealed)
+	sealed  []bool
 	pending []byte
 	done    bool
 	err     error
@@ -668,7 +833,7 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 	if b.done {
 		return nil, io.EOF
 	}
-	typ, data, err := b.c.Read(b.ctx)
+	typ, data, err := b.k.next(b.ctx)
 	if err != nil {
 		b.done = true
 		b.k.close()
@@ -684,24 +849,25 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 		return nil, nil
 	}
 	data = bytes.TrimSpace(data)
-	switch gjson.GetBytes(data, "type").String() {
+	switch topGet(data, "type").String() {
 	case "responsesapi.websocket_timing":
 		return nil, nil
 	case "response.output_item.done":
 		if b.shape != nil {
 			if sum, ok := codexReplyItem(data); ok {
 				b.output = append(b.output, sum)
+				b.sealed = append(b.sealed, topGet(data, "item").Get("type").String() == "reasoning")
 			} else {
 				b.shape = nil
 			}
 		}
 	case "response.completed":
 		b.done = true
-		if id := gjson.GetBytes(data, "response.id").String(); id != "" && b.shape != nil {
+		if id := topGet(data, "response").Get("id").String(); id != "" && b.shape != nil {
 			// kept for the conversation's next turn, which may carry on
 			// from this one
 			b.k.fields, b.k.input = b.shape.fields, b.shape.sums
-			b.k.output, b.k.replyID = b.output, id
+			b.k.output, b.k.sealed, b.k.replyID = b.output, b.sealed, id
 			codexKeepPut(b.k)
 		} else {
 			b.k.closeNormally()
@@ -732,7 +898,7 @@ func (b *codexSocketBody) Read(p []byte) (int, error) {
 			continue
 		}
 		if frame != nil {
-			b.pending = sseEvent(gjson.GetBytes(frame, "type").String(), frame)
+			b.pending = sseEvent(topGet(frame, "type").String(), frame)
 		}
 	}
 	n := copy(p, b.pending)

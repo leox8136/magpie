@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // WorkBuddy (Tencent's desktop agent) keeps its sessions much as Claude
@@ -227,18 +229,32 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	id := p.MessageID
 	if id != "" && id == s.Msg {
 		// another line of the reply counted: its usage stands for the whole
-		s.unuse(s.MsgDay, s.MsgModel, s.MsgUse)
+		if was := s.more().MsgAt; !was.IsZero() {
+			s.unuseAt(was, s.MsgModel, s.MsgUse)
+		} else {
+			s.unuse(s.MsgDay, s.MsgModel, s.MsgUse)
+		}
 	}
-	date := dateOf(at)
-	s.Msg, s.MsgModel, s.MsgUse, s.MsgDay = id, model, t, date
-	s.use(date, model, t)
+	s.Msg, s.MsgModel, s.MsgUse, s.MsgDay = id, model, t, dateOf(at)
+	// kept for a model billed by the hour alone, whose share in peak hours
+	// it takes back
+	if provider.HourBilled(model) {
+		s.own().MsgAt = at
+	} else if s.StateMore != nil {
+		s.StateMore.MsgAt = time.Time{}
+	}
+	s.useAt(at, model, t)
 }
 
 // wbPrompt is the words typed in a user message: its input_text blocks,
-// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…).
+// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…),
+// or a block's <user_query> when WorkBuddy wrote both in one (wbTyped).
 func wbPrompt(content json.RawMessage) string {
 	var text string
 	if json.Unmarshal(content, &text) == nil {
+		if typed, _, ok := wbTyped(text); ok {
+			return title(typed)
+		}
 		if strings.HasPrefix(strings.TrimSpace(text), "<") {
 			return ""
 		}
@@ -251,7 +267,15 @@ func wbPrompt(content json.RawMessage) string {
 	var parts []string
 	for _, b := range blocks {
 		t := strings.TrimSpace(b.Text)
-		if (b.Type == "input_text" || b.Type == "text") && t != "" && !strings.HasPrefix(t, "<") && !wbScene.MatchString(t) {
+		if b.Type != "input_text" && b.Type != "text" {
+			continue
+		}
+		if typed, _, ok := wbTyped(t); ok {
+			t = typed
+		} else if strings.HasPrefix(t, "<") || wbScene.MatchString(t) {
+			continue
+		}
+		if t != "" {
 			parts = append(parts, t)
 		}
 	}

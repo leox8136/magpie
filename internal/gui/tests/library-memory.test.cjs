@@ -22,7 +22,7 @@ const HOME = "/Users/mem";
 const library = {
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [{ id: "claude", name: "Claude Code", icon: "", instructions: `${HOME}/.claude/CLAUDE.md` }, { id: "codex", name: "Codex", icon: "", instructions: `${HOME}/.codex/AGENTS.md` }],
-  instructions: { shared: "", sets: [{ id: "default", name: "", active: true, text: "" }], agents: [] },
+  instructions: { shared: "", sets: [{ id: "default", name: "", on: true, text: "" }], agents: [] },
   foundServers: [], projects: [], foundSkills: [], skills: [], servers: [],
 };
 const at = (d) => `2026-11-0${d}T10:00:00Z`;
@@ -116,7 +116,10 @@ function server(lang, state, sent, dist, sem) {
       if (route.request().method() === "POST") {
         const body = route.request().postDataJSON();
         sent.push({ path: url.pathname, body });
-        if (url.pathname === "/api/memory/digest") state.digest = body.on;
+        if (url.pathname === "/api/memory/digest") {
+          if ("on" in body) state.digest = body.on;
+          if ("omitWhy" in body) state.digestOmitWhy = body.omitWhy;
+        }
         else if (url.pathname === "/api/memory/remove") state.memories = state.memories.filter((m) => !body.ids.includes(m.id));
         else if (body.id) Object.assign(state.memories.find((m) => m.id === body.id), body, { id: body.id });
         else state.memories.push({ id: "m" + (state.memories.length + 1), kind: "preference", scope: "global", origin: "user", status: "active", created: at(6), updated: at(6), ...body });
@@ -135,14 +138,31 @@ function server(lang, state, sent, dist, sem) {
 
 const view = "#view-library";
 const words = {
-  en: { tab: "Memory", review: "To review", rule: "Rule", fact: "Fact", learn: "Learn from conversations", now: "Read now", tidy: "Tidy up every night", sem: "Search by meaning" },
-  zh: { tab: "记忆", review: "待确认", rule: "规则", fact: "事实", learn: "从对话中学习", now: "立即读取", tidy: "每晚整理", sem: "按意思搜索" },
-  "zh-TW": { tab: "記憶", review: "待確認", rule: "規則", fact: "事實", learn: "從對話中學習", now: "立即讀取", tidy: "每晚整理", sem: "依意思搜尋" },
-  ja: { tab: "メモリ", review: "確認待ち", rule: "ルール", fact: "事実", learn: "会話から学ぶ", now: "今すぐ読む", tidy: "毎晩整理する", sem: "意味で検索" },
-  de: { tab: "Memory", review: "Zu prüfen", rule: "Regel", fact: "Fakt", learn: "Aus Unterhaltungen lernen", now: "Jetzt lesen", tidy: "Jede Nacht aufräumen", sem: "Nach Bedeutung suchen" },
+  en: { tab: "Memory", review: "To review", rule: "Rule", fact: "Fact", learn: "Learn from conversations", now: "Read now", tidy: "Tidy up every night", sem: "Search by meaning", translates: "Also translates Discover's descriptions" },
+  zh: { tab: "记忆", review: "待确认", rule: "规则", fact: "事实", learn: "从对话中学习", now: "立即读取", tidy: "每晚整理", sem: "按意思搜索", translates: "也用它翻译发现页的介绍" },
+  "zh-TW": { tab: "記憶", review: "待確認", rule: "規則", fact: "事實", learn: "從對話中學習", now: "立即讀取", tidy: "每晚整理", sem: "依意思搜尋", translates: "也用它翻譯發現頁的介紹" },
+  ja: { tab: "メモリ", review: "確認待ち", rule: "ルール", fact: "事実", learn: "会話から学ぶ", now: "今すぐ読む", tidy: "毎晩整理する", sem: "意味で検索", translates: "「発見」の説明の翻訳にも使います" },
+  de: { tab: "Memory", review: "Zu prüfen", rule: "Regel", fact: "Fakt", learn: "Aus Unterhaltungen lernen", now: "Jetzt lesen", tidy: "Jede Nacht aufräumen", sem: "Nach Bedeutung suchen", translates: "Übersetzt auch die Beschreibungen unter Entdecken" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: Memory names the gateway owner when manual runs are unavailable here`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 980, height: 860 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => localStorage.setItem("magpie.libTab", "memory"));
+    const dist = { ...distill(), on: true, dream: true, canRunHere: false };
+    await page.route("**/*", server("en", memories(), [], dist, semantic()));
+    await page.goto("http://magpie.test/");
+    await page.locator('button[data-view="library"]').click();
+    for (const row of [".lib-memdistill", ".lib-memdream"]) {
+      const settings = page.locator(`${view} ${row}`);
+      await settings.locator("button.lib-switch").waitFor();
+      assert.match(await settings.textContent(), /magpie serving the gateway/);
+      assert.equal(await settings.locator(".lib-distnow, .lib-dreamnow").count(), 0);
+    }
+  });
+
   test(engine + ": the Library's Memory tab lists, searches, adds, edits, keeps and deletes memories", async (t) => {
     assert(["chromium", "webkit"].includes(engine), "BROWSER must be chromium or webkit");
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -291,15 +311,25 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 1);
           const guessed = page.locator(`${view} .lib-mems .lib-mem`).first();
           assert.match(await guessed.textContent(), /Codex/);
+          // and the list says agents don't use these until kept, in the
+          // reader's language (af3g453f on X took them for memories in use)
+          const note = page.locator(`${view} .lib-memreview`);
+          assert.equal(await note.count(), 1);
+          if (lang === "en") assert.equal(await note.textContent(), "Agents don't use these until you approve them or a second conversation says the same.");
+          else assert.doesNotMatch(await note.textContent(), /Agents don't/);
           await guessed.click();
-          await page.locator(`${view} .lib-memdetail .lib-acts button`).nth(1).click();
+          const approve = page.locator(`${view} .lib-memdetail .lib-acts button`).nth(1);
+          if (lang === "zh") assert.equal(await approve.textContent(), "确认使用");
+          await approve.click();
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 0);
+          assert.equal(await note.count(), 0, "the note stays over an empty list");
           s = sent.findLast((x) => x.path === "/api/memory");
           assert.deepEqual(s.body, { id: "m3", status: "active" });
 
           // deleted, on a second click
           await page.locator(`${view} .lib-memstatus .opt`).first().click();
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 4);
+          assert.equal(await page.locator(`${view} .lib-memreview`).count(), 0, "In use has the To review note");
           await page.locator(`${view} .lib-mems .lib-mem`, { hasText: "Never push" }).click();
           const del = page.locator(`${view} .lib-memdetail .danger`);
           await del.click();
@@ -308,10 +338,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 3);
           assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/remove").body, { ids: ["m4"] });
 
-          // the summary switched off
+          // the summary's reasons, under Advanced, folded while they are
+          // given (#7780); left out, the fold stays open
+          const more = page.locator(`${view} details.lib-memmore`);
+          assert.equal(await more.getAttribute("open"), null, "Advanced open by default");
+          assert.equal(await page.locator(`${view} .lib-memcard .lib-memwhy`).count(), 0, "reasons switch in the card");
+          await more.locator("summary").click();
+          const why = more.locator(".lib-memwhy button.lib-switch");
+          assert.equal(await why.getAttribute("aria-checked"), "true");
+          await why.click();
+          await page.waitForFunction(() => document.querySelector("#view-library .lib-memwhy button.lib-switch")?.getAttribute("aria-checked") === "false");
+          assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/digest").body, { omitWhy: true });
+          assert.notEqual(await page.locator(`${view} details.lib-memmore`).getAttribute("open"), null, "Advanced closed with the reasons left out");
+          await page.locator(`${view} .lib-memwhy button.lib-switch`).click();
+          await page.waitForFunction(() => document.querySelector("#view-library .lib-memwhy button.lib-switch")?.getAttribute("aria-checked") === "true");
+          assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/digest").body, { omitWhy: false });
+
+          // the summary switched off, and the fold with it
           await page.locator(`${view} .lib-memdigest button.lib-switch`).click();
           await page.waitForFunction(() => document.querySelector("#view-library .lib-memdigest button.lib-switch")?.getAttribute("aria-checked") === "false");
           assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/digest").body, { on: false });
+          assert.equal(await page.locator(`${view} details.lib-memmore`).count(), 0, "Advanced kept with the summary off");
         }
 
         // conversations read: switched on, it reads at once with the automatic model
@@ -319,6 +366,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction(() => document.querySelector("#view-library .lib-memdistill button.lib-switch")?.getAttribute("aria-checked") === "true");
         assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/distill").body, { on: true, model: "" });
         assert.match(await drow.locator(".lib-distmodel").textContent(), /Small/);
+        // Automatic doesn't translate Discover: Image recognition's pick may (translateModel)
+        assert.equal(await drow.locator(".lib-distmodel").getAttribute("title"), null, "Automatic said to translate Discover");
         assert.equal(await trow.locator(".lib-distmodel").count(), 0, "a model picked on both rows");
         assert.equal(await drow.locator(".lib-distnow").count(), 0, "Read now while reading");
         // how far it has gone, and a way to stop it (RealZeroP27 on X)
@@ -357,11 +406,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator(`${view} .lib-mems .lib-mem`, { hasText: "Ships on Tuesdays" }).waitFor();
 
         if (width === 980) {
-          // a model picked through the app's menu, not a <select>
+          // a model picked in the one model picker, the Agents page's (its
+          // rail, its search), not a <select> or a menu of the page's own
           await drow.locator(".lib-distmodel").click();
-          await page.locator(".proto-menu .pm-item", { hasText: "Model One" }).click();
+          const pop = page.locator("#pop.model-picker:not([hidden])");
+          await pop.waitFor();
+          assert.ok(await pop.locator("#pickerRail:not([hidden]) .rail-item").count() >= 3, "the picker's rail");
+          assert.ok(await pop.locator("#q").isVisible(), "the picker's search");
+          assert.equal(await page.locator(".proto-menu").count(), 0, "a menu of the page's own");
+          assert.equal(await pop.locator("#list li[data-i]").count(), 3, "Automatic and the two models");
+          await pop.locator("#list li[data-i]", { hasText: "Model One" }).click();
           await page.waitForFunction(() => /Model One/.test(document.querySelector("#view-library .lib-distmodel")?.textContent || ""));
           assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/distill").body, { on: true, model: "dt/m1" });
+          // the model picked translates Discover's descriptions too (TonyRL on Discord)
+          assert.equal(await drow.locator(".lib-distmodel").getAttribute("title"), w.translates);
           assert.equal(await page.locator(`${view} select`).count(), 0, "a native select");
           await drow.locator(".lib-distnow").waitFor({ timeout: 8000 });
           // a reasoning level picked: the model's own levels, Default first
@@ -394,6 +452,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await drow.locator(".sub.err").waitFor();
           assert.match(await drow.locator(".sub.err").textContent(), /429: too many requests/);
           assert.ok(sent.some((x) => x.path === "/api/memory/distill/run"));
+          // Automatic, the picker's first row: no model of its own again
+          await drow.locator(".lib-distmodel").click();
+          await pop.waitFor();
+          assert.equal(await pop.locator("#list li.cur", { hasText: "Model One" }).count(), 1);
+          await pop.locator("#list li.reset").first().click();
+          await page.waitForFunction(() => !/Model One/.test(document.querySelector("#view-library .lib-distmodel")?.textContent || ""));
+          assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/distill").body, { on: true, model: "" });
         }
 
         // tidied now: what it set aside leaves To review, and is undone once

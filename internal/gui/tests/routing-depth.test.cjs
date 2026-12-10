@@ -14,7 +14,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { reach } = require("./reader.cjs");
+const { reach, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const now = new Date();
@@ -72,17 +72,25 @@ function serve(lang, live) {
 async function open(t, engine, lang, width = 1100) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+  // tall enough for the whole stage at 420 too: a route too tall for the
+  // window starts folded (routing-big-group-fold.test.cjs), and here it
+  // is Expand that is tested, on the rows
+  const page = await browser.newPage({ viewport: { width, height: width < 600 ? 1400 : 900 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  // WebKit reports a read a reload cuts off as a page error even when the
+  // page catches it (the savings read on the Routing page; #8841 is the class)
+  recordNavigationErrors(page, engine, errors);
   const live = { pending: [], queued: [], seq: 1 };
   await page.route("**/*", serve(lang, live));
   const ready = async () => {
     await page.goto("http://magpie.test/?view=routing");
     await page.locator(".rt-accts li.rt-sub").first().waitFor();
-    await page.waitForFunction(() => document.querySelector(".rt-accts li.rt-fold em")?.textContent.trim());
+    // drawn once the route has been read: the row that answered it is lit
+    // (a fold of accounts all free to take requests says nothing beside
+    // its count, chen on Discord)
+    await page.waitForFunction(() => document.querySelector(".rt-accts li.on"));
   };
   await ready();
   const send = (...routes) => {
@@ -127,7 +135,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await menu.waitFor();
           assert.equal(await b.getAttribute("aria-expanded"), "true");
           assert.equal(await menu.locator(".pm-head").textContent(), await say("Expand routes to"));
-          assert.deepEqual(await menu.locator(".pm-name").allTextContents(), [await say("Automatic"), await say("Models"), await say("Accounts")]);
+          assert.deepEqual(await menu.locator(".pm-name").allTextContents(), [await say("Automatic"), await say("Models"), await say("Accounts"), await say("Bars show the shortest window")]);
           // inside the window, whatever its width
           const box = await menu.boundingBox();
           assert.ok(box.x >= 0 && box.x + box.width <= width, `menu at ${box.x}+${box.width}`);

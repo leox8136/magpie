@@ -15,7 +15,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { watchSettingsReads, settingsDrawn, provPrefsProviders, openProvPrefs, inEditor } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn, provPrefsProviders, openProvPrefs, inEditor, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -104,11 +104,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // motion as most readers have it: with Reduce Motion, app.css's
         // .01ms transition on every element puts off the room the page
         // makes at its foot, and a control pressed there isn't held
-        const page = await (await browser.newContext({ viewport: { width, height: 800 }, locale: LOCALE[lang] })).newPage();
+        const page = await (await browser.newContext({ viewport: { width, height: 800 }, locale: LOCALE[lang], timezoneId: "Asia/Tokyo" })).newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
         const errors = [], posts = [];
-        page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+        recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
         await page.route("**/*", serve(lang, posts));
         await watchSettingsReads(page);
         await openProvPrefs(page, "codex");
@@ -121,6 +121,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal(posts.length, n, "posts");
           assert.deepEqual(posts.at(-1).codexWarmAts, want, "codexWarmAts");
           assert.equal(posts.at(-1).codexWarmAt, want[0] || "", "codexWarmAt, for an older magpie");
+          assert.equal(posts.at(-1).clockZone, "Asia/Tokyo", "with the browser's zone, the one the times are typed in (plugins#1346)");
           await page.waitForFunction((n) => document.querySelectorAll("#warmAtSegs input.at").length === n, want.length);
         };
         // the one time a payload from before the list has

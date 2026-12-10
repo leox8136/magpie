@@ -11,11 +11,11 @@ const { chromium, webkit } = require("playwright");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 
 const words = {
-  en: { label: "Models this key may use", search: "Search models, or type re: and a pattern", names: "Model names", save: "Save", add: "Add a name", saved: "Model names saved", model: "Model mini" },
-  zh: { label: "此密钥可用的模型", search: "搜索模型，或输入 re: 加正则", names: "模型名", save: "保存", add: "添加名称", saved: "模型名称已保存", model: "Model mini" },
-  "zh-TW": { label: "此金鑰可用的模型", search: "搜尋模型，或輸入 re: 加正規表示式", names: "模型名稱", save: "儲存", add: "新增名稱", saved: "模型名稱已儲存", model: "Model mini" },
-  ja: { label: "このキーで使えるモデル", search: "モデルを検索、または re: と正規表現を入力", names: "モデル名", save: "保存", add: "名前を追加", saved: "モデル名を保存しました", model: "Model mini" },
-  de: { label: "Modelle, die dieser Schlüssel nutzen darf", search: "Modelle suchen, oder re: und ein Muster eingeben", names: "Modellnamen", save: "Speichern", add: "Name hinzufügen", saved: "Modellnamen gespeichert", model: "Model mini" },
+  en: { label: "Models this key may use", search: "Search models, or type re: and a pattern", names: "Model names", save: "Save", add: "Add a name", saved: "Model names saved", model: "Model mini", every: "Every OpenAI model" },
+  zh: { label: "此密钥可用的模型", search: "搜索模型，或输入 re: 加正则", names: "模型名", save: "保存", add: "添加名称", saved: "模型名称已保存", model: "Model mini", every: "OpenAI 的全部模型" },
+  "zh-TW": { label: "此金鑰可用的模型", search: "搜尋模型，或輸入 re: 加正規表示式", names: "模型名稱", save: "儲存", add: "新增名稱", saved: "模型名稱已儲存", model: "Model mini", every: "OpenAI 的全部模型" },
+  ja: { label: "このキーで使えるモデル", search: "モデルを検索、または re: と正規表現を入力", names: "モデル名", save: "保存", add: "名前を追加", saved: "モデル名を保存しました", model: "Model mini", every: "OpenAI のすべてのモデル" },
+  de: { label: "Modelle, die dieser Schlüssel nutzen darf", search: "Modelle suchen, oder re: und ein Muster eingeben", names: "Modellnamen", save: "Speichern", add: "Name hinzufügen", saved: "Modellnamen gespeichert", model: "Model mini", every: "Alle Modelle von OpenAI" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -49,6 +49,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await shown(), [w.model]);
         await q.fill("openai/gpt");
         assert.deepEqual(await shown(), ["GPT-5"]);
+        // a provider's every model by its id too
+        await q.fill("openai/");
+        assert.deepEqual(await shown(), [w.every, "GPT-5"]);
         // a pattern typed as re: and Enter is added, and closes the menu
         await q.fill("re:^gpt-");
         await q.press("Enter");
@@ -58,7 +61,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction(() => document.querySelector('#gatewayKeys .acc[data-key="work"] .key-models.set')?.textContent.trim() === "re:^gpt-");
 
         // the key's names for models, a row each: a name typed and a model
-        // picked in the app's menu. A row with half of it can't be saved.
+        // picked in the model picker. A row with half of it can't be saved.
         const open = async () => {
           await row.hover();
           await row.locator(".gw-key-more").click();
@@ -73,13 +76,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await pairs.count(), 1);
         await pairs.nth(0).locator("input").fill("oops");
         assert.equal(await save.isDisabled(), true);
+        // in the one model picker, the Agents page's: its rail, its search
         const choose = async (n, find, name) => {
           await pairs.nth(n).locator(".alias-pick").click();
-          const pm = page.locator(".proto-menu");
-          await pm.waitFor();
-          await pm.locator(".sc-q").fill(find);
-          await pm.locator(".pm-item:not([hidden])").filter({ has: page.locator(".pm-name", { hasText: new RegExp("^" + name + "$") }) }).click();
-          await pm.waitFor({ state: "detached" });
+          const pop = page.locator("#pop.model-picker:not([hidden])");
+          await pop.waitFor();
+          assert.ok(await pop.locator("#pickerRail:not([hidden]) .rail-item").count() >= 3, "the picker's rail");
+          assert.equal(await page.locator(".proto-menu").count(), 0, "a menu of the page's own");
+          await pop.locator("#q").fill(find);
+          await pop.locator("#list li[data-i]").filter({ has: page.locator(".option-words > .v").getByText(name, { exact: true }) }).click();
+          await pop.waitFor({ state: "hidden" });
         };
         await choose(0, "openai/gpt", "GPT-5");
         assert.equal(await save.isDisabled(), false);
@@ -105,6 +111,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await pairs.nth(1).waitFor();
         assert.deepEqual(await pairs.locator("input").evaluateAll((l) => l.map((i) => i.value)), ["gpt-4", "fast"]);
         assert.deepEqual(await pairs.locator(".alias-pick").evaluateAll((l) => l.map((b) => b.title)), ["openai/gpt-5", "relay/m"]);
+        // each by its name, as the picker names it
+        await page.waitForFunction(() => [...document.querySelectorAll("#modal .alias-pick")].map((b) => b.textContent.trim()).join("|") === "GPT-5|Model");
         await page.keyboard.press("Escape");
         await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
         assert.deepEqual(errors, []);

@@ -230,6 +230,38 @@ func normalAccountConcurrency(m map[string]int) map[string]int {
 // MaxRPMLimit bounds a limit on requests a minute.
 const MaxRPMLimit = 10000
 
+// MaxImagesLimit bounds a limit on the images one request may carry. No
+// vendor lists more than a few hundred, and a number past this is a typo
+// rather than a cap.
+const MaxImagesLimit = 1000
+
+// normalMaxImages is a MaxImages as saved: model ids trimmed, each cap held
+// to 1..MaxImagesLimit, a cap of 0 or less (none) and an empty id dropped.
+func normalMaxImages(m map[string]int) map[string]int {
+	var out map[string]int
+	for id, n := range m {
+		id = strings.TrimSpace(id)
+		if id == "" || n <= 0 {
+			continue
+		}
+		if out == nil {
+			out = map[string]int{}
+		}
+		out[id] = min(n, MaxImagesLimit)
+	}
+	return out
+}
+
+// ImageCapOf is the most images one request to model may carry, as the
+// user set it on p: the model's own, else the one for all its models, 0
+// for none.
+func (p Provider) ImageCapOf(model string) int {
+	if n := p.MaxImages[model]; n > 0 {
+		return n
+	}
+	return p.MaxImages["*"]
+}
+
 // RPMLimit is how many requests a minute each of p's keys or accounts may
 // send the vendor, 0 for no limit: the provider's MaxRPM. An account not
 // had from All or AlsoOn (made afresh by its sign-in) carries none of the
@@ -242,6 +274,31 @@ func (p Provider) RPMLimit() int {
 		}
 	}
 	return min(max(n, 0), MaxRPMLimit)
+}
+
+// MaxSessionsLimit bounds a limit on conversations at once.
+const MaxSessionsLimit = 1000
+
+// SessionLimit is how many conversations each of its keys or accounts
+// serves at once, 0 for no limit: the provider's MaxSessions, read from
+// providers.json for an account made afresh, as RPMLimit reads its.
+func (p Provider) SessionLimit() int {
+	n := p.MaxSessions
+	if n == 0 && p.Account != nil {
+		if s, ok := storedPicks(p.ID); ok {
+			n = s.MaxSessions
+		}
+	}
+	return min(max(n, 0), MaxSessionsLimit)
+}
+
+// CheckSessions says what is wrong with a limit on conversations at once,
+// nil when nothing is.
+func CheckSessions(n int) error {
+	if n < 0 || n > MaxSessionsLimit {
+		return fmt.Errorf("a limit on conversations at once is from 0 (none) to %d, not %d", MaxSessionsLimit, n)
+	}
+	return nil
 }
 
 // CheckRPM says what is wrong with a limit on requests a minute, nil when
@@ -418,5 +475,34 @@ func SetRPM(id string, n int) error {
 		return err
 	}
 	p.MaxRPM = n
+	return Save(*p)
+}
+
+// SetSessions sets how many conversations each of the provider's keys or
+// accounts may serve at once, 0 for no limit.
+func SetSessions(id string, n int) error {
+	if err := CheckSessions(n); err != nil {
+		return err
+	}
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.MaxSessions = n
+	return Save(*p)
+}
+
+// SetFirstToken sets how many seconds each of a provider's streamed
+// replies may take to begin before its next key or account is asked, 0
+// for none of its own (GoForceX on X).
+func SetFirstToken(id string, n int) error {
+	if n < 0 || n > FirstTokenLongest {
+		return fmt.Errorf("a first token's wait is from 0 (none of its own) to %d seconds, not %d", FirstTokenLongest, n)
+	}
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.FirstToken = n
 	return Save(*p)
 }

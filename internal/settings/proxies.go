@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -16,14 +17,92 @@ import (
 // login in it; User and Pass are kept apart, in settings.json (0600) as
 // GitHubToken is, and the page is never sent the password. This computer's
 // own (KeepOwn), left out of a backup, as Proxy is.
+//
+// An ssh:// one is a server the user logs in to (a VPS that offers only
+// SSH, @laiuuui on X): magpie logs in itself and carries requests through
+// it as `ssh -D` would (netproxy's SSH tunnel). User is its login, Pass
+// its password or, with Key, the key's passphrase; Key is a private key,
+// kept as Pass is. HostKey is the server's key in authorized_keys form,
+// trusted on first use and checked on every login after.
 type NamedProxy struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	// URL is http://, https:// or socks5:// (host:port means http), with
-	// no user and password in it.
-	URL  string `json:"url"`
-	User string `json:"user,omitempty"`
-	Pass string `json:"pass,omitempty"`
+	// URL is http://, https://, socks5:// or ssh:// (host:port means
+	// http), with no user and password in it.
+	URL     string `json:"url"`
+	User    string `json:"user,omitempty"`
+	Pass    string `json:"pass,omitempty"`
+	Key     string `json:"key,omitempty"`
+	HostKey string `json:"hostKey,omitempty"`
+	// Members makes it a failover group (Antony Starr on Discord): the
+	// ids of the saved proxies a request through it may take, in the
+	// user's order, none of them a group. Mode is how one is chosen:
+	// "" (ProxyInOrder) the first in the list that works, "latency"
+	// (ProxyLowestLatency) the one that connects fastest; either moves on
+	// to the next when one can't be reached (netproxy's group). A group
+	// carries its first member's address and login in URL, User, Pass,
+	// Key and HostKey too (checkProxies keeps them so), so a magpie from
+	// before groups reads it as that one proxy.
+	Members []string `json:"members,omitempty"`
+	Mode    string   `json:"mode,omitempty"`
+}
+
+// The ways a failover group (NamedProxy.Members) chooses its proxy.
+const (
+	ProxyInOrder       = ""
+	ProxyLowestLatency = "latency"
+)
+
+// IsGroup is whether the proxy is a failover group of saved proxies.
+func (p NamedProxy) IsGroup() bool { return len(p.Members) > 0 }
+
+// IsSSH is whether the proxy is an SSH server magpie tunnels through; a
+// group, whose URL is its first member's for older versions, never is.
+func (p NamedProxy) IsSSH() bool { return !p.IsGroup() && IsSSHAddress(p.URL) }
+
+// Equal is whether p and q are the same, every field.
+func (p NamedProxy) Equal(q NamedProxy) bool {
+	return p.ID == q.ID && p.Name == q.Name && p.URL == q.URL && p.User == q.User && p.Pass == q.Pass &&
+		p.Key == q.Key && p.HostKey == q.HostKey && slices.Equal(p.Members, q.Members) && p.Mode == q.Mode
+}
+
+// GroupMembers is the saved proxies of all that the group g lists, in its
+// order: one that is gone, or is a group itself, is left out.
+func GroupMembers(g NamedProxy, all []NamedProxy) []NamedProxy {
+	var out []NamedProxy
+	for _, id := range g.Members {
+		if i := slices.IndexFunc(all, func(p NamedProxy) bool { return p.ID == id }); i >= 0 && !all[i].IsGroup() &&
+			!slices.ContainsFunc(out, func(p NamedProxy) bool { return p.ID == id }) {
+			out = append(out, all[i])
+		}
+	}
+	return out
+}
+
+// GroupMember is the member a request through the group g takes now, of
+// members (GroupMembers, never empty): netproxy sets it to the group's
+// choice by its mode and which members failed; nil takes the first.
+var GroupMember func(g NamedProxy, members []NamedProxy) NamedProxy
+
+// IsSSHAddress is whether a proxy address is an ssh:// one.
+func IsSSHAddress(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "ssh://")
+}
+
+// SSHAddress is the address an SSH proxy is reached by: a SOCKS5 proxy
+// on loopback in front of the SSH connection. netproxy sets it; nil means
+// nothing in this program can carry an SSH proxy.
+var SSHAddress func(NamedProxy) (string, error)
+
+// KeepSecretsOf has p keep old's password and key where it was sent none:
+// what a sync or an edit that left them blank does.
+func (p *NamedProxy) KeepSecretsOf(old NamedProxy) {
+	if p.Pass == "" {
+		p.Pass = old.Pass
+	}
+	if p.Key == "" {
+		p.Key = old.Key
+	}
 }
 
 // ProxyRefPrefix starts a proxy choice that names a NamedProxy by its id.
@@ -49,7 +128,26 @@ func ProxyID(choice string) string {
 
 // Address is the proxy as a request takes it, with its login in it. Never
 // shown or logged: netproxy.Redact is what a line of text may carry.
+//
+// A group's is the address of the member it takes now (GroupMember).
 func (p NamedProxy) Address() (string, error) {
+	if p.IsGroup() {
+		ms := GroupMembers(p, Shared().Proxies)
+		if len(ms) == 0 {
+			return "", fmt.Errorf("proxy %q has none of its proxies left", p.Name)
+		}
+		m := ms[0]
+		if f := GroupMember; f != nil {
+			m = f(p, ms)
+		}
+		return m.Address()
+	}
+	if p.IsSSH() {
+		if SSHAddress == nil {
+			return "", fmt.Errorf("proxy %q is an SSH server, which this program can't carry", p.Name)
+		}
+		return SSHAddress(p)
+	}
 	u, err := url.Parse(withScheme(strings.TrimSpace(p.URL)))
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("proxy %q has no usable address", p.Name)
@@ -103,8 +201,32 @@ func validProxyID(id string) bool {
 	return true
 }
 
-// checkProxies refuses a list of saved proxies that couldn't be used.
+// checkProxies refuses a list of saved proxies that couldn't be used. A
+// group (NamedProxy.Members) keeps only the members still there, none a
+// group, and is given its first one's address and login, which a magpie
+// from before groups takes it for; one left with none is the proxy it
+// was given last.
 func checkProxies(ps []NamedProxy) error {
+	for i := range ps {
+		p := &ps[i]
+		if !p.IsGroup() {
+			continue
+		}
+		var ids []string
+		for _, m := range GroupMembers(*p, ps) {
+			ids = append(ids, m.ID)
+		}
+		p.Members = ids
+		if len(ids) == 0 {
+			p.Mode = ""
+			continue
+		}
+		first := GroupMembers(*p, ps)[0]
+		p.URL, p.User, p.Pass, p.Key, p.HostKey = first.URL, first.User, first.Pass, first.Key, first.HostKey
+		if p.Mode != ProxyInOrder && p.Mode != ProxyLowestLatency {
+			return fmt.Errorf("proxy %q: a group picks its proxy in order or by the lowest latency, not %q", p.Name, p.Mode)
+		}
+	}
 	seen := map[string]bool{}
 	names := map[string]bool{}
 	for i := range ps {
@@ -128,12 +250,39 @@ func checkProxies(ps []NamedProxy) error {
 		if p.URL == "direct" || strings.HasPrefix(p.URL, ProxyRefPrefix) {
 			return fmt.Errorf("proxy %q: type its address, like http://127.0.0.1:7890", p.Name)
 		}
+		if p.IsGroup() {
+			continue
+		}
+		if p.IsSSH() {
+			if err := CheckSSHProxy(*p); err != nil {
+				return fmt.Errorf("proxy %q: %w", p.Name, err)
+			}
+			continue
+		}
 		if err := checkAddress(p.URL); err != nil {
 			return fmt.Errorf("proxy %q: %w", p.Name, err)
 		}
 		if u, err := url.Parse(withScheme(p.URL)); err != nil || u.User != nil {
 			return fmt.Errorf("proxy %q: the username and password go in their own fields, not in the address", p.Name)
 		}
+	}
+	return nil
+}
+
+// CheckSSHProxy refuses an SSH proxy magpie couldn't log in to: no host, a
+// port that isn't one, or no user.
+func CheckSSHProxy(p NamedProxy) error {
+	u, err := url.Parse(strings.TrimSpace(p.URL))
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") {
+		return fmt.Errorf("an SSH server looks like 203.0.113.5:22")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("an SSH server looks like 203.0.113.5:22")
+		}
+	}
+	if strings.TrimSpace(p.User) == "" {
+		return fmt.Errorf("an SSH server needs the user to log in as")
 	}
 	return nil
 }
@@ -192,12 +341,12 @@ func rememberProxyNames(m map[string]string, ps []NamedProxy) map[string]string 
 	return m
 }
 
-// WithoutProxyPasswords is ps with each password left out: what goes
-// where credentials don't.
+// WithoutProxyPasswords is ps with each password and SSH key left out:
+// what goes where credentials don't.
 func WithoutProxyPasswords(ps []NamedProxy) []NamedProxy {
 	out := slices.Clone(ps)
 	for i := range out {
-		out[i].Pass = ""
+		out[i].Pass, out[i].Key = "", ""
 	}
 	return out
 }
@@ -217,16 +366,21 @@ func MergeProxies(cur, in []NamedProxy, keys bool) []NamedProxy {
 		if i := slices.IndexFunc(out, func(p NamedProxy) bool { return p.ID == n.ID }); i >= 0 {
 			old := out[i]
 			if !keys {
-				n.Pass = old.Pass
+				n.Pass, n.Key = old.Pass, old.Key
 			}
 			if !strings.EqualFold(old.Name, n.Name) && taken[strings.ToLower(n.Name)] {
 				n.Name = old.Name
+			}
+			if !n.IsGroup() && old.IsGroup() && n.URL == old.URL {
+				// from a magpie before groups, which kept the group's
+				// first proxy only: it stays a group here
+				n.Members, n.Mode = old.Members, old.Mode
 			}
 			out[i] = n
 			continue
 		}
 		if !keys {
-			n.Pass = ""
+			n.Pass, n.Key = "", ""
 		}
 		base, k := n.Name, 2
 		for taken[strings.ToLower(n.Name)] {
@@ -244,7 +398,7 @@ func MergeProxies(cur, in []NamedProxy, keys bool) []NamedProxy {
 func RestoreProxies(in []NamedProxy, keys bool) error {
 	s := Load()
 	merged := MergeProxies(s.Proxies, in, keys)
-	if slices.Equal(merged, s.Proxies) {
+	if slices.EqualFunc(merged, s.Proxies, NamedProxy.Equal) {
 		return nil
 	}
 	s.Proxies = merged

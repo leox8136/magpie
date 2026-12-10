@@ -274,7 +274,7 @@ func parseGemini(body []byte) (*Request, error) {
 	if err := json.Unmarshal(body, &g); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
-	r := &Request{Model: g.Model, Stream: g.Stream}
+	r := &Request{Model: g.Model, Stream: g.Stream, hideThoughts: true}
 	r.System = geminiText(g.SystemInstruction)
 	if r.System != "" {
 		r.systemParts = []string{r.System}
@@ -284,6 +284,7 @@ func parseGemini(body []byte) (*Request, error) {
 		if tc := gc.ThinkingConfig; tc != nil {
 			r.Effort = tc.effort()
 			r.Thinking = r.Effort != ""
+			r.hideThoughts = !tc.IncludeThoughts
 		}
 		// the size and shape of the image asked for, which only an
 		// upstream that speaks Gemini takes (#3820)
@@ -295,7 +296,10 @@ func parseGemini(body []byte) (*Request, error) {
 		// OpenAI's rule that a json_object's prompt say "JSON"
 		if strings.HasPrefix(gc.ResponseMimeType, "application/json") {
 			ask := "Respond with a single JSON value and nothing else"
-			r.Format = &Format{Type: "json_object"}
+			// told: the ask is the format in words already, so inSystem,
+			// for an upstream that can't take it in a field, doesn't add
+			// "a single JSON object", and an array stays one
+			r.Format = &Format{Type: "json_object", told: true}
 			if s := firstJSON(gc.ResponseJSONSchema, gc.ResponseSchema); s != "" {
 				ask += ", matching this JSON schema:\n" + s
 				r.Format = &Format{Type: "json_schema", Name: formatName, Schema: json.RawMessage(s)}
@@ -335,6 +339,7 @@ func parseGemini(body []byte) (*Request, error) {
 			role = "assistant"
 		}
 		msg := Message{Role: role}
+		responseTurn := false
 		// a function's result is the user's side of the turn whatever role
 		// it came under: Antigravity CLI sends its tools' results as
 		// "model" (#650), and kept there the request ends with the model's
@@ -349,6 +354,14 @@ func parseGemini(body []byte) (*Request, error) {
 		}
 		for _, p := range c.Parts {
 			if p.FunctionResponse != nil {
+				responseTurn = true
+				turn("user")
+			} else if responseTurn && p.FunctionCall == nil {
+				// Antigravity may append the background task's status text
+				// after its functionResponse while retaining role=model. The
+				// whole content is the user's tool-result turn; keeping the
+				// trailing text as a model turn makes Vertex reject the next
+				// request (#8872). A call is still the model's.
 				turn("user")
 			} else {
 				turn(role)
@@ -610,7 +623,12 @@ func firstJSON(xs ...json.RawMessage) string {
 }
 
 // jsonSchema turns Gemini's OpenAPI-flavoured schema into JSON Schema:
-// type names come lowercased and its own extras drop out.
+// type names come lowercased, nullable is a "null" type beside the one
+// there is (a null branch of an anyOf where there is none), and its own
+// extras drop out. A schema's keywords are read only where a schema has
+// them: under properties (and JSON Schema's other maps of schemas by
+// name) the keys are names, so a property named type, example or
+// nullable is a property like any other.
 func jsonSchema(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return nil
@@ -643,13 +661,30 @@ func jsonSchema(raw json.RawMessage) json.RawMessage {
 					default:
 						out[k] = val
 					}
-				case "nullable":
-					if b, ok := val.(bool); ok && b {
-						out["x-nullable"] = true
+				case "nullable", "propertyOrdering", "example":
+				case "default", "const", "enum", "examples":
+					// These hold JSON data, whose keys are never keywords
+					out[k] = val
+				case "properties", "patternProperties", "$defs", "definitions":
+					named, ok := val.(map[string]any)
+					if !ok {
+						out[k] = val
+						break
 					}
-				case "propertyOrdering", "example":
+					schemas := make(map[string]any, len(named))
+					for name, s := range named {
+						schemas[name] = walk(s)
+					}
+					out[k] = schemas
 				default:
 					out[k] = walk(val)
+				}
+			}
+			if x["nullable"] == true {
+				if t, ok := out["type"].(string); ok && t != "null" {
+					out["type"] = []any{t, "null"}
+				} else if alts, ok := out["anyOf"].([]any); ok && out["type"] == nil {
+					out["anyOf"] = append(alts, map[string]any{"type": "null"})
 				}
 			}
 			return out
@@ -826,7 +861,15 @@ func (e *geminiEncoder) event(ev Event) {
 				"index": 0, "groundingMetadata": g}}, "modelVersion": e.model, "responseId": e.id})
 		}
 	case KError:
-		e.w.event("", map[string]any{"error": map[string]any{"code": 502, "message": ev.Text, "status": "UNAVAILABLE"}})
+		code := cmp.Or(ev.Status, 502)
+		failed := map[string]any{"code": code, "message": ev.Text, "status": geminiStatus(code)}
+		if ev.VendorCode != "" {
+			// the vendor's own code, as Google says its own reason
+			// (google.rpc.ErrorInfo): insufficient_quota is an account out
+			// of credit, where 429 alone said a rate limit (#9421)
+			failed["details"] = []any{map[string]any{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": ev.VendorCode}}
+		}
+		e.w.event("", map[string]any{"error": failed})
 	}
 	e.col.add(ev)
 }
@@ -899,8 +942,8 @@ func grounding(parts []Part) map[string]any {
 	return g
 }
 
-// geminiModels is GET /v1beta/models: the catalog in Google's shape.
-func geminiModel(id, name string) map[string]any {
-	return map[string]any{"name": "models/" + id, "displayName": name, "description": name + " via magpie",
+// geminiModel is a model of GET /v1beta/models, in Google's shape.
+func geminiModel(id, name, description string) map[string]any {
+	return map[string]any{"name": "models/" + id, "displayName": name, "description": description,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"}}
 }

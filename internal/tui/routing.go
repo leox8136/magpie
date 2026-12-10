@@ -68,7 +68,7 @@ func (m model) listedMembers(g provider.Group) ([]string, int) {
 	return on, len(g.Members) - len(on)
 }
 
-var routings = []string{"", provider.Ordered, provider.Rotate, provider.LeastUsed, provider.Pace, provider.Weighted, provider.FreeFirst, provider.Fastest, provider.Cheapest, provider.Drain, provider.FreeExpiring, provider.Manual}
+var routings = []string{"", provider.Ordered, provider.Rotate, provider.LeastUsed, provider.Pace, provider.Weighted, provider.FreeFirst, provider.Fastest, provider.Cheapest, provider.Drain, provider.PaceDrain, provider.FreeExpiring, provider.FreeCheapest, provider.SmallFirst, provider.Manual}
 
 func routingName(v string) string {
 	switch v {
@@ -90,8 +90,14 @@ func routingName(v string) string {
 		return tr("cheapest first")
 	case provider.Drain:
 		return tr("until used up")
+	case provider.PaceDrain:
+		return tr("before expiry, one by one")
 	case provider.FreeExpiring:
 		return tr("free, soonest to expire")
+	case provider.FreeCheapest:
+		return tr("free, then cheapest")
+	case provider.SmallFirst:
+		return tr("small context first")
 	case provider.Manual:
 		return tr("manual")
 	}
@@ -163,7 +169,7 @@ func nextStays(g *provider.Group) error {
 func (m model) updateGroups(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	n := len(m.groups)
 	key := msg.String()
-	if key != "d" {
+	if key != "d" && key != "u" {
 		m.confirm = ""
 	}
 	switch key {
@@ -209,6 +215,24 @@ func (m model) updateGroups(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeGroup
 	case "o":
 		return m, saveGroup(g.ID, nextRouting, trf("%s routing changed", g.Name))
+	case "u":
+		// a found group the user changed, magpie's again (chen on Discord;
+		// the GUI's "Restore magpie's auto-discovered group"), asked first
+		if !provider.FoundChanged()[g.ID] {
+			return m, nil
+		}
+		if m.confirm != "refind/"+g.ID {
+			m.confirm = "refind/" + g.ID
+			m.flash, m.flashOK = trf("press u again to give %s back to magpie · history keeps your version", g.Name), false
+			return m, nil
+		}
+		m.confirm = ""
+		return m, func() tea.Msg {
+			if err := provider.RefindGroup(g.ID); err != nil {
+				return flashMsg{text: err.Error()}
+			}
+			return flashMsg{text: trf("%s is magpie's auto-discovered group again", g.Name), ok: true}
+		}
 	case "d":
 		if m.confirm != "group/"+g.ID {
 			m.confirm = "group/" + g.ID
@@ -254,8 +278,9 @@ func memberOptions(skip []string, self string) []agent.Option {
 		}
 	}
 	if self == "" || decides {
-		// those of a provider's picks, as the Routing view's picker offers
-		for _, e := range provider.OfferedDeciders(nil) {
+		// those of a provider's picks and those named already, as the
+		// Routing view's picker offers (provider.PickerDeciders)
+		for _, e := range provider.PickerDeciders() {
 			if !slices.Contains(skip, e.ID) {
 				out = append(out, agent.Option{Value: e.ID, Note: e.Name + " · " + tr("decision model")})
 			}
@@ -326,7 +351,7 @@ func (m *model) openClassifier(g provider.Group) {
 		relist: list,
 		empty:  tr("magpie has no models yet · add a provider first"),
 		onPick: func(id string) tea.Cmd {
-			return saveGroup(g.ID, func(g *provider.Group) error { g.Classifier = id; return nil }, trf("%s classifies with %s", g.Name, id))
+			return saveGroup(g.ID, func(g *provider.Group) error { g.SetClassifiers(append([]string{id}, g.ClassifierMore...)); return nil }, trf("%s classifies with %s", g.Name, id))
 		},
 	}
 	m.pk.refilter()
@@ -372,7 +397,7 @@ func putRule(g *provider.Group, i int, line string) error {
 	}
 	r.InZoneHere()
 	if classifier != "" {
-		g.Classifier = classifier
+		g.SetClassifiers(strings.Split(classifier, ","))
 	}
 	if i >= 0 && i < len(g.Rules) {
 		g.Rules = slices.Delete(g.Rules, i, i+1)
@@ -686,6 +711,10 @@ func (m model) viewGroup() string {
 	if len(g.Levels) > 0 {
 		head = append(head, trf("levels %s", strings.Join(g.Levels, "/")))
 	}
+	if g.Speed != "" {
+		// the group's own, which its members with a fast mode follow
+		head = append(head, trf("speed %s", tr(map[string]string{provider.SpeedFast: "fast", provider.SpeedUltra: "Ultrafast"}[g.Speed])))
+	}
 	if g.Family != "" {
 		head = append(head, trf("family %s", g.Family))
 	}
@@ -706,8 +735,14 @@ func (m model) viewGroup() string {
 		if i == m.gsel {
 			marker, name = sCursor.Render("▸ "), sNameOn.Render(id)
 		}
-		if g.IsFast(id) {
+		if g.IsUltra(id) {
+			// Ultrafast where an account offers it, as the CLI and the
+			// GUI's list say it (OoopsHh on X)
+			name += sMuted.Render(" · " + tr("Ultrafast"))
+		} else if g.IsFast(id) {
 			name += sMuted.Render(" · " + tr("fast"))
+		} else if g.Speed != "" && slices.Contains(g.Standard, id) {
+			name += sMuted.Render(" · " + tr("standard speed"))
 		}
 		if slices.Contains(g.Matched, id) {
 			name += sMuted.Render(" · " + tr("by pattern"))
@@ -750,7 +785,7 @@ func (m model) viewGroup() string {
 		b.WriteString(pad + marker + sFaint.Render(fmt.Sprintf("%d  ", i+1)) + sMuted.Render(strings.Join(r.Conditions(), " · ")+arrow) + use + "\n")
 	}
 	if slices.ContainsFunc(g.Rules, func(r provider.Rule) bool { return r.Intent != "" }) {
-		b.WriteString("\n" + pad + "  " + sFaint.Render(tr("classifier")+" ") + sText.Render(dash(g.Classifier)) + sFaint.Render(" · "+tr("tells which intent a message is")) + "\n")
+		b.WriteString("\n" + pad + "  " + sFaint.Render(tr("classifier")+" ") + sText.Render(dash(strings.Join(g.Classifiers(), ", "))) + sFaint.Render(" · "+tr("tells which intent a message is")) + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

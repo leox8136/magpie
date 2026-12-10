@@ -1,6 +1,7 @@
 package gui
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,18 +45,33 @@ func wallpaperType(b []byte) (string, error) {
 }
 
 // lookKey is what the page compares to know its look is the saved one,
-// as app.js's applyPrefs writes it: the accent and the wallpaper's stamp.
+// as app.js's applyPrefs writes it: the accent, the wallpaper's stamp and
+// Increase contrast. The contrast comes last, with no comma of its own,
+// so the key of magpie's own look stays "," for the pages that start
+// from it.
 func lookKey(s settings.Settings) string {
 	w := ""
 	if s.Wallpaper != 0 {
 		w = strconv.FormatInt(s.Wallpaper, 10)
 	}
-	return s.Accent + "," + w
+	return s.Accent + "," + w + s.Contrast
 }
 
-// lookCSS is the stylesheet that draws s's accent and wallpaper, "" for
-// magpie's own look. It never applies under Omarchy, whose theme is the
-// look there.
+// contrastCSS is Settings › Appearance › Increase contrast's stylesheet
+// (usrname1833 on Discord), in light and dark; contrast.css records the
+// ratios its colours were chosen for.
+//
+//go:embed contrast.css
+var contrastCSS string
+
+// contrastFollowCSS is contrastCSS left to the system: magpie's own look
+// draws it only while the system asks for more contrast.
+var contrastFollowCSS = "@media (prefers-contrast: more){\n" + contrastCSS + "}\n"
+
+// lookCSS is the stylesheet that draws s's accent, wallpaper and
+// contrast; for magpie's own look, contrastFollowCSS alone. The accent,
+// the wallpaper and contrast's colours never apply under Omarchy, whose
+// theme is the look there.
 func lookCSS(s settings.Settings) string { return lookCSSAt(s, "") }
 
 func lookCSSAt(s settings.Settings, prefix string) string {
@@ -76,15 +92,94 @@ func lookCSSAt(s settings.Settings, prefix string) string {
 	}
 	if s.Wallpaper != 0 {
 		if fi, err := os.Stat(settings.WallpaperPath()); err == nil && fi.Mode().IsRegular() {
-			// the picture fills the window behind the pages, under a veil of
-			// the theme's own background (one colour, the top layer), so text
-			// on it reads as on the plain page; the cards over it stay opaque.
-			// The background's colour is still the theme's, which Windows'
-			// title bar is painted from (tintTitleBar)
-			fmt.Fprintf(&b, "html:not(.omarchy) body:not(.panel){background:linear-gradient(%[1]s,%[1]s),url(\"%[3]s/api/appearance/wallpaper?v=%[2]d\") center/cover no-repeat var(--bg)}\n", wallVeil, s.Wallpaper, prefix)
-			b.WriteString("html:not(.omarchy) body:not(.panel) .sidebar{background:transparent}\n")
+			b.WriteString(wallCSSAt(s, prefix))
 		}
 	}
+	// Increase contrast comes after the accent, in rules of the same
+	// weight, so its edges and text are drawn over the accent's tints.
+	// Left to the system, it is drawn while the system asks for more
+	// contrast; turned on or off, the choice is what holds
+	switch s.Contrast {
+	case settings.ContrastMore:
+		b.WriteString(contrastCSS)
+	case "":
+		b.WriteString(contrastFollowCSS)
+	}
+	return b.String()
+}
+
+// wallSupports is what the picture's rules are drawn under: a webview
+// without color-mix (Safari before 16.2) would take --card as invalid and
+// draw every card see-through, so it draws the plain page instead.
+const wallSupports = "@supports (color:color-mix(in srgb,red 50%,transparent)){\n"
+
+// wallPane is how much of a card's own colour it keeps over the veiled
+// picture (mirror960896 on X: the cards over the middle hid it whole), so
+// under a card the picture shows at 60% of what it does around it.
+const wallPane = 40
+
+// wallVeil is how much of the theme's background lies over the picture
+// for show, how much of it shows (settings.WallpaperShow).
+func wallVeil(show int) string {
+	return fmt.Sprintf("color-mix(in srgb,var(--bg) %d%%,transparent)", 100-show)
+}
+
+// wallShow is s's WallpaperShow, magpie's own when unset.
+func wallShow(s settings.Settings) int {
+	if w := s.WallpaperShow; w >= settings.WallpaperShowMin && w <= settings.WallpaperShowMax {
+		return w
+	}
+	return settings.WallpaperShowSelf
+}
+
+// wallOpaque are what is drawn in --card or --card-2 over other things on
+// a page: sticky heads, tips, a dragged row. They keep the card's whole
+// colour, or the page would read through them as it scrolls under.
+// TestWallOverlaysStayOpaque finds every such rule in the stylesheets.
+var wallOpaque = []string{
+	".dragging", ".thumb", ".qt .qt-sub", ".led-spd thead th", ".heat-grid .wd", ".sess-menu .sc-top",
+	"#view-providers .pv-sel", "#view-groups .rt-gsel", ".mnhead", ".snip-wrap > .copy", ".cc-tip", ".mask-tip", ".action-confirm",
+	".update-hide", ".status.lift", ".ctx-spark .at", ".ctx-tile", ".lib-pickbar", ".lib-ag.profiles .cnt",
+	".msk-ctip", ".msk-hub", ".xq-divider span", ".xq-box", ".xq-bok", ".rt-gedit > .bar", ".rt-cx",
+}
+
+// wallCSS draws s's picture behind the window's pages: under a veil of
+// the theme's background (one colour, the top layer), and under the cards
+// too, which keep wallPane of their colour. The body's colour is still the
+// theme's, which Windows' title bar is painted from (tintTitleBar). The
+// page's ground is --ground, fixed to the window, so what hides what
+// scrolls under it (the Providers page's add bar, a stuck head's --frost)
+// paints the same picture under the same veil, not a band of the theme's
+// colour over it (Antony Starr on Discord); TestWallGroundsFollowThePicture
+// finds such a rule left on --bg.
+// Increase contrast keeps the cards whole and the veil at magpie's own at
+// least, as the system's Increase Contrast makes its panes opaque.
+func wallCSS(s settings.Settings) string { return wallCSSAt(s, "") }
+
+func wallBase(prefix string) string {
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "/"
+}
+
+func wallCSSAt(s settings.Settings, prefix string) string {
+	const body = "html:not(.omarchy) body:not(.panel)"
+	show := wallShow(s)
+	var b strings.Builder
+	b.WriteString(wallSupports)
+	fmt.Fprintf(&b, "%s{--wall-veil:%s;--wall-card:var(--card);--wall-card-2:var(--card-2);--ground:linear-gradient(var(--wall-veil),var(--wall-veil)),url(\"%sapi/appearance/wallpaper?v=%d\") center/cover fixed no-repeat var(--bg);--frost:var(--ground);background:var(--ground)}\n", body, wallVeil(show), wallBase(prefix), s.Wallpaper)
+	fmt.Fprintf(&b, "%s .sidebar{background:transparent}\n", body)
+	fmt.Fprintf(&b, "%[1]s .view{--card:color-mix(in srgb,var(--wall-card) %[2]d%%,transparent);--card-2:color-mix(in srgb,var(--wall-card-2) %[2]d%%,transparent)}\n", body, wallPane)
+	fmt.Fprintf(&b, "%s .view :is(%s){--card:var(--wall-card);--card-2:var(--wall-card-2)}\n", body, strings.Join(wallOpaque, ","))
+	if s.Contrast != settings.ContrastNormal {
+		more := fmt.Sprintf("%[1]s{--wall-veil:%[2]s}\n%[1]s .view{--card:var(--wall-card);--card-2:var(--wall-card-2)}\n", body, wallVeil(min(show, settings.WallpaperShowSelf)))
+		if s.Contrast == "" {
+			more = "@media (prefers-contrast: more){\n" + more + "}\n"
+		}
+		b.WriteString(more)
+	}
+	b.WriteString("}\n")
 	return b.String()
 }
 
@@ -148,8 +243,6 @@ var (
 	// the dark theme's chosen thumb before it is tinted (--mark-fill): the
 	// header switch's thumb as it reads over the page
 	darkFill = rgb{0x3a, 0x3a, 0x3f}
-	// how much of the theme's background lies over the picture
-	wallVeil = "color-mix(in srgb,var(--bg) 84%,transparent)"
 )
 
 // accentOn is c, darkened (light theme) or lightened (dark theme) just
@@ -349,7 +442,7 @@ func popVar(c rgb) string {
 func appearanceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/appearance/css", func(rw http.ResponseWriter, r *http.Request) {
 		s := settings.Load()
-		writeJSON(rw, map[string]string{"css": lookCSSAt(s, gateway.RequestBasePath(r)), "key": lookKey(s)})
+		writeJSON(rw, map[string]any{"css": lookCSSAt(s, gateway.RequestBasePath(r)), "key": lookKey(s), "mark": markOf(s)})
 	})
 	mux.HandleFunc("GET /api/appearance/wallpaper", func(rw http.ResponseWriter, r *http.Request) {
 		b, err := os.ReadFile(settings.WallpaperPath())
@@ -368,14 +461,24 @@ func appearanceRoutes(mux *http.ServeMux) {
 		rw.Write(b)
 	})
 	// the picture comes as base64 in JSON, as the app's web view drops a
-	// File sent as the body; {"remove": true} takes it away
+	// File sent as the body; {"remove": true} takes it away, and
+	// {"show": 24} sets how much of it shows (WallpaperShow)
 	mux.HandleFunc("POST /api/appearance/wallpaper", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Data   []byte `json:"data"`
 			Remove bool   `json:"remove"`
+			Show   *int   `json:"show"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, maxWallpaper*4/3+64<<10)).Decode(&in); err != nil {
 			fail(rw, fmt.Errorf("a background image is a PNG, JPEG, GIF or WebP picture of %d MB at most", maxWallpaper>>20))
+			return
+		}
+		if in.Show != nil {
+			if err := setWallpaperShow(*in.Show); err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, settingsState())
 			return
 		}
 		if err := setWallpaper(in.Data, in.Remove); err != nil {
@@ -384,6 +487,23 @@ func appearanceRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(rw, settingsState())
 	})
+}
+
+// setWallpaperShow saves how much of the picture shows, in percent;
+// magpie's own is saved as unset, so it follows magpie's.
+func setWallpaperShow(show int) error {
+	if show < settings.WallpaperShowMin || show > settings.WallpaperShowMax {
+		return fmt.Errorf("how much the background image shows is %d%% to %d%%, not %d%%", settings.WallpaperShowMin, settings.WallpaperShowMax, show)
+	}
+	s, err := settings.LoadChecked()
+	if err != nil {
+		return err
+	}
+	if show == settings.WallpaperShowSelf {
+		show = 0
+	}
+	s.WallpaperShow = show
+	return settings.Save(s)
 }
 
 // setWallpaper saves b as the picture behind the pages, or removes it.

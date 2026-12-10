@@ -267,6 +267,9 @@ func TestRestartedCodexDaemonIsNotMagpies(t *testing.T) {
 	if self == 0 {
 		t.Skip("macOS doesn't say who is responsible for this process")
 	}
+	if !proc.ChildrenAnswerToStarter() {
+		t.Skip("what this process starts answers for itself however it is started (no responsible process to pass on, as under nohup after its ssh session ended, #4795)")
+	}
 	fakeCodex(t, 0)
 	// a codex whose restart leaves a daemon (a sleep) running, and says
 	// its pid
@@ -669,15 +672,15 @@ func TestCodexPIDsFindsOpenCodex(t *testing.T) {
 			{PID: 14, Args: "/Users/u/.codex/bin/codex app-server --managed-daemon"},
 			{PID: 15, Args: "/usr/bin/vim codex.md"},
 			{PID: 16, Args: "/Applications/Codexify.app/Contents/MacOS/Codexify"},
-			{PID: os.Getpid(), Args: "/usr/local/bin/codex"},
+			{PID: codexSelfPID(), Args: "/usr/local/bin/codex"}, // magpie itself
 		}, nil
 	}
-	if got := CodexPIDs(context.Background()); !slices.Equal(got, []int{11, 12, 13, 14}) {
-		t.Fatalf("got %v", got)
+	if got, err := CodexPIDs(context.Background()); err != nil || !slices.Equal(got, []int{11, 12, 13, 14}) {
+		t.Fatalf("got %v, %v", got, err)
 	}
 	listProcesses = func(context.Context) ([]proc.Process, error) { return nil, errors.New("ps failed") }
-	if got := CodexPIDs(context.Background()); got != nil {
-		t.Fatalf("a failed list gave %v", got)
+	if got, err := CodexPIDs(context.Background()); got != nil || err == nil {
+		t.Fatalf("a failed list gave %v, %v", got, err)
 	}
 }
 

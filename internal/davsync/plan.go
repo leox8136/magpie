@@ -1,6 +1,7 @@
 package davsync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/backup"
@@ -94,7 +96,7 @@ func Preview(ctx context.Context) (Plan, error) {
 		}
 		st := loadState()
 		if st.Key != stateKey(c) {
-			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here}
+			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here, Settings: st.Settings, LibHere: st.LibHere}
 		}
 		var err error
 		p, err = preview(ctx, c, st)
@@ -108,7 +110,14 @@ func Preview(ctx context.Context) (Plan, error) {
 // saved one's, as Configure takes it.
 func PreviewWith(ctx context.Context, c Config) (Plan, error) {
 	var p Plan
-	err := locked(func() error {
+	c, err := c.fromContainer()
+	if err != nil {
+		return p, err
+	}
+	if c.Azure() {
+		c.Password = azureToken(c.Password)
+	}
+	err = locked(func() error {
 		if old, ok := Load(); ok {
 			if c.Password == "" && c.URL == old.URL && c.User == old.User && c.Endpoint == old.Endpoint {
 				c.Password = old.Password
@@ -119,7 +128,7 @@ func PreviewWith(ctx context.Context, c Config) (Plan, error) {
 		}
 		st := loadState()
 		if st.Key != stateKey(c) {
-			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here}
+			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here, Settings: st.Settings, LibHere: st.LibHere}
 		}
 		var err error
 		p, err = preview(ctx, c, st)
@@ -128,13 +137,15 @@ func PreviewWith(ctx context.Context, c Config) (Plan, error) {
 	return p, err
 }
 
-// preview runs syncOnce as a preview over a copy of st: the server's file
-// is read whole, whatever was seen of it before.
+// preview runs syncOnce as a preview over a copy of st. The server's file
+// is asked for as a sync asks for it: only if it changed since it was last
+// seen, the copy kept of it standing in when it didn't. A preview read it
+// whole every time, and Sync now from one read it whole again: on a slow
+// server, most of the wait (ggbr, 11-29).
 func preview(ctx context.Context, c Config, st state) (Plan, error) {
-	st.Server = version{}
 	st.Local, st.Remote = maps.Clone(st.Local), maps.Clone(st.Remote)
 	st.Own, st.Brought, st.Replaced = maps.Clone(st.Own), maps.Clone(st.Brought), maps.Clone(st.Replaced)
-	var p Plan
+	p := Plan{Parts: []PartPlan{}}
 	if err := syncOnce(ctx, c, &st, &p); err != nil {
 		return Plan{}, err
 	}
@@ -147,9 +158,12 @@ func preview(ctx context.Context, c Config, st state) (Plan, error) {
 
 // previewed fills pv from what syncOnce decided.
 func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn, here, there, goneThere []string, prevSignIns map[string]string) error {
+	// the provider settings kept here are neither brought nor taken up
+	kept := withLib(withSettings(nil, c.ProviderSettingsHere), c.libOff())
+	local, remote, merged = withoutOwn(local, kept), withoutOwn(remote, kept), withoutOwn(merged, kept)
 	M := hashes(merged)
 	Rh := hashes(remote)
-	for _, p := range Parts {
+	for _, p := range c.parts() {
 		pp := PartPlan{Part: p, Do: "same"}
 		switch {
 		case !c.syncs(p):
@@ -158,6 +172,9 @@ func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn,
 			pp.Do = "in"
 			pp.Replaces = slices.Contains(here, p)
 			pp.Items = diffItems(itemsOf(local, p), itemsOf(remote, p))
+			if p == agentFilesPart { // put in key by key: none is taken out here
+				pp.Items = slices.DeleteFunc(pp.Items, func(it Item) bool { return it.Change == "removed" })
+			}
 		case M[p] != Rh[p] && !c.FollowServer:
 			pp.Do = "up"
 			pp.Replaces = slices.Contains(there, p)
@@ -177,7 +194,8 @@ func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn,
 		}
 	}
 	if c.SignIns {
-		_, plan, _ := provider.MergeSignIns(local.SignIns, remote.SignIns, prevSignIns)
+		theirs, _ := remote.SignIns.Except(c.SignInsExcept) // the server's left out here: not put in
+		_, plan, _ := provider.MergeSignIns(local.SignIns, theirs, prevSignIns)
 		pv.SignIns = plan.Count()
 	}
 	return nil
@@ -252,6 +270,17 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 		if b.AccountGroups != nil {
 			flatten(out, "accountGroup", *b.AccountGroups)
 		}
+	case agentFilesPart:
+		// each agent's setting by its name, as Claude Code: permissions.allow
+		if b.AgentFiles == nil {
+			break
+		}
+		for _, f := range *b.AgentFiles {
+			for _, k := range f.Keys {
+				name := cmp.Or(agentNames[f.Agent], f.Agent) + ": " + strings.Join(k.Path, ".")
+				out["agentSetting\x00"+f.Agent+"\x00"+strings.Join(k.Path, "\x00")] = item{Kind: "agentSetting", Name: name, Raw: string(k.Value)}
+			}
+		}
 	case "profiles":
 		flatten(out, "profile", b.Profiles)
 	case "agents":
@@ -264,7 +293,7 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 		j, _ := json.Marshal(b.Library)
 		json.Unmarshal(j, &top)
 		for k, v := range top {
-			if k == "icons" {
+			if k == "icons" || k == "without" {
 				continue
 			}
 			var x any
@@ -291,10 +320,42 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 				}
 				continue
 			}
+			// the library's own plugins, each by its name: what it is and
+			// where from, its files as one digest, not as their bytes
+			if k == "plugins" {
+				var ps []*library.CarriedPlugin
+				json.Unmarshal(v, &ps)
+				for _, p := range ps {
+					if p == nil {
+						continue
+					}
+					c := *p
+					c.Files, c.Exec, c.Left = nil, nil, nil
+					r, _ := json.Marshal(struct {
+						library.CarriedPlugin
+						Files string `json:"files,omitempty"`
+					}{c, filesDigest(p.Files)})
+					out["plugin\x00"+p.Name] = item{Kind: "plugin", Name: p.Name, Raw: string(r)}
+				}
+				continue
+			}
 			flatten(out, k, x)
 		}
 	}
 	return out
+}
+
+// agentNames are the agents whose own settings go, as their makers name them.
+var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "pi": "Pi"}
+
+// filesDigest is a digest of a plugin's carried files, "" for none: a
+// change to one of them is a change to the plugin.
+func filesDigest(files map[string][]byte) string {
+	if files == nil {
+		return ""
+	}
+	j, _ := json.Marshal(files) // its keys in order
+	return sum(j)
 }
 
 type item struct {
@@ -388,7 +449,7 @@ func UndoSync(force bool) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		ownNow := withHere(st.Own, st.Here)
+		ownNow := withLib(withSettings(withHere(st.Own, st.Here), st.Settings), st.LibHere)
 		H := hashesOwn(local, ownNow)
 		if !force {
 			var since []string
@@ -405,14 +466,14 @@ func UndoSync(force bool) ([]string, error) {
 			return fmt.Errorf("keeping a copy before undoing: %w", err)
 		}
 		for _, p := range a.Parts {
-			if !c.syncs(p) || p == "library" && kept.Library == nil {
+			if !c.syncs(p) || p == "library" && kept.Library == nil || p == agentFilesPart && kept.AgentFiles == nil {
 				continue
 			}
 			if p == "agents" {
 				if _, err := bringAgents(kept.Agents, ownNow); err != nil {
 					return fmt.Errorf("bringing back the %s: %w", p, err)
 				}
-			} else if err := bring(kept, p); err != nil {
+			} else if err := bringBack(kept, p, ownNow); err != nil {
 				return fmt.Errorf("bringing back the %s: %w", p, err)
 			}
 			back = append(back, p)

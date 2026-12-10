@@ -140,9 +140,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await head.locator("select").count(), 0, "no native select");
         const fb = await fresh.boundingBox();
         assert(fb && fb.x >= 0 && fb.x + fb.width <= width && fb.y >= 0 && fb.y + fb.height <= 700, "New group in sight on arrival");
-        // the list right under the toolbar, Settings under the list
+        // the list right under the toolbar (what the groups saved may sit
+        // between them, routing-saved.test.cjs), Settings under the list
         const order = await page.evaluate(() => {
-          const s = document.querySelector("#view-groups .rt-gsec"), kids = [...s.children];
+          const s = document.querySelector("#view-groups .rt-gsec"), kids = [...s.children].filter((k) => !k.matches(".sv-hero"));
           const at = (q) => kids.findIndex((k) => k.matches(q));
           return [at(".row-head"), at(".rt-groups"), at(".rt-gset-head"), at(".rt-gset")];
         });
@@ -242,6 +243,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await name.focus();
       await page.keyboard.type("Opus and more");
       const typed = await name.inputValue();
+      // measured once the view is at rest: the browser's scroll to the
+      // field races the Edit click's hold (app.js hold), which puts a view
+      // clicked at its top back there a frame later, so a measure taken at
+      // once was sometimes the scroll and sometimes the top (#6803)
+      await page.locator("#view-groups").evaluate((v) => new Promise((done) => {
+        let last = v.scrollTop, still = 0;
+        const look = () => { if (v.scrollTop === last && ++still >= 10) return done(); if (v.scrollTop !== last) { last = v.scrollTop; still = 0; } requestAnimationFrame(look); };
+        requestAnimationFrame(look);
+      }));
       const top = async () => (await name.boundingBox()).y;
       const before = await top(), scrolled = await page.locator("#view-groups").evaluate((v) => v.scrollTop);
       // new quotas twice, each a tick's redraw were the editor not open

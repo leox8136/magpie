@@ -4,9 +4,11 @@ package provider
 // once from Settings › Warm-up and check-in, whatever the warm-up settings
 // say. It is the request the scheduled warm-up sends — warmCodexLogin for
 // a ChatGPT account, Claude Code's own run (WarmClaudeVia) for a Claude
-// one — to that account alone, and what it says back is the result. The
-// scheduled warm-up's file is left to the scheduled one: its next look
-// reads the window as started, from its own read.
+// one — to that account alone, and what it says back is the result. An
+// agy CLI account has none: a request only to start its windows is one
+// agy's own users never send (xuanwo on X). The scheduled warm-up's file
+// is left to the scheduled one: its next look reads the window as
+// started, from its own read.
 
 import (
 	"context"
@@ -30,8 +32,8 @@ var claudeWarmSend func(ctx context.Context, configDir string) error
 // WarmClaudeVia sets how a Claude account's warm-up runs Claude Code.
 func WarmClaudeVia(f func(ctx context.Context, configDir string) error) { claudeWarmSend = f }
 
-// WarmNow sends agent's ("codex" or "claude") account user the warm-up's
-// one tiny request now, and says why it failed. Once it went, what the
+// WarmNow sends agent's ("codex" or "claude") account user
+// the warm-up's one tiny request now, and says why it failed. Once it went, what the
 // account has left is read again, as after a scheduled warm-up.
 func WarmNow(ctx context.Context, agent, user string) error {
 	var name string

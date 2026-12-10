@@ -52,11 +52,17 @@ const (
 
 // QuotaPoint is one reading of a window: at At, Left percent was left;
 // the window began at Start and starts again at ResetsAt, when told.
+// Limit is the window's whole in its unit, kept for a window with no
+// reset that tells one: a pool of credits topped up by grants (Raccoon's
+// Daily pool, a Meoo account's daily login) changes its whole as it
+// goes, so a percent of one reading isn't one of the next, and what is
+// left in credits (Left of Limit) is what carries across a grant.
 type QuotaPoint struct {
 	At       time.Time  `json:"at"`
 	Left     float64    `json:"left"`
 	Start    *time.Time `json:"start,omitempty"`
 	ResetsAt *time.Time `json:"resetsAt,omitempty"`
+	Limit    float64    `json:"limit,omitempty"`
 }
 
 // StartsCycleAfter uses the same observed reset boundaries that history
@@ -96,7 +102,26 @@ func parseQuotaHist(b []byte) (quotaHist, error) {
 	if err := json.Unmarshal(b, &h); err != nil || h == nil {
 		return quotaHist{}, nil
 	}
+	h.monthStarts()
 	return h, nil
+}
+
+// monthStarts sets each kept month's start a month before its reset, as
+// pointOf keeps it now. pointOf kept it 30 days before, so a cycle that
+// reset on January 1 began on December 2, and the Usage page's curve and
+// pace dropped December 1 (skytechfyh, plugins#1845: Kiro's credits "run
+// out December 15" from a morning's use, a month at 4.5% in two days).
+func (h quotaHist) monthStarts() {
+	for _, ws := range h {
+		for _, pts := range ws {
+			for i, p := range pts {
+				if p.Start != nil && p.ResetsAt != nil && p.ResetsAt.Sub(*p.Start) == 30*24*time.Hour {
+					s := p.ResetsAt.AddDate(0, -1, 0)
+					pts[i].Start = &s
+				}
+			}
+		}
+	}
 }
 
 // readQuotaHist is the history file's read; tests count the reads.
@@ -173,6 +198,10 @@ func heldQuotaHist() quotaHist {
 
 var spanWords = lazyre.New(`(?i)(\d+)\s*-?\s*(h|hr|hour|d|day|w|wk|week|month)s?\b`)
 
+// WindowSpan is how long w runs, as windowSpan says: for the gateway,
+// which tells a window's length to a reader that asks it by seconds.
+func WindowSpan(w QuotaWindow) time.Duration { return windowSpan(w) }
+
 // windowSpan is how long a window runs: as its vendor said, else as its
 // name says ("5 hours", "7d", "Weekly"), else 0, not known.
 func windowSpan(w QuotaWindow) time.Duration {
@@ -229,7 +258,8 @@ func newCycle(a, b QuotaPoint) bool {
 // no share to draw, and neither has one set aside whose Used is 0 for
 // want of a share said (noShare, #4825).
 func pointOf(w QuotaWindow, at, now time.Time) (QuotaPoint, bool) {
-	if w.Unlimited || w.Text || w.noShare || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
+	// a window started again since its reading (NotReadSince) has no share read
+	if w.Unlimited || w.Text || w.noShare || w.NotReadSince != nil || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
 		return QuotaPoint{}, false
 	}
 	p := QuotaPoint{At: at.UTC().Truncate(time.Second), Left: math.Round(max(0, min(100, 100-w.Used))*100) / 100}
@@ -238,11 +268,15 @@ func pointOf(w QuotaWindow, at, now time.Time) (QuotaPoint, bool) {
 		r := now.Add(time.Duration(w.ResetSecs) * time.Second)
 		reset = &r
 	}
+	if reset == nil && w.Limit > 0 && !math.IsInf(w.Limit, 0) {
+		p.Limit = w.Limit
+	}
 	if reset != nil {
 		r := reset.UTC().Truncate(time.Second)
 		p.ResetsAt = &r
+		// the start Bounds gives, a month's on the same day a month before
 		if span := windowSpan(w); span > 0 {
-			s := r.Add(-span)
+			s := cycleStart(reset.Truncate(time.Second), span).UTC()
 			p.Start = &s
 		}
 	}
@@ -258,7 +292,8 @@ func addPoint(pts []QuotaPoint, n QuotaPoint) []QuotaPoint {
 	if k >= 2 {
 		p1, p2 := pts[k-2], pts[k-1]
 		if !newCycle(p1, p2) && !newCycle(p2, n) {
-			flat := math.Abs(n.Left-p2.Left) < 0.05 && math.Abs(p2.Left-p1.Left) < 0.05
+			// a grant that changed the whole changed what is left too
+			flat := math.Abs(n.Left-p2.Left) < 0.05 && math.Abs(p2.Left-p1.Left) < 0.05 && n.Limit == p2.Limit && p2.Limit == p1.Limit
 			if flat || n.At.Sub(p1.At) < quotaHistGap {
 				pts[k-1] = n
 				return pts
@@ -299,7 +334,9 @@ func quotaHistKey(provider, user string) string { return provider + "|" + string
 // noteQuotaHistory keeps what each window among qs says, at when it was
 // read (ReadAt), or now: a reading handed back again from a cache (a
 // Claude account's, kept until Claude Code tells it again) keeps its time
-// and so isn't taken for a new one.
+// and so isn't taken for a new one. A stale replica's window
+// (quota_stale.go) isn't kept, and its card in qs is set to the later
+// window, so call it before the cards are cached.
 func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 	quotaHistMu.Lock()
 	defer quotaHistMu.Unlock()
@@ -331,7 +368,7 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 	}
 	var h quotaHist
 	changed := false
-	for _, q := range qs {
+	for i, q := range qs {
 		if q.Error != "" || q.AsOf != nil || q.Provider == "" {
 			continue // a reading kept from before isn't a new one
 		}
@@ -339,7 +376,8 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 		if q.ReadAt != nil && !q.ReadAt.After(now) {
 			at = *q.ReadAt
 		}
-		for _, w := range q.Windows {
+		var current []QuotaWindow // q's windows, a stale replica's as the later window (quota_stale.go)
+		for j, w := range q.Windows {
 			p, ok := pointOf(w, at, now)
 			if !ok {
 				continue
@@ -353,6 +391,20 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 			}
 			name := w.LineName() // Antigravity's pools each have a 5-hour window
 			before := h[key][name]
+			if kept := withoutStale(q.Provider, before); staleWindowVendors[q.Provider] && len(kept) > 0 {
+				if cw, stale := currentWindow(w, p, kept[len(kept)-1]); stale {
+					if current == nil {
+						current = slices.Clone(q.Windows)
+					}
+					current[j] = cw
+					for m, f := range q.Windows {
+						if sameBucket(f, w) {
+							current[m].Used, current[m].ResetsAt, current[m].ResetSecs, current[m].StartsAt = cw.Used, cw.ResetsAt, 0, nil
+						}
+					}
+					continue // not kept: a window already replaced
+				}
+			}
 			k := len(before)
 			var last QuotaPoint
 			if k > 0 {
@@ -363,6 +415,9 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 				changed = true
 			}
 			h[key][name] = after
+		}
+		if current != nil {
+			qs[i].Windows = current
 		}
 	}
 	if !changed {
@@ -420,6 +475,7 @@ func MergeQuotaHistory(data []byte, now time.Time) error {
 	if err := json.Unmarshal(data, &b); err != nil {
 		return err
 	}
+	b.monthStarts() // another computer's, kept by an older magpie
 	quotaHistMu.Lock()
 	defer quotaHistMu.Unlock()
 	h := heldQuotaHist()
@@ -447,7 +503,8 @@ func QuotaHistories(since time.Time, provider, user string) []QuotaHistory {
 		}
 		a := QuotaHistory{Provider: p, User: u, Lines: []QuotaLine{}}
 		for _, name := range slices.Sorted(maps.Keys(h[key])) {
-			pts := h[key][name]
+			// a stale replica's readings, kept before they were known as one
+			pts := withoutStale(p, h[key][name])
 			i, _ := slices.BinarySearchFunc(pts, since, func(p QuotaPoint, t time.Time) int { return p.At.Compare(t) })
 			if i > 0 {
 				i-- // the one before, so a line reaches the range's edge

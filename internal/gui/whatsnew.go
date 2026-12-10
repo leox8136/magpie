@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/steady"
 	"github.com/yetone/magpie/internal/update"
 )
 
@@ -33,7 +33,8 @@ import (
 // into an update leaves a note of the version it installs, and that version
 // starting finds it and keeps quiet; the notes are still a click away in
 // Settings. The dialog's "Don't show again today" keeps it quiet for the
-// rest of the local day.
+// rest of the local day, and Settings' "Show what's new after updates"
+// (NoWhatsNew) for good.
 type whatsNew struct {
 	mu      sync.Mutex
 	after   string                   // the version last run, "" for the current one's notes alone
@@ -103,6 +104,16 @@ var started = time.Now()
 
 const lastRunFile = "last-version"
 
+// lastUpdateFile is the last upgrade's notes range, the release it was
+// saved for beside the one before it (#6640). It is written before
+// last-version moves on, so a later start of the same release finds it.
+const lastUpdateFile = "whatsnew-last-update.json"
+
+type notesRange struct {
+	Version string `json:"version"`
+	After   string `json:"after"`
+}
+
 // updatedInAppFile holds the version a restart to update installed, for
 // that version's first start to keep its notes to Settings (#525).
 const updatedInAppFile = "updated-in-app"
@@ -149,13 +160,22 @@ func setQuietToday(on bool) error {
 	return os.WriteFile(f, []byte(today()+"\n"), 0o644)
 }
 
-// start reads the version last run and puts this one in its place.
+// start reads the version last run and puts this one in its place, with
+// the notes range of that upgrade beside it. A start of the same release
+// again takes the saved range back for Settings, with no popup.
 func (n *whatsNew) start() {
 	dir := settings.Dir()
 	b, _ := os.ReadFile(filepath.Join(dir, lastRunFile))
 	last := strings.TrimSpace(string(b))
 	used := usedBefore(dir)
 	after, show := update.ShowNotes(last, Version, last == "" && used)
+	if last == Version {
+		var kept notesRange
+		b, err := steady.ReadFile(filepath.Join(dir, lastUpdateFile))
+		if err == nil && json.Unmarshal(b, &kept) == nil && kept.Version == Version && update.Released(kept.After) && update.Newer(Version, kept.After) {
+			after = kept.After
+		}
+	}
 	freshInstall.Store(last == "" && !used) // takeStable
 	// a restart to update into this version: its notes wait in Settings
 	mark := filepath.Join(dir, updatedInAppFile)
@@ -171,7 +191,12 @@ func (n *whatsNew) start() {
 		return // a build from source leaves the release it came after
 	}
 	if err := os.MkdirAll(dir, 0o755); err == nil {
-		err = os.WriteFile(filepath.Join(dir, lastRunFile), []byte(Version+"\n"), 0o644)
+		b, _ := json.Marshal(notesRange{Version: Version, After: after})
+		if err := steady.WriteFile(filepath.Join(dir, lastUpdateFile), append(b, '\n'), 0o644); err != nil {
+			log.Println("last update notes:", err)
+			return
+		}
+		err = steady.WriteFile(filepath.Join(dir, lastRunFile), []byte(Version+"\n"), 0o644)
 		if err != nil {
 			log.Println("last version:", err)
 		}
@@ -207,17 +232,18 @@ type whatsNewJSON struct {
 // page showing them says so with seen); asked again (all, from Settings),
 // those or the current version's alone.
 func (n *whatsNew) get(ctx context.Context, all bool, lang string) whatsNewJSON {
+	// Settings' switch: never shown by itself (Alex on Discord); settings
+	// that can't be read may have it off, so nothing is shown then either
+	s, err := settings.LoadChecked()
+	off := err != nil || s.NoWhatsNew
 	n.mu.Lock()
 	after, pending, shown := n.after, n.pending, n.shown
-	if !pending {
-		after = ""
-	}
 	key := notesKey(lang)
 	notes := n.notes[key]
 	again := notes != nil && due(n.again[key])
 	// shown by itself: not after a restart to update, nor on a day it was
-	// asked not to be
-	popup := pending && !shown && !n.quiet && !quietToday()
+	// asked not to be, nor with Settings' switch off
+	popup := pending && !shown && !n.quiet && !off && !quietToday()
 	n.mu.Unlock()
 	j := whatsNewJSON{Current: Version, Releases: []update.Note{}}
 	if (!popup && !all) || !update.Released(Version) {
@@ -337,37 +363,36 @@ func backCount(r *http.Request) int {
 	return 0
 }
 
-// withWaiting puts first, in Settings' What's new while an update waits,
-// the notes of every release after this one up to it, marked not installed
-// yet. Only the update's own notes were (小八 on Discord: on 0.1.1398 with
-// 0.1.1409 waiting, 0.1.1399 to 0.1.1408 were missing), so they come from
-// the site as the restart's dialog has them (update/notes), with the
-// update's own when the site can't say.
-func withWaiting(ctx context.Context, list []update.Note, u updateJSON, lang string) []update.Note {
+// waiting is Settings' "Since the last update" while an update waits: the
+// notes of every release after this one up to it, marked not installed
+// yet, and how many there are past MostNotes. Only those, not the ones the
+// last update brought, which are installed (AlanWang1027713 on X: on
+// 0.1.5475 with 0.1.5477 waiting, the list ran from 0.1.5456 under a
+// heading of 0.1.5476 – 0.1.5477). Every one of them comes from the site,
+// as the restart's dialog has them (update/notes; 小八 on Discord: on
+// 0.1.1398 with 0.1.1409 waiting, 0.1.1399 to 0.1.1408 were missing), with
+// the update's own when the site can't say. Nothing waiting, or nothing
+// known of it, is nil.
+func waiting(ctx context.Context, u updateJSON, lang string) ([]update.Note, int) {
 	switch u.State {
 	case "ready", "available", "downloading", "found":
 	default:
-		return list
+		return nil, 0
 	}
 	if !update.Released(Version) || u.Latest == "" || !update.Newer(u.Latest, Version) {
-		return list
+		return nil, 0
 	}
-	ahead, _, _ := fetchNotes(ctx, Version, u.Latest, lang)
+	ahead, total, _ := fetchNotes(ctx, Version, u.Latest, lang)
 	if len(ahead) == 0 && strings.TrimSpace(u.Notes) != "" {
-		ahead = []update.Note{{Version: u.Latest, Notes: u.Notes, URL: u.URL}}
+		ahead, total = []update.Note{{Version: u.Latest, Notes: u.Notes, URL: u.URL}}, 1
 	}
-	out := make([]update.Note, 0, len(ahead)+len(list))
-	for _, r := range ahead {
-		if !slices.ContainsFunc(list, func(o update.Note) bool { return o.Version == r.Version }) {
-			r.Pending = true
-			out = append(out, r)
-		}
+	if len(ahead) == 0 {
+		return nil, 0
 	}
-	out = append(out, list...)
-	if most := update.MostNotes(); len(out) > most {
-		out = out[:most]
+	for i := range ahead {
+		ahead[i].Pending = true
 	}
-	return out
+	return ahead, max(total, len(ahead))
 }
 
 func (n *whatsNew) seen() {
@@ -434,15 +459,17 @@ func whatsNewRoutes(mux *http.ServeMux) {
 			writeJSON(rw, news.before(r.Context(), c, lang))
 			return
 		}
-		j := news.get(r.Context(), all, lang)
-		if all {
-			had := len(j.Releases)
-			j.Releases = withWaiting(r.Context(), j.Releases, updates.jsonIn(askedLang(r)), lang)
-			if len(j.Releases) != had || (had > 0 && j.Releases[0].Pending) {
-				j.Total = 0 // counted the installed releases alone
+		if all && update.Released(Version) {
+			if ahead, total := waiting(r.Context(), updates.jsonIn(askedLang(r)), lang); len(ahead) > 0 {
+				j := whatsNewJSON{Current: Version, Releases: ahead, URL: update.ReleasePage(Version)}
+				if total > len(ahead) {
+					j.Total = total
+				}
+				writeJSON(rw, j)
+				return
 			}
 		}
-		writeJSON(rw, j)
+		writeJSON(rw, news.get(r.Context(), all, lang))
 	})
 	mux.HandleFunc("POST /api/whatsnew/seen", func(rw http.ResponseWriter, r *http.Request) {
 		news.seen()

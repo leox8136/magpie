@@ -23,7 +23,7 @@ func (s *Server) callerLimited(mux *routeMux, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		who := access.Caller(r.Context())
 		bounded := who.Concurrency != nil || who.Issuer != nil && who.Issuer.Concurrency != nil
-		if who.KeyID == "" || !bounded || r.Method != http.MethodPost || r.URL.Path == accountingPath+"/retry" || strings.HasPrefix(r.URL.Path, "/_magpie/") {
+		if who.KeyID == "" || !bounded || r.Method != http.MethodPost && !realtimeUpgrade(r) || r.URL.Path == accountingPath+"/retry" || strings.HasPrefix(r.URL.Path, "/_magpie/") {
 			next.ServeHTTP(w, r)
 			return
 		}

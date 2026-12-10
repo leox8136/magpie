@@ -33,13 +33,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/bridgesid"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/tuidrive"
 	"github.com/yetone/magpie/internal/wslrun"
 )
 
@@ -64,41 +65,35 @@ var (
 type shim struct {
 	outMu sync.Mutex
 	out   io.Writer
+	// held takes what is written meanwhile, nil when none (whole.go)
+	held io.Writer
 
-	// pty is Claude Code's terminal: what it draws is read from it, and
-	// what is typed written to it
-	pty io.ReadWriter
-	child
+	// Term is Claude Code's terminal (internal/tuidrive): what it draws
+	// is read from it, and what is typed written to it
+	*tuidrive.Term
 	sid string
 	// projects is Claude Code's projects folder, where it keeps the
 	// session's transcript (<projects>/<folder>/<sid>.jsonl)
 	projects string
 
-	screenMu sync.Mutex
-	screen   []byte
-	changed  chan struct{}
-	// grid is the screen as a terminal shows it (screen.go), drawn from
-	// the start; panel is how it looked last while a /usage read was
-	// going (watch) and showed a window, "" once the screen is cleared
-	grid  *grid
+	// panel is how the screen looked last while a /usage read was going
+	// (watch) and showed a window, "" once the screen is cleared; both
+	// kept under the Term's lock (Locked)
 	watch bool
 	panel string
-	// cleared is when the screen was last cleared (clearScreen)
-	cleared time.Time
 
 	// rows ticks when a user message (or one queued mid-turn) reaches the
 	// transcript: a pasted message was sent
 	rowsMu sync.Mutex
 	rows   int
 	rowsCh chan struct{}
+	// said is the words of the messages that reached the transcript since
+	// one was sent, to check it whole (whole.go); nil when none is
+	said []heardRow
+	// taken is the image files' paths Claude Code took as images meanwhile
+	taken []string
 	// a turn is going: from a message's row to the turn's end
 	busy bool
-
-	exited chan struct{}
-	exit   error
-	// readDone closes as read ends; nread counts the bytes it has read
-	readDone chan struct{}
-	nread    atomic.Int64
 
 	// images is where a message's images are written for their paths to
 	// be pasted, made with the first; images counts them
@@ -115,6 +110,10 @@ type shim struct {
 	// what Claude Code is given for it
 	tap *tap
 	env []string
+
+	// statusLine reads the usage Claude Code's status line tells (status.go),
+	// nil with none
+	statusLine *status
 
 	// listed is the file magpie's tool server writes once Claude Code has
 	// listed its tools (mcpListed), "" for a run without it
@@ -145,12 +144,14 @@ func Run(args []string) error {
 		// wsl.exe's own arguments, then Claude Code's
 		pargs = append(slices.Clone(wsl.Args), pargs...)
 	}
+	args = interactiveArgs(pargs[len(wslArgs(wsl)):])
+	s := &shim{Term: tuidrive.New(), out: os.Stdout, rowsCh: make(chan struct{}, 1), wsl: wsl, listed: mcpListed(args)}
 	fail := func(why string) error {
-		fmt.Fprintf(os.Stderr, "claude-tui: %s\n", why)
+		s.say(os.Stderr, why)
 		return fmt.Errorf("Claude Code's interactive mode didn't run: %s", why)
 	}
-	args = interactiveArgs(pargs[len(wslArgs(wsl)):])
-	s := &shim{out: os.Stdout, changed: make(chan struct{}, 1), rowsCh: make(chan struct{}, 1), exited: make(chan struct{}), readDone: make(chan struct{}), wsl: wsl, listed: mcpListed(args)}
+	s.watchPanel()
+	s.Undrawn = s.undrawn
 	resume, named := "", ""
 	for i, a := range args {
 		if a == "--resume" && i+1 < len(args) {
@@ -197,43 +198,75 @@ func Run(args []string) error {
 		s.tap.out, s.tap.sid = s, s.sid
 	}
 	defer s.tap.drop()
-	if err := s.start(path, append(slices.Clone(wslArgs(wsl)), args...)); err != nil {
+	// a Claude Code in WSL runs its status line there, where the helper's
+	// file and magpie aren't what it names
+	if s.tap != nil && wsl == nil {
+		if exe, err := os.Executable(); err == nil {
+			s.statusLine, args = newStatus(s.tap.dir, exe, args)
+		}
+	}
+	defer s.statusLine.drop()
+	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
 	}
-	defer s.stop()
+	defer s.Stop()
 	defer s.dropImages()
 	go dropLeft()
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, endSignals...)
+	signal.Notify(sigs, tuidrive.EndSignals...)
 	go func() {
 		<-sigs
-		s.stop()
+		s.Stop()
 		s.dropImages()
 		s.tap.drop()
 		os.Exit(1)
 	}()
-	if by, ok := deadline(os.Getenv(DeadlineEnv)); ok {
+	if by, ok := tuidrive.Deadline(os.Getenv(DeadlineEnv)); ok {
 		started := time.Now()
 		t := time.AfterFunc(time.Until(by), func() {
-			fmt.Fprintf(os.Stderr, "claude-tui: %s\n", s.late(time.Since(started)))
-			s.stop()
+			s.say(os.Stderr, s.late(time.Since(started)))
+			s.Stop()
 			s.dropImages()
 			s.tap.drop()
 			os.Exit(1)
 		})
 		defer t.Stop()
 	}
+	// read from now on, for a look at the screen (ScreenRequest) to be
+	// answered while Claude Code starts; what else comes waits for it
+	in := s.reading(os.Stdin)
 	s.doing.Store("showed no prompt")
 	if err := s.ready(); err != nil {
 		signal.Reset()
-		s.stop()
+		s.Stop()
 		s.tap.drop()
 		return fail(err.Error())
 	}
 	s.emit(map[string]any{"type": "system", "subtype": "init", "session_id": s.sid})
 	go s.tail(from)
-	return s.input(os.Stdin)
+	if err := s.take(in); err != nil {
+		// a message Claude Code didn't take, or its end mid-turn: said
+		// on the line magpie logs, as fail's are, with the screen whole
+		s.say(os.Stderr, err.Error())
+		return err
+	}
+	return nil
+}
+
+// say writes, on w (the helper's stderr), why it ends, on the lines magpie
+// logs ("claude-tui: ", the gateway's lockedWriter): why first, where a
+// one-off run's card reads it (oneOffErr), then the screen as it stands,
+// row by row (tuidrive.Term.Rows), as why keeps only its end
+// (LastScreen). The error Run returns is printed after them, last, where
+// a run's tail of stderr is read (endedBefore).
+func (s *shim) say(w io.Writer, why string) {
+	var b strings.Builder
+	b.WriteString("claude-tui: " + why + "\n")
+	for _, r := range s.Rows() {
+		b.WriteString("claude-tui: screen| " + r + "\n")
+	}
+	_, _ = io.WriteString(w, b.String())
 }
 
 // wslArgs is wsl.exe's arguments before Claude Code's, none for this
@@ -288,197 +321,34 @@ func childEnv(extra ...string) []string {
 	return append(append(env, extra...), "TERM=xterm-256color")
 }
 
-// ended records how Claude Code ended, err, once read has what it drew
-// before it ended: its exit can be seen before the bytes it wrote just
-// before are read, and the error said then carried an empty screen, not
-// the reason it gave (#5283, a loaded Linux CI runner). A terminal that
-// ends with its last writer (Unix) is read to its end; a pseudo console
-// that stays open (Windows, open) is read until it has gone quiet after
-// its first bytes. Two seconds at most, for a terminal a child of Claude
-// Code keeps open.
-func (s *shim) ended(err error, open bool) {
-	if s.readDone != nil {
-		limit := time.After(2 * time.Second)
-		for last := int64(0); ; {
-			var tick <-chan time.Time
-			if open {
-				tick = time.After(250 * time.Millisecond)
-			}
-			select {
-			case <-s.readDone:
-			case <-limit:
-			case <-tick:
-				if n := s.nread.Load(); n == 0 || n != last {
-					last = n
-					continue
-				}
-			}
-			break
-		}
-	}
-	s.exit = err
-	close(s.exited)
-}
-
-// read keeps the tail of what Claude Code draws, and answers what it asks
-// of the terminal: where the cursor is, and what terminal it is.
-func (s *shim) read() {
-	defer close(s.readDone)
-	buf := make([]byte, 64<<10)
-	for {
-		n, err := s.pty.Read(buf)
-		if n > 0 {
-			s.nread.Add(int64(n))
-			d := buf[:n]
-			if bytes.Contains(d, []byte("\x1b[6n")) {
-				_, _ = io.WriteString(s.pty, "\x1b[1;1R")
-			}
-			if bytes.Contains(d, []byte("\x1b[c")) || bytes.Contains(d, []byte("\x1b[0c")) {
-				_, _ = io.WriteString(s.pty, "\x1b[?62;c")
-			}
-			s.screenMu.Lock()
-			s.screen = append(s.screen, d...)
-			if len(s.screen) > 256<<10 {
-				s.screen = append([]byte(nil), s.screen[len(s.screen)-128<<10:]...)
-			}
-			if s.grid == nil {
-				s.grid = newGrid(screenSize())
-			}
-			s.grid.write(d)
-			if s.watch {
-				// a panel can be drawn only for a moment (Claude Code
-				// 2.1.316 draws /usage's windows, then the panel again
-				// without them), so each look of it is kept
-				// A look saying "Refreshing…" is of the figures Claude
-				// Code saved, not kept (#6376).
-				if t := s.grid.text(); usageUsed.MatchString(t) && !usageRefreshing.MatchString(t) {
-					s.panel = t
-				}
-			}
-			s.screenMu.Unlock()
-			select {
-			case s.changed <- struct{}{}:
-			default:
-			}
-		}
-		if err != nil {
-			// a terminal read non-blocking with nothing to read yet is
-			// not its end: Claude Code would fill the terminal and hang
-			// waiting for a reader (#4834)
-			if errors.Is(err, syscall.EAGAIN) {
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
+// watchPanel keeps each look of the screen with a usage window while a
+// /usage read is going (watch): a panel can be drawn only for a moment
+// (Claude Code 2.1.316 draws /usage's windows, then the panel again
+// without them). A look saying "Refreshing…" is of the figures Claude Code
+// saved, not kept (#6376). Clearing the screen forgets them.
+func (s *shim) watchPanel() {
+	s.OnDraw = func(g *tuidrive.Grid) {
+		if !s.watch {
 			return
 		}
+		if t := g.Text(); usageUsed.MatchString(t) && !usageRefreshing.MatchString(t) {
+			s.panel = t
+		}
 	}
-}
-
-var ansi = lazyre.New(`\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P^_][^\x1b]*\x1b\\|\x1b.`)
-
-// plain is what Claude Code drew since the screen was last cleared
-// (clearScreen), its escapes taken out.
-func (s *shim) plain() string {
-	s.screenMu.Lock()
-	b := string(s.screen)
-	s.screenMu.Unlock()
-	return ansi.ReplaceAllString(b, " ")
+	s.OnClear = func() { s.panel = "" }
 }
 
 // dropPanel forgets the looks of /usage's panel kept so far: they are of
 // the figures Claude Code saved, drawn before it said "Refreshing…".
 func (s *shim) dropPanel() {
-	s.screenMu.Lock()
-	s.panel = ""
-	s.screenMu.Unlock()
+	s.Locked(func() { s.panel = "" })
 }
-
-func (s *shim) clearScreen() {
-	s.screenMu.Lock()
-	s.screen = s.screen[:0]
-	s.panel = ""
-	s.cleared = time.Now()
-	s.screenMu.Unlock()
-}
-
-// redrawWait is how long the screen may stay as it was after a key, nothing
-// drawn since it was cleared, before it is read as it stands (seen): the
-// key was lost, and Claude Code draws nothing again for it.
-const redrawWait = 1500 * time.Millisecond
-
-// seen is what to read the screen by: what Claude Code drew since it was
-// cleared, or, nothing drawn since for redrawWait, the screen as it
-// stands. A dialog that turns away a key sent just after it opens (Claude
-// Code 2.1.319's Claude in Chrome offer) draws nothing again, and a run
-// that read only what was drawn since the key waited out its caller with
-// nothing to say (sowhynot).
-func (s *shim) seen() string {
-	p := s.plain()
-	if strings.TrimSpace(p) != "" {
-		return p
-	}
-	s.screenMu.Lock()
-	defer s.screenMu.Unlock()
-	if s.grid == nil || time.Since(s.cleared) < redrawWait {
-		return p
-	}
-	return s.grid.text()
-}
-
-// screenCols and screenRows are the size of Claude Code's terminal, the
-// pseudo-terminal (child_unix.go) and Windows' pseudo console
-// (child_windows.go) made alike, and the grid the helper reads it on. A
-// grid of another size misreads the screen: an 80 by 24 one, on macOS and
-// Linux while their pseudo-terminal was 200 by 50, drew every row under
-// the 24th over the 24th, and /usage's panel, at the foot of the screen,
-// was told as one window or as a figure since drawn again (#4988, shinnqy
-// on X).
-const (
-	screenCols = 200
-	screenRows = 50
-)
-
-func screenSize() (cols, rows int) { return screenCols, screenRows }
 
 // looks is the screen as it is now, and the last look of it with a
 // usage window since it was cleared, while watched.
 func (s *shim) looks() (now, panel string) {
-	s.screenMu.Lock()
-	defer s.screenMu.Unlock()
-	if s.grid != nil {
-		now = s.grid.text()
-	}
-	return now, s.panel
-}
-
-// lastScreen is the end of what Claude Code drew, for an error to say:
-// with nothing drawn since the screen was cleared, the screen as it
-// stands, and with nothing on it, that nothing was drawn. An error that
-// ended on an empty screen said nothing of what Claude Code showed
-// (sowhynot).
-func (s *shim) lastScreen() string {
-	p := strings.Join(strings.Fields(s.plain()), " ")
-	if p == "" {
-		now, _ := s.looks()
-		p = strings.Join(strings.Fields(now), " ")
-	}
-	if p == "" {
-		n := s.nread.Load()
-		why := fmt.Sprintf("nothing on its screen (%d bytes read)", n)
-		if n == 0 {
-			if w := s.undrawn(); w != "" {
-				why += "; " + w
-			}
-		}
-		return why
-	}
-	if len(p) > 600 {
-		p = p[len(p)-600:]
-		for i := 0; i < len(p) && i < utf8.UTFMax && !utf8.RuneStart(p[0]); i++ {
-			p = p[1:]
-		}
-	}
-	return p
+	s.Locked(func() { now, panel = s.NowLocked(), s.panel })
+	return now, panel
 }
 
 var (
@@ -489,35 +359,89 @@ var (
 	bypassYes = lazyre.New(`❯\s*Yes,\s*I accept`)
 	// how long a Yes stays drawn before Enter is pressed on it
 	trustSettle = 300 * time.Millisecond
+	// how long a question only the user answers stays drawn before the
+	// run ends on it: nothing else drawn under it in that time
+	endSettle = time.Second
 )
 
-// lastAt is where re's last match in p starts, -1 with none.
-func lastAt(re *lazyre.RE, p string) int {
-	m := re.FindAllStringIndex(p, -1)
-	if len(m) == 0 {
-		return -1
-	}
-	return m[len(m)-1][0]
+var (
+	// the option rows a question is answered on: the unselected row has
+	// no ❯, so they are matched by their words
+	noRow     = lazyre.New(`No,\s*exit`)
+	trustRow  = lazyre.New(`Yes,\s*I trust`)
+	bypassRow = lazyre.New(`Yes,\s*I accept`)
+	trustAsk  = "trust this folder"
+	bypassAsk = "Bypass Permissions mode"
+	chromeAsk = "keep browser tools off"
+	themeAsk  = "Choose the text style"
+	// Claude Code's resume dialogs: the cold-resume quota confirmation
+	// ("Resume this conversation?", tengu_amber_tally) and the
+	// older-session summary offer ("We recommend resuming from a
+	// summary.", tengu_gleaming_fair). Both are matched by their option
+	// rows at the foot of the screen so a resumed history quoting them is
+	// never mistaken for a live dialog.
+	resumeRow      = lazyre.New(`(?:1\.|❯)\s*Resume\b`)
+	newConvRow     = lazyre.New(`Start a new conversation`)
+	resumeAsk      = "Resume this conversation?"
+	summaryRow     = lazyre.New(`Resume from summary`)
+	fullSessionRow = lazyre.New(`Resume full session as-is`)
+	olderResumeAsk = "We recommend resuming from a summary."
+	// the summary offer's wording from Claude Code 2.1.332 on
+	summaryResumeAsk = "Resuming from a summary uses less."
+	// the most a dialog draws under its option rows: its footer
+	// ("Enter to confirm · Esc to cancel"). A resumed conversation that
+	// talks of the dialog has its prompt box and status line there.
+	dialogFoot = 160
+	// the most a dialog draws under its heading: its options, and a
+	// preview of the choice
+	dialogBody = 1500
+)
+
+// dialog finds Claude Code's dialogs at the foot of its screen.
+var dialog = tuidrive.Dialog{Foot: dialogFoot, Body: dialogBody}
+
+// optionDialog is whether words end on a question with a "No, exit" row
+// and the yes row, its words ask in reach (tuidrive.Dialog.Options).
+func optionDialog(words, ask string, yes *lazyre.RE) bool {
+	return dialog.Options(words, ask, noRow, yes)
 }
 
-// deadline reads DeadlineEnv's value: when the caller stops waiting.
-func deadline(v string) (time.Time, bool) {
-	ms, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if err != nil || ms <= 0 {
-		return time.Time{}, false
-	}
-	return time.UnixMilli(ms), true
+// resumeDialog is whether words end on one of Claude Code's resume
+// confirmation dialogs (cold-resume quota warning or older-session
+// summary offer), both of which resume the full conversation as-is on
+// Esc without starting a new conversation or compacting.
+func resumeDialog(words string) bool {
+	return dialog.Options(words, resumeAsk, resumeRow, newConvRow) ||
+		dialog.Options(words, olderResumeAsk, summaryRow, fullSessionRow) ||
+		dialog.Options(words, summaryResumeAsk, summaryRow, fullSessionRow)
 }
+
+// headingDialog is whether words end on a screen drawn under heading ask
+// (an onboarding screen, the Claude in Chrome offer, sign-in).
+func headingDialog(words, ask string) bool { return dialog.Heading(words, ask) }
 
 // late is why the run ends at its caller's deadline (DeadlineEnv), d
-// after it started: what Claude Code hadn't done by then, and what it
-// last drew.
+// after it started: what Claude Code hadn't done by then, and the rows
+// under its prompt (status), as messageUntaken says them, or that nothing
+// was drawn. Never the screen's words (LastScreen): at a deadline the
+// prompt and the transcript hold the message pasted and the answer under
+// way, and this line, unlike the screen| rows say writes after it, is in
+// the stderr tail the gateway puts into the 502 (#9355, after e07ea01f37).
 func (s *shim) late(d time.Duration) string {
 	doing, _ := s.doing.Load().(string)
 	if doing == "" {
 		doing = "showed no prompt"
 	}
-	return fmt.Sprintf("Claude Code %s in the %s its caller waits for it: %s", doing, d.Round(100*time.Millisecond), s.lastScreen())
+	why := fmt.Sprintf("Claude Code %s in the %s its caller waits for it", doing, d.Round(100*time.Millisecond))
+	if s.Term == nil || strings.TrimSpace(s.Plain()+s.Now()) == "" {
+		// nothing drawn: LastScreen says so, with the bytes read and
+		// why (Undrawn), and holds no one's words
+		return why + ": " + s.LastScreen()
+	}
+	if st := s.status(); st != "" {
+		why += "; under the prompt: " + st
+	}
+	return why
 }
 
 var errUntrusted = errors.New(Untrusted + ", which only its user answers")
@@ -557,7 +481,7 @@ func (s *shim) ready() error {
 	deadline := time.After(readyWait)
 	answered := 0
 	prompted := false
-	var yesAt, downAt time.Time
+	var yesAt, downAt, endsAt time.Time
 	// an onboarding screen is answered once it has stayed drawn
 	// trustSettle: a key sent as it is first drawn can be lost to its
 	// being drawn again, and nothing then draws it once more
@@ -570,9 +494,12 @@ func (s *shim) ready() error {
 	if folder == "" {
 		folder = "the folder it runs in"
 	}
-	asking := "asked whether to trust " + folder + ", not answered"
-	bypassAsking := "asked to accept running in Bypass Permissions mode, not answered"
-	chromeAsking := "asked whether to use Claude in Chrome, not answered"
+	// each said as "Claude Code <asking> in <wait>" (Unanswered)
+	unanswered := strings.TrimSuffix(Unanswered, " in ")
+	asking := "asked whether to trust " + folder + unanswered
+	bypassAsking := "asked to accept running in Bypass Permissions mode" + unanswered
+	chromeAsking := "asked whether to use Claude in Chrome" + unanswered
+	resumeAsking := "asked whether to resume the conversation" + unanswered
 	onboard := func(screen, key string) error {
 		if shownAt[screen].IsZero() {
 			shownAt[screen] = time.Now()
@@ -581,52 +508,80 @@ func (s *shim) ready() error {
 			return nil
 		}
 		if pressed[screen] >= onboardTries {
-			return fmt.Errorf("Claude Code's interactive mode stays on its first-run screens, its onboarding not done; run Claude Code once in a terminal and go through them: %s", s.lastScreen())
+			return fmt.Errorf("Claude Code's interactive mode stays on its first-run screens, its onboarding not done; run Claude Code once in a terminal and go through them: %s", s.LastScreen())
 		}
 		pressed[screen]++
 		delete(shownAt, screen)
-		s.clearScreen()
-		_, _ = io.WriteString(s.pty, key)
+		s.ClearScreen()
+		_, _ = io.WriteString(s.Term, key)
 		return nil
 	}
 	for {
-		p := s.seen()
+		p := s.Seen()
 		words := strings.Join(strings.Fields(p), " ")
 		// what it hadn't done, by the screen as it stands: what was
 		// drawn since a key is nothing until the next screen is drawn
 		now, _ := s.looks()
 		nowWords := strings.Join(strings.Fields(now+" "+p), " ")
 		doing := "showed no prompt"
-		if strings.Contains(nowWords, "trust this folder") {
+		if optionDialog(nowWords, trustAsk, trustRow) {
 			doing = asking
-		} else if strings.Contains(nowWords, "Bypass Permissions mode") {
+		} else if optionDialog(nowWords, bypassAsk, bypassRow) {
 			doing = bypassAsking
-		} else if strings.Contains(nowWords, "keep browser tools off") {
+		} else if headingDialog(nowWords, chromeAsk) {
 			doing = chromeAsking
+		} else if resumeDialog(nowWords) {
+			doing = resumeAsking
 		}
 		s.doing.Store(doing)
+		if !resumeDialog(words) {
+			delete(shownAt, "resume")
+		}
+		// the input, drawn between the screen's last two rules (prompt):
+		// what was drawn before it is the conversation a resumed run
+		// shows, and a reply in it that quotes one of these screens is
+		// not the screen
+		atPrompt := strings.HasPrefix(s.prompt(), "❯")
+		// a question only its user answers ends the run once it has
+		// stayed drawn endSettle: a long history reaches the helper in
+		// pieces, and the dialogs' words in one at the foot of what was
+		// drawn so far ended every resumed run at once (#7341)
+		var ends error
 		switch {
-		case strings.Contains(p, "trust this folder") && os.Getenv(TrustEnv) != "1":
-			return errUntrusted
-		case strings.Contains(words, "Bypass Permissions mode") && os.Getenv(BypassEnv) != "1":
-			return fmt.Errorf("Claude Code's interactive mode runs in Bypass Permissions mode and asks to accept it, which only its user answers: %s", s.lastScreen())
-		case signIn.MatchString(p):
-			return fmt.Errorf("Claude Code's interactive mode asks to sign in: %s", s.lastScreen())
-		case firstRun.MatchString(words):
+		case atPrompt:
+		case optionDialog(words, trustAsk, trustRow) && os.Getenv(TrustEnv) != "1":
+			ends = errUntrusted
+		case optionDialog(words, bypassAsk, bypassRow) && os.Getenv(BypassEnv) != "1":
+			ends = fmt.Errorf("Claude Code's interactive mode runs in Bypass Permissions mode and asks to accept it, which only its user answers: %s", s.LastScreen())
+		case signIn.MatchString(p) && tuidrive.LastMatchNear(signIn, words, dialogBody):
+			ends = fmt.Errorf("Claude Code's interactive mode asks to sign in: %s", s.LastScreen())
+		}
+		if ends == nil {
+			endsAt = time.Time{}
+		} else if endsAt.IsZero() {
+			endsAt = time.Now()
+		}
+		switch {
+		case atPrompt:
+		case ends != nil:
+			if time.Since(endsAt) >= endSettle {
+				return ends
+			}
+		case tuidrive.LastMatchNear(firstRun, words, dialogFoot):
 			if err := onboard("notes", "\r"); err != nil {
 				return err
 			}
-		case terminalSetup.MatchString(words):
+		case tuidrive.LastMatchNear(terminalSetup, words, dialogFoot):
 			if err := onboard("terminal", "\x1b"); err != nil {
 				return err
 			}
-		case (strings.Contains(p, "trust this folder") || strings.Contains(words, "Bypass Permissions mode")) && answered < 3:
+		case (optionDialog(words, trustAsk, trustRow) || optionDialog(words, bypassAsk, bypassRow)) && answered < 3:
 			// the choice is the last one drawn after ❯, "No, exit" at
 			// first. A key sent as the question is first drawn can be lost
 			// to its being drawn again on No, so Enter goes only to a Yes
 			// drawn trustSettle ago and not drawn over since.
-			no, yes := lastAt(trustNo, p), lastAt(trustYes, p)
-			if b := lastAt(bypassYes, p); b > yes {
+			no, yes := tuidrive.LastAt(trustNo, p), tuidrive.LastAt(trustYes, p)
+			if b := tuidrive.LastAt(bypassYes, p); b > yes {
 				yes = b
 			}
 			switch {
@@ -639,53 +594,64 @@ func (s *shim) ready() error {
 				}
 				answered++
 				yesAt = time.Time{}
-				s.clearScreen()
-				_, _ = io.WriteString(s.pty, "\r")
+				s.ClearScreen()
+				_, _ = io.WriteString(s.Term, "\r")
 			case no >= 0:
 				yesAt = time.Time{}
 				if time.Since(downAt) >= time.Second {
 					downAt = time.Now()
-					_, _ = io.WriteString(s.pty, "\x1b[B")
+					_, _ = io.WriteString(s.Term, "\x1b[B")
 				}
 			}
-		case strings.Contains(words, "keep browser tools off"):
+		case headingDialog(words, chromeAsk):
 			// Claude in Chrome found: kept off, as the bridge runs it
 			// --no-chrome. Answered once the offer has stayed drawn, as
 			// the onboarding is: 2.1.319 turns away a key sent just after
 			// it opens and draws nothing again, and an Esc sent at once
 			// left every run on it (sowhynot)
 			if err := onboard("chrome", "\x1b"); err != nil {
-				return fmt.Errorf("Claude Code's interactive mode asks whether to use Claude in Chrome and takes no answer; run Claude Code once in a terminal and answer it: %s", s.lastScreen())
+				return fmt.Errorf("Claude Code's interactive mode asks whether to use Claude in Chrome and takes no answer; run Claude Code once in a terminal and answer it: %s", s.LastScreen())
 			}
-		case strings.Contains(words, "Choose the text style"):
+		case headingDialog(words, themeAsk):
 			if err := onboard("theme", "\r"); err != nil {
 				return err
 			}
+		case resumeDialog(words):
+			// Resume confirmation on an inactive/long session: Esc
+			// dismisses both the cold-resume quota warning ("Esc to
+			// resume") and the older-session summary offer without
+			// starting a new conversation or compacting.
+			if err := onboard("resume", "\x1b"); err != nil {
+				return fmt.Errorf("Claude Code's interactive mode asks whether to resume the conversation and takes no answer: %s", s.LastScreen())
+			}
 		case strings.Contains(p, "❯ "):
+			atPrompt = true
+		}
+		if atPrompt {
 			if !s.toolsListed() {
 				// drawn before Claude Code has its MCP servers' tools: it
 				// connects them as the prompt shows, and a message sent
 				// now is answered without the agent's tools, which
 				// magpie's tool server carries (MinhuWang on X)
 				prompted = true
-				break
+			} else {
+				// drawn: a moment for its input to be listened to, and for
+				// the tools just listed to be taken up
+				time.Sleep(300 * time.Millisecond)
+				return nil
 			}
-			// drawn: a moment for its input to be listened to, and for
-			// the tools just listed to be taken up
-			time.Sleep(300 * time.Millisecond)
-			return nil
 		}
 		select {
-		case <-s.changed:
+		case <-s.Changed():
 		case <-time.After(200 * time.Millisecond):
-		case <-s.exited:
-			return fmt.Errorf(EndedEarly+" (%v): %s", s.exit, s.lastScreen())
+		case <-s.Exited():
+			return fmt.Errorf(EndedEarly+" (%v): %s", s.Exit(), s.LastScreen())
 		case <-deadline:
 			if prompted {
 				return fmt.Errorf("Claude Code showed its prompt, but hadn't listed the tools of magpie's tool server in %s", readyWait)
 			}
 			doing, _ := s.doing.Load().(string)
-			return fmt.Errorf("Claude Code %s in %s: %s", doing, readyWait, s.lastScreen())
+			return fmt.Errorf("Claude Code %s in %s: %s", doing, readyWait, s.LastScreen())
 		}
 	}
 }
@@ -729,15 +695,73 @@ func (s *shim) emit(v any) {
 	b, _ := json.Marshal(v)
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
+	if s.held != nil {
+		_, _ = s.held.Write(append(b, '\n'))
+		return
+	}
 	_, _ = s.out.Write(append(b, '\n'))
 }
 
 // input reads the bridge's stream-json: user messages, sent to Claude Code,
-// and control requests, of which interactive mode takes none but initialize.
-func (s *shim) input(r io.Reader) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 64<<20)
-	for sc.Scan() {
+// and control requests, of which interactive mode takes none but initialize
+// and ScreenRequest.
+func (s *shim) input(r io.Reader) error { return s.take(s.reading(r)) }
+
+// inLines are the bridge's, as reading reads them; err is why they ended,
+// set once ch is closed.
+type inLines struct {
+	ch  chan []byte
+	err error
+}
+
+// reading reads r's lines, from now on: a look at the screen is answered
+// as it comes, even while a message is pasted or Claude Code starts
+// (looked), and every other line is handed on in order, to take.
+func (s *shim) reading(r io.Reader) *inLines {
+	l := &inLines{ch: make(chan []byte, 64)}
+	go func() {
+		defer close(l.ch)
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64<<10), 64<<20)
+		for sc.Scan() {
+			if s.looked(sc.Bytes()) {
+				continue
+			}
+			l.ch <- bytes.Clone(sc.Bytes())
+		}
+		l.err = sc.Err()
+	}()
+	return l
+}
+
+// looked answers b when it asks for the screen (ScreenRequest), with its
+// rows as drawn: past what is held (tell), as it answers no message.
+func (s *shim) looked(b []byte) bool {
+	if !bytes.Contains(b, []byte(ScreenRequest)) {
+		return false
+	}
+	var m struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype string `json:"subtype"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(b, &m) != nil || m.Type != "control_request" || m.Request.Subtype != ScreenRequest {
+		return false
+	}
+	rows := s.Screen()
+	if rows == nil {
+		rows = []string{}
+	}
+	s.tell(map[string]any{"type": "control_response", "response": map[string]any{
+		"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"rows": rows}}})
+	return true
+}
+
+// take does what the bridge's lines ask, in order.
+func (s *shim) take(in *inLines) error {
+	for b := range in.ch {
 		var m struct {
 			Type      string `json:"type"`
 			UUID      string `json:"uuid"`
@@ -750,7 +774,7 @@ func (s *shim) input(r io.Reader) error {
 			} `json:"message"`
 			Command string `json:"command"`
 		}
-		if json.Unmarshal(sc.Bytes(), &m) != nil {
+		if json.Unmarshal(b, &m) != nil {
 			continue
 		}
 		switch m.Type {
@@ -776,11 +800,14 @@ func (s *shim) input(r io.Reader) error {
 			err = s.send(pieces)
 			s.dropImages()
 			var unpasted *imageUnpasted
-			if errors.As(err, &unpasted) {
-				// the prompt holds the path as words: the turn is told
-				// it failed, for the bridge to ask it as claude -p, and
-				// this Claude Code ends with it
-				s.emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": s.sid,
+			var cut *messageCut
+			var untaken *messageUntaken
+			if errors.As(err, &unpasted) || errors.As(err, &cut) || errors.As(err, &untaken) {
+				// the prompt holds the path as words, the message didn't
+				// arrive whole, or it wasn't sent: the turn is told it
+				// failed, for the bridge to ask it as claude -p, and this
+				// Claude Code ends with it
+				s.tell(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": s.sid,
 					"result": Unpastable + err.Error()})
 			}
 			if err != nil {
@@ -791,7 +818,7 @@ func (s *shim) input(r io.Reader) error {
 			}
 		}
 	}
-	return sc.Err()
+	return in.err
 }
 
 // how long a command's panel may take to be drawn, and how long it stays
@@ -817,7 +844,7 @@ func (s *shim) command(name string) error {
 		return nil
 	}
 	for _, c := range name {
-		if _, err := io.WriteString(s.pty, string(c)); err != nil {
+		if _, err := io.WriteString(s.Term, string(c)); err != nil {
 			return err
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -825,23 +852,17 @@ func (s *shim) command(name string) error {
 	// the command menu drawn as it was typed settles, and is left out of
 	// what is read
 	time.Sleep(commandSettle)
-	s.clearScreen()
-	if _, err := io.WriteString(s.pty, "\r"); err != nil {
+	s.ClearScreen()
+	if _, err := io.WriteString(s.Term, "\r"); err != nil {
 		return err
 	}
-	s.screenMu.Lock()
-	s.watch = true
-	s.screenMu.Unlock()
-	defer func() {
-		s.screenMu.Lock()
-		s.watch = false
-		s.screenMu.Unlock()
-	}()
+	s.Locked(func() { s.watch = true })
+	defer s.Locked(func() { s.watch = false })
 	by := time.After(commandWait)
 	last, quiet, drawn, retried, refreshing := "", time.Now(), false, false, false
 	var now, panel string
 	for waiting := true; waiting; {
-		p := s.plain()
+		p := s.Plain()
 		now, panel = s.looks()
 		if p+now != last {
 			last, quiet = p+now, time.Now()
@@ -881,7 +902,7 @@ func (s *shim) command(name string) error {
 		case failed && !figures && !retried && still >= commandSettle:
 			// "Error: Failed to load usage data", "r to retry"
 			s.doing.Store("couldn't load " + name + "'s figures")
-			if _, err := io.WriteString(s.pty, "r"); err != nil {
+			if _, err := io.WriteString(s.Term, "r"); err != nil {
 				return err
 			}
 			retried, quiet = true, time.Now()
@@ -901,16 +922,16 @@ func (s *shim) command(name string) error {
 			break
 		}
 		select {
-		case <-s.changed:
+		case <-s.Changed():
 		case <-time.After(100 * time.Millisecond):
 		case <-by:
 			waiting = false
-		case <-s.exited:
-			return fmt.Errorf("Claude Code ended (%v): %s", s.exit, s.lastScreen())
+		case <-s.Exited():
+			return fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
 		}
 	}
-	_, _ = io.WriteString(s.pty, "\x1b")
-	p := s.plain()
+	_, _ = io.WriteString(s.Term, "\x1b")
+	p := s.Plain()
 	text := usageText(panel)
 	switch {
 	case panel == "" && refreshing:
@@ -937,7 +958,7 @@ func (s *shim) command(name string) error {
 		return nil
 	case !drawn:
 		s.emit(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": s.sid,
-			"result": fmt.Sprintf("Claude Code hadn't drawn /usage's panel in %s: %s", commandWait, s.lastScreen())})
+			"result": fmt.Sprintf("Claude Code hadn't drawn /usage's panel in %s: %s", commandWait, s.LastScreen())})
 		return nil
 	case !usageWindow.MatchString(text) && (usageNoWindow(now) || usageNoWindow(panel)):
 		// the panel loaded, and none of the account's windows is
@@ -1229,24 +1250,247 @@ func pasteable(text string, busy bool) string {
 }
 
 // pasteClean is text without an escape that would end a paste early, nor
-// other control characters, its lines ended by \n.
+// other control characters (C0, DEL and C1) or bidi marks, its lines
+// ended by \n (U+2028 and U+2029 too, which Claude Code would remove).
 func pasteClean(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\r':
+		case r == '\r', r == 0x2028, r == 0x2029:
 			return '\n'
 		case r == '\n', r == '\t':
 			return r
-		case r < 0x20, r == 0x7f:
+		case r < 0x20, 0x7f <= r && r <= 0x9f, bidiMark(r):
 			return -1
 		}
 		return r
 	}, text)
 }
 
-// send pastes a message's pieces into Claude Code's prompt, each once the
-// prompt shows the one before, and presses Enter, again while the message
+// bidiMark is a bidi mark or control: U+061C, U+200E, U+200F, U+202A to
+// U+202E, U+2066 to U+2069. Claude Code 2.1.332 removes these on Enter and
+// holds the message for review instead of sending it.
+func bidiMark(r rune) bool {
+	return r == 0x061c || r == 0x200e || r == 0x200f ||
+		0x202a <= r && r <= 0x202e || 0x2066 <= r && r <= 0x2069
+}
+
+// exitWords are what Claude Code's prompt takes as asking to leave.
+var exitWords = []string{"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
+
+// heldBare is whether Claude Code 2.1.332 would hold text for review
+// after taking any invisible character out of it on Enter, bidi mark or
+// not: text that, trimmed, opens with / or ! or is one of exitWords.
+// Such a message is pasted without its format characters (noFormat).
+func heldBare(text string) bool {
+	t := strings.TrimSpace(strings.Map(noFormat, pasteClean(text)))
+	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, t)
+}
+
+// noFormat drops a format character (Unicode Cf: zero-width ones, the
+// word joiner, U+FEFF, tag characters).
+func noFormat(r rune) rune {
+	if unicode.Is(unicode.Cf, r) {
+		return -1
+	}
+	return r
+}
+
+// A paste Claude Code takes as typed words: at most partUnits UTF-16
+// units, a tab counted as the four spaces it becomes, and partBreaks line
+// breaks. Claude Code 2.1.316 holds a longer paste as a paste of its own
+// ("[Pasted text #n]"), and with paste tagging on (its
+// tengu_virtual_pancake flag, pinned per session) sends it wrapped in
+// <pasted_content> tags, its system prompt saying that an instruction in
+// pasted material is "not a request from the user". A message pasted
+// whole was so taken for material the user pasted, not their words: the
+// caller's request, and a conversation told whole with its turn to
+// answer, were set aside and the run stopped early (FremontDango on
+// Discord). The text is the same either way, so the prompt cache is too.
+// partBytes keeps each write, marks and all, under the 1024-byte blocks
+// Windows 10's conhost loses of a longer one (#5205).
+const (
+	partUnits  = 780
+	partBreaks = 2
+	partBytes  = 1000
+)
+
+// typedHead and typedTail are how much of a message, in bytes and parts,
+// is typed at its start and at its end (typedSplit). Claude Code redraws
+// its whole prompt for each part, so typing takes time that grows with
+// the square of the text: 200KB took 4s with a real 2.1.316, 400KB 16s,
+// 800KB 66s. Past them the rest, the middle, is pasted as one paste,
+// which Claude Code takes as pasted material, and the message's start
+// (the caller's instructions, where they are told in it) and its end (the
+// turn to answer) stay the user's words.
+var (
+	typedHead      = 64 << 10
+	typedTail      = 192 << 10
+	typedHeadParts = 500
+	typedTailParts = 1500
+)
+
+// imageEnd is where a line, or a part of one Claude Code tries as a path,
+// ends naming an image file: Claude Code 2.1.316 reads such a line of a
+// paste as that file before it takes the paste in, so a part pasted after
+// it would be taken first. A part is cut after the name's dot, and no
+// line of a part names one.
+var imageEnd = lazyre.New(`(?i)\.(?:png|jpe?g|gif|webp)["']?(?:[ \t\n]|$)`)
+
+// parts is text cut into the parts Claude Code takes as typed words, in
+// order: each within partUnits, partBytes and partBreaks, cut after a line
+// break, else after a space, else between characters, and never with a
+// line that ends naming an image file (imageEnd).
+func parts(text string) []string {
+	cuts := map[int]bool{}
+	for _, m := range imageEnd.Regexp().FindAllStringIndex(text, -1) {
+		cuts[m[0]+1] = true
+	}
+	var out []string
+	start := 0
+	for start < len(text) {
+		units, size, breaks := 0, 0, 0
+		line, space := -1, -1
+		end := len(text)
+		for i := start; i < len(text); {
+			if i > start && cuts[i] {
+				end = i
+				break
+			}
+			r, n := utf8.DecodeRuneInString(text[i:])
+			u := utf16Len(r)
+			if r == '\t' {
+				u = 4
+			}
+			if r == '\n' && breaks == partBreaks {
+				end = i
+				break
+			}
+			if units+u > partUnits || size+n > partBytes {
+				switch {
+				case line > start:
+					end = line
+				case space > start:
+					end = space
+				default:
+					end = charEnd(text, start, i)
+				}
+				break
+			}
+			units, size = units+u, size+n
+			i += n
+			switch r {
+			case '\n':
+				breaks++
+				line = i
+			case ' ', '\t':
+				space = i
+			}
+		}
+		out = append(out, text[start:end])
+		start = end
+	}
+	return out
+}
+
+// utf16Len is how many UTF-16 units r is, as a JavaScript string counts
+// it.
+func utf16Len(r rune) int {
+	if r >= 0x10000 {
+		return 2
+	}
+	return 1
+}
+
+// charEnd is where to cut text between start and i, in the middle of a
+// word: before i, stepped back past marks that join what follows to what
+// comes before (combining marks, joiners, variation selectors), so a
+// character drawn as one isn't cut in two while it can be helped.
+func charEnd(text string, start, i int) int {
+	end := i
+	for end > start {
+		r, _ := utf8.DecodeRuneInString(text[end:])
+		p, n := utf8.DecodeLastRuneInString(text[:end])
+		if !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) && !unicode.In(p, unicode.Cf) {
+			return end
+		}
+		end -= n
+	}
+	return i
+}
+
+// typedSplit is a message's parts as they are written: the head and the
+// tail typed, part by part, and the middle between them as one paste, ""
+// for a message within typedHead and typedTail.
+func typedSplit(ps []string) (head []string, middle string, tail []string) {
+	h, n := 0, 0
+	for h < len(ps) && h < typedHeadParts && n+len(ps[h]) <= typedHead {
+		n += len(ps[h])
+		h++
+	}
+	t, n := len(ps), 0
+	for t > h && len(ps)-t < typedTailParts && n+len(ps[t-1]) <= typedTail {
+		t--
+		n += len(ps[t])
+	}
+	if t == h {
+		return ps, "", nil
+	}
+	return ps[:h], strings.Join(ps[h:t], ""), ps[t:]
+}
+
+// typeText pastes text into Claude Code's prompt as the words it takes
+// as typed (parts), each part a bracketed paste of its own, and a middle
+// past typedHead and typedTail as one paste (typedSplit), and waits for
+// the prompt to show its end as shown does. A middle is waited for before
+// the tail, as any paste Claude Code may take in late. after is as for
+// shown.
+func (s *shim) typeText(text string, after int) (int, error) {
+	head, middle, tail := typedSplit(parts(text))
+	write := func(ps []string) error {
+		for i, p := range ps {
+			if i == len(ps)-1 {
+				s.ClearScreen()
+			}
+			if _, err := io.WriteString(s.Term, "\x1b[200~"+p+"\x1b[201~"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := write(head); err != nil {
+		return 0, err
+	}
+	if middle == "" {
+		return s.shown(text, after, typedWait(len(text)))
+	}
+	s.ClearScreen()
+	if _, err := io.WriteString(s.Term, "\x1b[200~"+middle+"\x1b[201~"); err != nil {
+		return 0, err
+	}
+	// the head's typing, then the paste's
+	headText := strings.Join(head, "")
+	after, err := s.shown(middle, after, typedWait(len(headText))+shownWait(len(middle))-pasteWait)
+	if err != nil {
+		return 0, err
+	}
+	if err := write(tail); err != nil {
+		return 0, err
+	}
+	rest := strings.Join(tail, "")
+	return s.shown(rest, after, typedWait(len(rest)))
+}
+
+// typedWait is how long n bytes typed part by part (typeText) may take to
+// show: pasteWait and a second for every 16KB. A real 2.1.316 showed
+// 200KB in 4s, which this gives 22s.
+func typedWait(n int) time.Duration {
+	return pasteWait + time.Duration(n/(16<<10))*time.Second
+}
+
+// send pastes a message's pieces into Claude Code's prompt, words typed
+// in parts (typeText), each piece once the prompt shows the one before,
+// and presses Enter, again while the message
 // hasn't reached the transcript: an Enter that lands while the paste is
 // still being taken in is part of it. A piece is taken in a moment after
 // it is pasted where Claude Code reads a file for it: an image's path, and
@@ -1258,15 +1502,29 @@ func pasteClean(text string) string {
 func (s *shim) send(pieces []piece) error {
 	s.rowsMu.Lock()
 	before, busy := s.rows, s.busy
+	s.said = []heardRow{} // kept from now on (heard), till send returns
 	s.rowsMu.Unlock()
+	defer s.heardAll()
+	// a row counted (sawRow) while send failed before its check is let out
+	defer s.letHeld()
+	var pasted strings.Builder // the words pasted, to check them whole
+	images := 0
 	marker := 0
+	bare := false
 	for i, p := range pieces {
 		var err error
 		if p.image != "" {
+			images++
 			if marker, err = s.pasteImage(s.path(p.image), marker); err != nil {
 				return err
 			}
 			continue
+		}
+		if i == 0 {
+			bare = heldBare(p.text)
+		}
+		if bare {
+			p.text = strings.Map(noFormat, p.text)
 		}
 		if i == 0 {
 			p.text = pasteable(p.text, busy)
@@ -1276,17 +1534,16 @@ func (s *shim) send(pieces []piece) error {
 		if i == 0 && len(pieces) == 1 && strings.TrimSpace(p.text) == "" {
 			p.text = "."
 		}
-		s.clearScreen()
-		if _, err := io.WriteString(s.pty, "\x1b[200~"+p.text+"\x1b[201~"); err != nil {
-			return err
-		}
-		if marker, err = s.shown(p.text, marker); err != nil {
+		pasted.WriteString(p.text)
+		pasted.WriteByte('\n')
+		if marker, err = s.typeText(p.text, marker); err != nil {
 			return err
 		}
 	}
 	time.Sleep(150 * time.Millisecond)
-	for try := 0; try < 4; try++ {
-		if _, err := io.WriteString(s.pty, "\r"); err != nil {
+	tries, start := sentTries(pasted.Len()), time.Now()
+	for try := 0; try < tries; try++ {
+		if _, err := io.WriteString(s.Term, "\r"); err != nil {
 			return err
 		}
 		by := time.After(sentWait)
@@ -1295,19 +1552,79 @@ func (s *shim) send(pieces []piece) error {
 			sent := s.rows > before
 			s.rowsMu.Unlock()
 			if sent {
-				return nil
+				return s.checkWhole(pasted.String(), images)
 			}
 			select {
 			case <-s.rowsCh:
 				continue
 			case <-by:
-			case <-s.exited:
-				return fmt.Errorf("Claude Code ended (%v): %s", s.exit, s.lastScreen())
+			case <-s.Exited():
+				return &messageUntaken{size: pasted.Len(), enters: try + 1, waited: time.Since(start), ended: true, exit: s.Exit()}
 			}
 			break
 		}
 	}
-	return fmt.Errorf("Claude Code did not take the message: %s", s.lastScreen())
+	return &messageUntaken{size: pasted.Len(), enters: tries, waited: time.Since(start), status: s.status()}
+}
+
+// sentTries is how many Enters send presses, sentWait apart, before a
+// message of n bytes is taken as not sent: 15 (45s) and one more for
+// every 24KB, a second for every 8KB. An Enter that lands while Claude
+// Code still takes a paste in is part of it, and a long one is taken in
+// slowly: four Enters, 12s whatever the size, ran out on a 256KB
+// whole-conversation paste Claude Code took in 26-30s on Windows, and on
+// a 7-line one on a slow ARM64 box (#6126). The reporter measured this
+// window let 256KB and 1MB pastes reach the transcript (7-104s); a short
+// turn still ends on its first row.
+func sentTries(n int) int {
+	return 15 + n/(24<<10)
+}
+
+// messageUntaken is a message Claude Code's prompt didn't send: no row of
+// it reached the transcript in the enters send pressed over waited, or
+// Claude Code ended (exit) while it was pasted or sent. The turn is asked
+// again as claude -p (Unpastable), which is sent it whole. It says what
+// happened, never what the screen shows: the prompt there holds the
+// message's own words, which reached the Routing page's error as the
+// end of a 502 (alien_jambob on X, a diff's lines).
+type messageUntaken struct {
+	size   int // the bytes pasted
+	image  bool
+	enters int
+	waited time.Duration
+	ended  bool
+	exit   error
+	status string // the screen's rows under the prompt (status)
+}
+
+func (e *messageUntaken) Error() string {
+	size := fmt.Sprintf("%d KB", (e.size+1023)/1024)
+	if e.ended {
+		what := "a " + size + " message"
+		if e.image {
+			what = "an image"
+		}
+		return fmt.Sprintf("Claude Code ended (%v) while %s was pasted into its prompt", e.exit, what)
+	}
+	why := fmt.Sprintf("Claude Code did not take the message: %s pasted, Enter pressed %d times over %s, and no row of it reached the transcript",
+		size, e.enters, e.waited.Round(time.Second))
+	if e.status != "" {
+		why += "; under the prompt: " + e.status
+	}
+	return why
+}
+
+// status is the rows the screen shows under the prompt's box (prompt),
+// their words one space apart: Claude Code's mode, effort and hints,
+// never the prompt's own words. "" with no box drawn.
+func (s *shim) status() string {
+	rows := strings.Split(s.Now(), "\n")
+	for i := len(rows) - 1; i >= 0; i-- {
+		if promptRule.MatchString(rows[i]) {
+			return strings.Join(strings.Fields(strings.Join(rows[i+1:], " ")), " ")
+		}
+	}
+	return ""
 }
 
 var imageShown = lazyre.New(`\[Image #(\d+)\]`)
@@ -1325,13 +1642,7 @@ var promptRule = lazyre.New(`^\s*─{20,}\s*$`)
 // wrap where the row ends, so a mark can start on one row and end on the
 // next.
 func (s *shim) prompt() string {
-	s.screenMu.Lock()
-	var t string
-	if s.grid != nil {
-		t = s.grid.text()
-	}
-	s.screenMu.Unlock()
-	rows := strings.Split(t, "\n")
+	rows := strings.Split(s.Now(), "\n")
 	end := -1
 	for i := len(rows) - 1; i >= 0; i-- {
 		if !promptRule.MatchString(rows[i]) {
@@ -1376,8 +1687,8 @@ func (s *shim) path(path string) string {
 // since the paste or ending the prompt as the screen shows it (prompt). It
 // returns the number shown.
 func (s *shim) pasteImage(path string, after int) (int, error) {
-	s.clearScreen()
-	if _, err := io.WriteString(s.pty, imagePaste(path, imagePad)); err != nil {
+	s.ClearScreen()
+	if _, err := io.WriteString(s.Term, imagePaste(path, imagePad)); err != nil {
 		return 0, err
 	}
 	by := time.After(pasteWait)
@@ -1386,12 +1697,12 @@ func (s *shim) pasteImage(path string, after int) (int, error) {
 			return n, nil
 		}
 		select {
-		case <-s.changed:
+		case <-s.Changed():
 		case <-time.After(100 * time.Millisecond):
 		case <-by:
-			return 0, &imageUnpasted{s.lastScreen()}
-		case <-s.exited:
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.exit, s.lastScreen())
+			return 0, &imageUnpasted{s.LastScreen()}
+		case <-s.Exited():
+			return 0, &messageUntaken{image: true, ended: true, exit: s.Exit()}
 		}
 	}
 }
@@ -1442,7 +1753,7 @@ func (e *imageUnpasted) Error() string {
 // past after: drawn since the paste, or ending the prompt as the screen
 // shows it (prompt). 0 while it shows none.
 func (s *shim) imageTaken(after int) int {
-	for _, m := range imageShown.FindAllStringSubmatch(s.plain(), -1) {
+	for _, m := range imageShown.FindAllStringSubmatch(s.Plain(), -1) {
 		if n, _ := strconv.Atoi(m[1]); n > after {
 			return n
 		}
@@ -1469,7 +1780,7 @@ var textShown = lazyre.New(`\[Pasted text #(\d+)`)
 // the end of the prompt as the screen shows it (prompt). It returns the
 // number shown, or after where the words show as themselves. Text ""
 // waits for nothing.
-func (s *shim) shown(text string, after int) (int, error) {
+func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if text == "" {
 		return after, nil
 	}
@@ -1480,18 +1791,18 @@ func (s *shim) shown(text string, after int) (int, error) {
 	if r := []rune(tail); len(r) > 16 {
 		tail = string(r[len(r)-16:])
 	}
-	shownBy := time.After(shownWait(len(text)))
+	shownBy := time.After(wait)
 	for {
 		if n, ok := s.textTaken(tail, after); ok {
 			return n, nil
 		}
 		select {
-		case <-s.changed:
+		case <-s.Changed():
 		case <-time.After(100 * time.Millisecond):
 		case <-shownBy:
 			return after, nil
-		case <-s.exited:
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.exit, s.lastScreen())
+		case <-s.Exited():
+			return 0, &messageUntaken{size: len(text), ended: true, exit: s.Exit()}
 		}
 	}
 }
@@ -1501,7 +1812,7 @@ func (s *shim) shown(text string, after int) (int, error) {
 // the paste or ending the prompt as the screen shows it (prompt). It is
 // the number shown, or after where the words show as themselves.
 func (s *shim) textTaken(tail string, after int) (int, bool) {
-	p := s.plain()
+	p := s.Plain()
 	for _, m := range textShown.FindAllStringSubmatch(p, -1) {
 		if n, _ := strconv.Atoi(m[1]); n > after {
 			return n, true
@@ -1534,11 +1845,20 @@ func (s *shim) transcript() string {
 // result (renderParts).
 const userMark = "[user message]\n"
 
+// sawRow counts a message's row. While one sent is checked (said isn't
+// nil), what comes after the row is held from here, on the transcript's
+// own reader: the reply is read right after its message's row, and held
+// only once send saw the count, a reply got out before its message was
+// checked whole (#6887).
 func (s *shim) sawRow() {
 	s.rowsMu.Lock()
 	s.rows++
 	s.busy = true
+	checking := s.said != nil
 	s.rowsMu.Unlock()
+	if checking {
+		s.hold()
+	}
 	select {
 	case s.rowsCh <- struct{}{}:
 	default:
@@ -1552,7 +1872,7 @@ func (s *shim) tail(from int64) {
 	for path == "" {
 		if path = s.transcript(); path == "" {
 			select {
-			case <-s.exited:
+			case <-s.Exited():
 				return
 			case <-time.After(100 * time.Millisecond):
 			}
@@ -1585,12 +1905,16 @@ func (s *shim) tail(from int64) {
 		}
 		t.quiet()
 		s.tap.read()
+		if s.tap == nil || !s.tap.on {
+			// a tapped reply's stream tells its usage
+			s.statusLine.read(s)
+		}
 		wait := 50 * time.Millisecond
 		if s.tap != nil && s.tap.going(false) {
 			wait = tapPoll
 		}
 		select {
-		case <-s.exited:
+		case <-s.Exited():
 			// what it wrote last
 			s.wslr.settle()
 			if line, _ := rd.ReadBytes('\n'); len(line) > 0 {

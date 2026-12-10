@@ -136,9 +136,7 @@ func Now() Status {
 		st.Done = st.Size
 	}
 	st.Reading = reading.Load()
-	idx.mu.Lock()
-	st.Failed = idx.failed
-	idx.mu.Unlock()
+	st.Failed = indexFailure()
 	if st.On && st.Installed {
 		if all, _, err := memory.All(); err == nil {
 			vs := vectors()
@@ -345,7 +343,23 @@ var reading atomic.Bool
 
 var idx struct {
 	mu     sync.Mutex // one read at a time
-	failed string
+	failed atomic.Pointer[string]
+}
+
+func indexFailure() string {
+	if s := idx.failed.Load(); s != nil {
+		return *s
+	}
+	return ""
+}
+
+func setIndexFailure(err error) {
+	if err == nil {
+		idx.failed.Store(nil)
+		return
+	}
+	s := err.Error()
+	idx.failed.Store(&s)
 }
 
 // pokes wakes Keep for a read now.
@@ -367,9 +381,7 @@ func Keep(ctx context.Context, tick time.Duration) {
 	for {
 		if On() && Installed() {
 			if _, err := Index(ctx); err != nil && ctx.Err() == nil {
-				idx.mu.Lock()
-				idx.failed = err.Error()
-				idx.mu.Unlock()
+				setIndexFailure(err)
 			}
 		}
 		select {
@@ -411,9 +423,11 @@ func Index(ctx context.Context) (int, error) {
 	}
 	if len(todo) == 0 {
 		if vs.prune(keep) {
-			return 0, vs.save()
+			if err := vs.save(); err != nil {
+				return 0, err
+			}
 		}
-		idx.failed = ""
+		setIndexFailure(nil)
 		return 0, nil
 	}
 	reading.Store(true)
@@ -439,7 +453,7 @@ func Index(ctx context.Context) (int, error) {
 	if err := vs.save(); err != nil {
 		return n, err
 	}
-	idx.failed = ""
+	setIndexFailure(nil)
 	return n, ctx.Err()
 }
 
@@ -492,4 +506,22 @@ func similar(text string, pool []*memory.Memory) map[string]float64 {
 // inline is how many memories not read yet a search reads itself.
 const inline = 16
 
-func init() { memory.Semantic = similar }
+// stored is memory.Vectors: the vector of each of ms already read, nil
+// for one not read yet, while switched on. It reads none itself: the
+// nightly tidy asks for a whole library, and Keep reads what is missing.
+func stored(ms []*memory.Memory) [][]float32 {
+	if len(ms) == 0 || !On() || !Installed() {
+		return nil
+	}
+	vs := vectors()
+	out := make([][]float32, len(ms))
+	for i, m := range ms {
+		out[i], _ = vs.get(key(m))
+	}
+	return out
+}
+
+func init() {
+	memory.Semantic = similar
+	memory.Vectors = stored
+}

@@ -2,8 +2,10 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -81,6 +83,76 @@ func TestSearchCLIYouWithoutKey(t *testing.T) {
 	}
 	if as := provider.SearchAPIs(); len(as) != 1 || !reflect.DeepEqual(as[0], provider.SearchAPI{Vendor: "you"}) {
 		t.Fatalf("%+v", as)
+	}
+}
+
+// Ollama is named by both help pages and the empty list, and add and rm
+// take it through the same path as magpie's other keyed search APIs.
+func TestSearchCLIOllama(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for name, text := range map[string]string{"search help": searchUsage, "root help": usage} {
+		if !strings.Contains(strings.ToLower(text), "ollama") {
+			t.Errorf("%s doesn't name Ollama", name)
+		}
+	}
+	out, err := stdoutOf(t, func() error { return searchCmd(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "ollama") {
+		t.Fatalf("the empty list doesn't name Ollama:\n%s", out)
+	}
+
+	if err := searchCmd([]string{"add", "ollama", "ollama-key"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.StoredSearchAPIs(); len(as) != 1 ||
+		!reflect.DeepEqual(as[0], provider.SearchAPI{Vendor: "ollama", Key: "ollama-key"}) {
+		t.Fatalf("after add %+v", as)
+	}
+	if err := searchCmd([]string{"rm", "ollama"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.StoredSearchAPIs(); len(as) != 0 {
+		t.Fatalf("after rm %+v", as)
+	}
+}
+
+// Context.dev (#9260) is named by both help pages and the empty list; add
+// with no key gives its keyless search, and a key given later is kept.
+func TestSearchCLIContextDev(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for name, text := range map[string]string{"search help": searchUsage, "root help": usage} {
+		if !strings.Contains(text, "Context.dev") {
+			t.Errorf("%s doesn't name Context.dev", name)
+		}
+	}
+	if !strings.Contains(searchUsage, "contextdev, searxng") {
+		t.Errorf("search help's apis don't list contextdev")
+	}
+	out, err := stdoutOf(t, func() error { return searchCmd(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "contextdev") {
+		t.Fatalf("the empty list doesn't name contextdev:\n%s", out)
+	}
+
+	if err := searchCmd([]string{"add", "contextdev"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.SearchAPIs(); len(as) != 1 || !reflect.DeepEqual(as[0], provider.SearchAPI{Vendor: "contextdev"}) {
+		t.Fatalf("after keyless add %+v", as)
+	}
+	if err := searchCmd([]string{"add", "contextdev", "ctxt_secret_k"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.SearchAPIs(); len(as) != 1 || as[0].Key != "ctxt_secret_k" {
+		t.Fatalf("after add with a key %+v", as)
 	}
 }
 
@@ -222,5 +294,74 @@ func TestSearchCLIMix(t *testing.T) {
 	}
 	if got := mixed(); len(got) != 0 {
 		t.Fatalf("after mix off %v", got)
+	}
+}
+
+// A plugin's search API is named by its plugin's short name or its own id
+// alone when that names one API (Kayphoon, #7632): magpie search add
+// agy-cli adds agy-cli:agy, and on, off, move, mix and rm take the same
+// word. A word two plugins' APIs share names neither, and says which; the
+// empty list names the plugins' APIs beside magpie's own.
+func TestSearchCLIPluginShortName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(settings.Dir(), name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const agy, mo, mo2 = "@magpie-community/opencode-agy-cli-auth@0.1.136", "@acme/opencode-mojeek-search@1.0.0", "@other/opencode-mojeek@1.0.0"
+	write("plugins.json", `{"plugins":[{"spec":"`+agy+`"},{"spec":"`+mo+`"},{"spec":"`+mo2+`"}]}`)
+	write("plugin-searches.json", `{"`+agy+`":[{"id":"agy","name":"Antigravity (agy)","auth":"agy-cli"}],`+
+		`"`+mo+`":[{"id":"mojeek","name":"Mojeek","keyOptional":true}],"`+mo2+`":[{"id":"mojeek","name":"Mojeek","keyOptional":true}]}`)
+
+	out, err := stdoutOf(t, func() error { return searchCmd(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "magpie search add <agy-cli:agy|mojeek-search:mojeek|mojeek:mojeek>") {
+		t.Fatalf("the empty list names no plugin's API:\n%s", out)
+	}
+	for _, w := range []string{"agy-cli", "AGY"} {
+		if err := searchCmd([]string{"add", w}); err != nil {
+			t.Fatalf("add %s: %v", w, err)
+		}
+	}
+	if err := searchCmd([]string{"add", "mojeek-search"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.StoredSearchAPIs(); len(as) != 2 || as[0].Vendor != "agy-cli:agy" || as[1].Vendor != "mojeek-search:mojeek" {
+		t.Fatalf("%+v", as)
+	}
+	err = searchCmd([]string{"add", "mojeek"})
+	if err == nil || !strings.Contains(err.Error(), "mojeek-search:mojeek, mojeek:mojeek") {
+		t.Fatalf("a word two APIs share: %v", err)
+	}
+	if err := searchCmd([]string{"off", "agy"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := searchCmd([]string{"move", "agy-cli", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.StoredSearchAPIs(); as[1].Vendor != "agy-cli:agy" || !as[1].Off {
+		t.Fatalf("off and move: %+v", as)
+	}
+	if err := searchCmd([]string{"mix", "agy,mojeek-search"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := searchCmd([]string{"rm", "agy"}); err != nil {
+		t.Fatal(err)
+	}
+	if as := provider.StoredSearchAPIs(); len(as) != 1 || as[0].Vendor != "mojeek-search:mojeek" {
+		t.Fatalf("after rm: %+v", as)
+	}
+	// an unknown word is still refused with every API named
+	if err := searchCmd([]string{"add", "google", "k"}); err == nil || !strings.Contains(err.Error(), "agy-cli:agy") {
+		t.Fatalf("unknown: %v", err)
 	}
 }

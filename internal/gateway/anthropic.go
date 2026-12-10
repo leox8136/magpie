@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,6 +108,9 @@ type aRequest struct {
 		DeferLoading bool            `json:"defer_loading,omitempty"`
 		// an advisor's (advisor_20260301): the model it runs on
 		Model string `json:"model,omitempty"`
+		// a web_search tool's domain restrictions
+		AllowedDomains []string `json:"allowed_domains,omitempty"`
+		BlockedDomains []string `json:"blocked_domains,omitempty"`
 	} `json:"tools,omitempty"`
 	ToolChoice *struct {
 		Type                   string `json:"type"`
@@ -155,10 +157,192 @@ func readAnthropic(body []byte, clientMarks, facts bool) (*Request, error) {
 // magpie runs (advisor_serve.go): its calls and results in the
 // conversation are read as the model's tool calls and their results, and
 // its instructions stay as Claude Code wrote them.
+// anthropicFactBlocks reads the part kinds and text of an Anthropic message
+// block array for readFacts without unquoting or copying inline image/video/
+// document base64 payloads or tool_result contents. Returns ok=false on any
+// unusual casing or type mismatch so the caller falls back to decodeJSON.
+func anthropicFactBlocks(arr []byte) ([]Part, bool) {
+	return anthropicFactBlocksInto(nil, arr)
+}
+
+func anthropicFactBlocksInto(out []Part, arr []byte) ([]Part, bool) {
+	base := len(out)
+	for ei := skipJSONSpace(arr, 1); ei < len(arr) && arr[ei] != ']'; {
+		es := ei
+		ei = skipJSONValue(arr, ei)
+		el := arr[es:ei]
+		if len(el) == 0 || bytes.Equal(el, []byte("null")) {
+			goto nextElem
+		}
+		if el[0] != '{' {
+			return out[:base], false
+		}
+		{
+			var typ, textRaw, sourceRaw []byte
+			for ki := skipJSONSpace(el, 1); ki < len(el) && el[ki] != '}'; {
+				ks := ki
+				ki = skipJSONString(el, ki)
+				k := el[ks:ki]
+				ki = skipJSONSpace(el, ki)
+				ki = skipJSONSpace(el, ki+1) // ':'
+				vs := ki
+				ki = skipJSONValue(el, ki)
+				v := el[vs:ki]
+				if len(v) == 0 {
+					return out[:base], false
+				}
+				switch {
+				case keyIs(k, "type"):
+					if v[0] != '"' && v[0] != 'n' {
+						return out[:base], false
+					}
+					if s, sok := stringBytes(v); sok {
+						typ = s
+					}
+				case keyIs(k, "text"):
+					if v[0] != '"' && v[0] != 'n' {
+						return out[:base], false
+					}
+					textRaw = v
+				case keyIs(k, "source"):
+					if v[0] != '{' && v[0] != 'n' {
+						return out[:base], false
+					}
+					sourceRaw = v
+				case keyIs(k, "id"), keyIs(k, "name"), keyIs(k, "tool_use_id"),
+					keyIs(k, "thinking"), keyIs(k, "signature"):
+					if v[0] != '"' && v[0] != 'n' {
+						return out[:base], false
+					}
+				case keyIs(k, "is_error"):
+					if v[0] != 't' && v[0] != 'f' && v[0] != 'n' {
+						return out[:base], false
+					}
+				case keyIs(k, "cache_control"):
+					if v[0] != '{' && v[0] != 'n' {
+						return out[:base], false
+					}
+				case keyIs(k, "input"), keyIs(k, "content"):
+				case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"),
+					isFoldOnlyKey(k, "source"), isFoldOnlyKey(k, "id"),
+					isFoldOnlyKey(k, "name"), isFoldOnlyKey(k, "tool_use_id"),
+					isFoldOnlyKey(k, "thinking"), isFoldOnlyKey(k, "signature"),
+					isFoldOnlyKey(k, "is_error"), isFoldOnlyKey(k, "cache_control"):
+					return out[:base], false
+				}
+				ki = skipJSONSpace(el, ki)
+				if ki >= len(el) || el[ki] != ',' {
+					break
+				}
+				ki = skipJSONSpace(el, ki+1)
+			}
+			var srcType, srcData, srcURL []byte
+			if len(sourceRaw) > 0 && sourceRaw[0] == '{' {
+				for si := skipJSONSpace(sourceRaw, 1); si < len(sourceRaw) && sourceRaw[si] != '}'; {
+					ss := si
+					si = skipJSONString(sourceRaw, si)
+					k := sourceRaw[ss:si]
+					si = skipJSONSpace(sourceRaw, si)
+					si = skipJSONSpace(sourceRaw, si+1) // ':'
+					vs := si
+					si = skipJSONValue(sourceRaw, si)
+					v := sourceRaw[vs:si]
+					if len(v) == 0 {
+						return out[:base], false
+					}
+					switch {
+					case keyIs(k, "type"):
+						if v[0] != '"' && v[0] != 'n' {
+							return out[:base], false
+						}
+						if s, sok := stringBytes(v); sok {
+							srcType = s
+						}
+					case keyIs(k, "media_type"):
+						if v[0] != '"' && v[0] != 'n' {
+							return out[:base], false
+						}
+					case keyIs(k, "data"):
+						if v[0] != '"' && v[0] != 'n' {
+							return out[:base], false
+						}
+						srcData = v
+					case keyIs(k, "url"):
+						if v[0] != '"' && v[0] != 'n' {
+							return out[:base], false
+						}
+						srcURL = v
+					case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "media_type"),
+						isFoldOnlyKey(k, "data"), isFoldOnlyKey(k, "url"):
+						return out[:base], false
+					}
+					si = skipJSONSpace(sourceRaw, si)
+					if si >= len(sourceRaw) || sourceRaw[si] != ',' {
+						break
+					}
+					si = skipJSONSpace(sourceRaw, si+1)
+				}
+			}
+			switch string(typ) {
+			case "text":
+				var t string
+				if len(textRaw) > 0 && textRaw[0] == '"' {
+					var sok bool
+					if t, sok = factStringView(textRaw); !sok {
+						return out[:base], false
+					}
+				}
+				out = append(out, Part{Kind: Text, Text: t, block: true})
+			case "image":
+				if len(sourceRaw) > 0 && sourceRaw[0] == '{' {
+					out = append(out, Part{Kind: Image, block: true})
+				}
+			case "video":
+				if len(sourceRaw) > 0 && sourceRaw[0] == '{' {
+					src := srcData
+					if !jsonStringNonEmpty(src) {
+						src = srcURL
+					}
+					if jsonDataNonEmpty(src) {
+						out = append(out, Part{Kind: File, block: true})
+					}
+				}
+			case "document":
+				if len(sourceRaw) > 0 && sourceRaw[0] == '{' {
+					switch {
+					case string(srcType) == "text":
+						var t string
+						if len(srcData) > 0 && srcData[0] == '"' {
+							var sok bool
+							if t, sok = factStringView(srcData); !sok {
+								return out[:base], false
+							}
+						}
+						out = append(out, Part{Kind: Text, Text: t, block: true})
+					case string(srcType) == "base64" && jsonStringNonEmpty(srcData):
+						out = append(out, Part{Kind: File, block: true})
+					case jsonStringNonEmpty(srcURL):
+						out = append(out, Part{Kind: File, block: true})
+					}
+				}
+			case "tool_result":
+				out = append(out, Part{Kind: ToolResult})
+			}
+		}
+	nextElem:
+		ei = skipJSONSpace(arr, ei)
+		if ei >= len(arr) || arr[ei] != ',' {
+			break
+		}
+		ei = skipJSONSpace(arr, ei+1)
+	}
+	return out, true
+}
+
 func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error) {
 	decode := decodeJSON
 	if facts {
-		decode = decodeJSONView
+		decode = decodeJSONFacts
 	}
 	var a aRequest
 	if err := decode(body, &a); err != nil {
@@ -170,7 +354,7 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 		r.systemRaw = []json.RawMessage{a.System}
 	}
 	if !facts {
-		r.askedTTL = askedCacheTTL(&a)
+		r.askedTTL, r.bareTTL = askedCacheTTL(&a)
 	}
 	if clientMarks {
 		var err error
@@ -189,14 +373,46 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 	if oc := a.OutputConfig; oc != nil && oc.Format != nil && oc.Format.Type == "json_schema" && len(oc.Format.Schema) > 0 {
 		r.Format = &Format{Type: "json_schema", Name: formatName, Schema: oc.Format.Schema}
 	}
+	r.Messages = make([]Message, 0, len(a.Messages))
+	var partArena []Part
+	if facts && len(a.Messages) > 0 {
+		partArena = make([]Part, 0, len(a.Messages))
+	}
+	// the cards magpie showed, sent back as the client's own calls
+	// (ownCardCall): nothing, as the cards are, with their results
+	var cardsGone map[string]bool
 	for mi, m := range a.Messages {
 		msg := Message{Role: m.Role}
+		cards := 0 // the blocks of such cards in this message
 		if facts && m.Role == "assistant" {
 			r.Messages = append(r.Messages, msg)
 			continue
 		}
 		var s string
-		if decodeJSON(m.Content, &s) == nil {
+		trimmed := trimJSON(m.Content)
+		if facts && len(trimmed) > 0 && trimmed[0] == '"' {
+			if sv, ok := factStringView(trimmed); ok {
+				if sv != "" {
+					start := len(partArena)
+					partArena = append(partArena, Part{Kind: Text, Text: sv})
+					msg.Parts = partArena[start:len(partArena):len(partArena)]
+				}
+				r.Messages = append(r.Messages, msg)
+				continue
+			}
+		}
+		if facts && !clientMarks && !advised && len(trimmed) > 0 && trimmed[0] == '[' && !bodyHas(trimmed, srvtoolPrefix) {
+			start := len(partArena)
+			if next, ok := anthropicFactBlocksInto(partArena, trimmed); ok {
+				partArena = next
+				if len(partArena) > start {
+					msg.Parts = partArena[start:len(partArena):len(partArena)]
+				}
+				r.Messages = append(r.Messages, msg)
+				continue
+			}
+		}
+		if (len(trimmed) == 0 || trimmed[0] != '[') && decodeJSON(m.Content, &s) == nil {
 			if s != "" {
 				msg.Parts = append(msg.Parts, Part{Kind: Text, Text: s})
 			}
@@ -240,8 +456,22 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 						msg.Parts = append(msg.Parts, Part{Kind: File, MediaType: b.Source.MediaType, URL: b.Source.URL, block: true})
 					}
 				case "tool_use":
+					if ownCardCall(b.Name, b.ID) {
+						if cardsGone == nil {
+							cardsGone = map[string]bool{}
+						}
+						cardsGone[b.ID] = true
+						cards++
+						break
+					}
 					msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: anthropicInID(b.ID), Name: b.Name, Args: b.Input, block: true})
 				case "tool_result":
+					// facts never read the assistant's calls: an id of
+					// magpie's is enough there
+					if cardsGone[b.ToolUseID] || facts && ownCardID(b.ToolUseID) {
+						cards++
+						break
+					}
 					if facts {
 						msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID)})
 						break
@@ -282,6 +512,11 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 				}
 			}
 		}
+		if cards > 0 && len(msg.Parts) == 0 {
+			// a message of the cards alone, as Kelivo puts their
+			// results, is no message at all
+			continue
+		}
 		if advised && msg.Role == "assistant" {
 			r.Messages = append(r.Messages, adviceApart(msg)...)
 			continue
@@ -294,12 +529,15 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 			// noted for those that can search by themselves
 			if strings.HasPrefix(t.Type, "web_search") {
 				r.WebSearch = true
+				if len(t.AllowedDomains) > 0 || len(t.BlockedDomains) > 0 {
+					r.WebSearchScoped = true
+				}
 			}
 			if strings.HasPrefix(t.Type, "advisor_") {
 				if advised {
 					// run by magpie: offered as a tool of the model's
 					// own when the reply is asked (advisor_serve.go)
-					r.Advisor = cmp.Or(r.Advisor, t.Model)
+					r.Advisor = cmp.Or(r.Advisor, advisorID(t.Model))
 					continue
 				}
 				// Claude Code's advisor: its instructions, which would
@@ -314,7 +552,7 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 			}
 			continue
 		}
-		if t.Name == "DeferredToolPlaceholder" {
+		if t.Name == placeholderTool {
 			// only keeps Anthropic's deferred loading on; never to be called
 			continue
 		}
@@ -375,23 +613,74 @@ func turnEffort(body []byte) string {
 // mention it. That is what Anthropic's API assumes, but DeepSeek and other
 // vendors' Anthropic endpoints think by default, so Claude Code's requests
 // for a session title, sent without thinking, spent their tokens thinking.
+const thinkingOffSuffix = `"thinking":{"type":"disabled"}}`
+
 func thinkingOffUnlessAsked(body []byte) []byte {
-	var v struct {
-		Thinking json.RawMessage `json:"thinking"`
+	out, _ := thinkingOffWithLong(body, false)
+	return out
+}
+
+func thinkingOffUnlessAskedHeld(body []byte) ([]byte, func()) {
+	out, pre := thinkingOffWithLong(body, true)
+	if pre == nil {
+		return out, nil
 	}
-	if decodeJSON(body, &v) != nil || v.Thinking != nil {
-		return body
+	return out, holdBodyScoped(out, pre)
+}
+
+func thinkingOffWithLong(body []byte, keepLong bool) ([]byte, *heldLong) {
+	var oldMembers []memberSpan
+	if len(body) >= validMemoMin {
+		valid, members := longBody(body)
+		if !valid || members == nil {
+			return body, nil
+		}
+		oldMembers = members
+		lead := skipJSONSpace(body, 0)
+		raw := body[lead:]
+		for _, m := range members {
+			if keyIs(raw[m.k0:m.k1], "thinking") {
+				return body, nil
+			}
+		}
+	} else {
+		_, found, ok := topMember(body, "thinking")
+		if !ok || found {
+			return body, nil
+		}
 	}
 	// added at the end, the rest left byte for byte as the agent sent it
 	b := bytes.TrimRight(body, " \t\r\n")
 	if len(b) < 2 || b[len(b)-1] != '}' {
-		return withFields(body, map[string]any{"thinking": map[string]any{"type": "disabled"}})
+		return withFields(body, map[string]any{"thinking": map[string]any{"type": "disabled"}}), nil
 	}
-	out := append([]byte{}, b[:len(b)-1]...)
-	if len(bytes.TrimSpace(out)) > 1 {
+	needComma := len(oldMembers) > 0
+	if oldMembers == nil {
+		needComma = len(bytes.TrimSpace(b[:len(b)-1])) > 1
+	}
+	extra := len(thinkingOffSuffix)
+	if needComma {
+		extra++
+	}
+	out := make([]byte, 0, len(b)-1+extra)
+	out = append(out, b[:len(b)-1]...)
+	if needComma {
 		out = append(out, ',')
 	}
-	return append(out, `"thinking":{"type":"disabled"}}`...)
+	kStart := len(out)
+	out = append(out, thinkingOffSuffix...)
+	if keepLong && oldMembers != nil {
+		lead := skipJSONSpace(out, 0)
+		ks := kStart - lead
+		ke := ks + len(`"thinking"`)
+		vs := ke + 1 // ':'
+		ve := len(out) - 1 - lead
+		members := make([]memberSpan, len(oldMembers)+1)
+		copy(members, oldMembers)
+		members[len(oldMembers)] = memberSpan{k0: ks, k1: ke, v0: vs, v1: ve}
+		return out, &heldLong{n: len(out), valid: true, members: members}
+	}
+	return out, nil
 }
 
 // anthropicReplaysThinking is whether model, served by host's Messages
@@ -603,8 +892,18 @@ func claudeVersionOf(model string) (major, minor int, ok bool) {
 // asked for unless the request names its own display. A provider that
 // refuses display has it taken out after (withoutRefusedShapes).
 func adaptiveThinking(body []byte) []byte {
-	th := gjson.GetBytes(body, "thinking")
-	if th.Get("type").String() != "enabled" || !adaptiveOnly(gjson.GetBytes(body, "model").String()) {
+	if !adaptiveOnly(topGet(body, "model").String()) {
+		return body
+	}
+	return asAdaptive(body)
+}
+
+// asAdaptive is body's thinking "enabled" made adaptive as adaptiveThinking
+// makes it, whatever the model's name: for a model its upstream said takes
+// thinking adaptively alone (adaptiveNeededRefusal).
+func asAdaptive(body []byte) []byte {
+	th := topGet(body, "thinking")
+	if th.Get("type").String() != "enabled" {
 		return body
 	}
 	thinking := map[string]any{"type": "adaptive", "display": "summarized"}
@@ -616,12 +915,12 @@ func adaptiveThinking(body []byte) []byte {
 	// made of the budget would be read first by the next magpie, and by
 	// parseAnthropicRequest, over it (a High asked as 31999 went on as max;
 	// DIYgod on X)
-	if gjson.GetBytes(body, "output_config.effort").String() == "" && turnEffort(body) == "" {
+	if topGet(body, "output_config").Get("effort").String() == "" && turnEffort(body) == "" {
 		if e := effortOfBudget(int(th.Get("budget_tokens").Int())); e != "" {
 			if e == "xhigh" {
 				e = "max" // a budget can't tell xhigh from max (budgetOf), and 4.6 has no xhigh
 			}
-			oc, _ := gjson.GetBytes(body, "output_config").Value().(map[string]any)
+			oc, _ := topGet(body, "output_config").Value().(map[string]any)
 			if oc == nil {
 				oc = map[string]any{}
 			}
@@ -707,11 +1006,11 @@ func thinkingOffOf(model string) thinkingOff {
 // body names none, the request path's. Any other request, other vendors'
 // models' and older Claudes' included, goes byte for byte as it came.
 func thinkingOffAsTaken(body []byte, path string) []byte {
-	t := gjson.GetBytes(body, "thinking.type").String()
+	t := topGet(body, "thinking").Get("type").String()
 	if t != "disabled" && t != "between_tools" {
 		return body
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := topGet(body, "model").String()
 	if model == "" {
 		model = path
 	}
@@ -735,7 +1034,7 @@ func thinkingOffAsTaken(body []byte, path string) []byte {
 			effortTo = "high"
 		}
 	case offBetweenTools:
-		if th := gjson.GetBytes(body, "thinking"); t == "between_tools" && len(th.Map()) == 1 && !aboveHigh {
+		if th := topGet(body, "thinking"); t == "between_tools" && len(th.Map()) == 1 && !aboveHigh {
 			return body
 		}
 		// between_tools takes no other field (display, budget_tokens)
@@ -760,7 +1059,7 @@ func thinkingOffAsTaken(body []byte, path string) []byte {
 		q["thinking"] = thinking
 	} else {
 		delete(q, "thinking")
-		if n := gjson.GetBytes(body, "max_tokens").Int(); n > 0 && n < classifierRoom {
+		if n := topGet(body, "max_tokens").Int(); n > 0 && n < classifierRoom {
 			q["max_tokens"] = n + classifierRoom
 		}
 	}
@@ -796,12 +1095,12 @@ var thinkingOffRefused = lazyre.New(`(?i)thinking\.type\.disabled\W+is not suppo
 // withBetweenTools is body with its thinking turned off as Sonnet 5.5
 // asks it, at effort high at most; false when body doesn't turn it off.
 func withBetweenTools(body []byte) ([]byte, bool) {
-	if gjson.GetBytes(body, "thinking.type").String() != "disabled" {
+	if topGet(body, "thinking").Get("type").String() != "disabled" {
 		return nil, false
 	}
 	fields := map[string]any{"thinking": map[string]any{"type": "between_tools"}}
 	if e := outputConfigEffort(body); e == "xhigh" || e == "max" {
-		oc, _ := gjson.GetBytes(body, "output_config").Value().(map[string]any)
+		oc, _ := topGet(body, "output_config").Value().(map[string]any)
 		if oc == nil {
 			oc = map[string]any{}
 		}
@@ -849,7 +1148,7 @@ func samplingAsTaken(body []byte, path string) []byte {
 	if !hasSampling(body) {
 		return body
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := topGet(body, "model").String()
 	if model == "" {
 		model = path
 	}
@@ -860,14 +1159,15 @@ func samplingAsTaken(body []byte, path string) []byte {
 }
 
 func hasSampling(body []byte) bool {
-	r := gjson.GetManyBytes(body, "temperature", "top_p", "top_k")
-	return r[0].Exists() || r[1].Exists() || r[2].Exists()
+	return topGet(body, "temperature").Exists() || topGet(body, "top_p").Exists() || topGet(body, "top_k").Exists()
 }
 
 // samplingDeprecated is a Claude refusing a sampling parameter, as Haiku
 // 5.5 does: "`temperature` is deprecated for this model." (and `top_p`,
-// `top_k`).
-var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) for this model")
+// `top_k`), or an upstream in OpenAI's words, as Copilot answers its Auto
+// pick: "Unsupported parameter: 'temperature' is not supported with this
+// model." (plugins#2053).
+var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) (?:for|with) this model")
 
 // withoutSampling is body without temperature, top_p and top_k; false
 // when it has none of them.
@@ -936,6 +1236,26 @@ func outputEffortAt(host, model string) bool {
 // can't say max (pi-ai clamps it to high's) asks them so. MiniMax's
 // M3.1-Flash isn't, until it is tried (#3496).
 func AdaptiveWithEffort(model string) bool { return glmOutputEffort.MatchString(model) }
+
+// AsksAdaptively is a model an agent on pi-ai (dsh's and Pi's) asks on
+// Anthropic's Messages API with compat.forceAdaptiveThinking: thinking
+// adaptive, its level in output_config.effort. Without the switch pi-ai
+// sends a budget, and its budget path clamps xhigh and max to high's 16384
+// (clampReasoning). It is one of:
+//   - a Claude that thinks only adaptively (AdaptiveThinking), which turns
+//     a budget away;
+//   - Z.ai's GLM-5.2 and GLM-5.3 (AdaptiveWithEffort), whose Max reached
+//     them as high (01huadalang on Discord, 10-24);
+//   - a Gemini 3 or later (geminiGeneration), which is asked a level, never
+//     a budget: geminiLevelBody turns a budget sent to a relay into this
+//     same shape, and agy-cli's plugin reads output_config.effort first. Its
+//     xhigh reached agy-cli/gemini-4-hydrogen as high (#6778).
+//
+// pi-ai still sends thinking disabled for reasoning off with the switch on,
+// so a model that can stop thinking still does.
+func AsksAdaptively(model string) bool {
+	return adaptiveOnly(model) || AdaptiveWithEffort(model) || geminiGeneration(strings.ToLower(model)) >= 3
+}
 
 // glmOutputEffort is effortInOutputConfig's Z.ai half.
 var glmOutputEffort = lazyre.New(`(?i)glm-5\.[23](?:$|[-.:/\[])`)
@@ -1026,6 +1346,15 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 				if isVideo(p) && !r.videoOff {
 					b := videoBlock(p)
 					b.CacheControl = partMark(p.cache)
+					rest = append(rest, b)
+					break
+				}
+				if isAudio(p) && p.Data != "" && r.audioOn && m.Role == "user" {
+					// the video block's shape under its own type, the
+					// user's and inline: agy-cli's plugin takes no sound
+					// by its address, nor one in the model's turn
+					b := imageBlock(p)
+					b.Type, b.CacheControl = "audio", partMark(p.cache)
 					rest = append(rest, b)
 					break
 				}
@@ -1289,6 +1618,9 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 					open[b.ID] = true
 				}
 			}
+			// words written after a call go before it (callsLast): a
+			// Responses turn's message item after its function_call
+			m.Content = blocksCallsLast(m.Content)
 			out = append(out, m)
 			continue
 		}
@@ -1322,6 +1654,36 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 	return out
 }
 
+// blocksCallsLast is callsLast for a built message's blocks: the ones
+// after its first call that are neither a call nor thinking go before
+// that call, an empty text block left out; blocks with none such come
+// back as they are.
+func blocksCallsLast(blocks []aBlock) []aBlock {
+	var head, calls []aBlock
+	called, moved := false, false
+	for _, b := range blocks {
+		switch {
+		case b.Type == "tool_use":
+			called = true
+			calls = append(calls, b)
+		case !called:
+			head = append(head, b)
+		case b.Type == "thinking" || b.Type == "redacted_thinking":
+			calls = append(calls, b)
+		default:
+			moved = true
+			if b.Type == "text" && strings.TrimSpace(b.Text) == "" {
+				continue
+			}
+			head = append(head, b)
+		}
+	}
+	if !moved {
+		return blocks
+	}
+	return append(head, calls...)
+}
+
 // resultSaid is what a tool_result that answers no call keeps: its text as
 // a text block, its images beside it as they came.
 func resultSaid(b aBlock) []aBlock {
@@ -1339,27 +1701,29 @@ func resultSaid(b aBlock) []aBlock {
 	return []aBlock{{Type: "text", Text: "Tool result received."}}
 }
 
-// anthropicDecoder leaves out the blocks of Anthropic's own server tools —
-// a web search it ran — whose input is no call of the client's. A
-// tool_use block whose start carries its whole input, as a relay in front
-// of another vendor's model may send it with no input_json_delta after
+// anthropicDecoder keeps Anthropic's own web searches as search events,
+// never calls of the client's. A tool_use block whose start carries its
+// whole input, as a relay in front of another vendor's model may send it
+// with no input_json_delta after
 // (蓝猫 on Discord), keeps that input; Anthropic's own start has an empty
 // one, its deltas after.
 type anthropicDecoder struct {
 	server map[int]bool
-	whole  map[int]bool // the tool_use blocks whose start carried their input
+	whole  map[int]bool // the blocks whose start carried their input
+	// Inputs are accumulated by block index, then matched to results by
+	// the server tool's id, which may arrive after another search's call
+	searchInputs map[int]*strings.Builder
+	searches     map[string]*strings.Builder
 }
 
 func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 	var ev struct {
 		Type         string `json:"type"`
 		Index        int    `json:"index"`
-		ContentBlock struct {
-			Type  string          `json:"type"`
-			Input json.RawMessage `json:"input"`
-		} `json:"content_block"`
-		Delta struct {
-			Type string `json:"type"`
+		ContentBlock aBlock `json:"content_block"`
+		Delta        struct {
+			Type        string `json:"type"`
+			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
 	if decodeJSON([]byte(data), &ev) == nil {
@@ -1367,6 +1731,65 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 		case "content_block_start":
 			d.server[ev.Index] = ev.ContentBlock.Type == "server_tool_use"
 			d.whole[ev.Index] = false
+			delete(d.searchInputs, ev.Index)
+			if b := ev.ContentBlock; b.Type == "server_tool_use" && (b.Name == "web_search" || b.Name == "deepseek_web_search") && b.ID != "" {
+				track := true
+				if b.Name == "deepseek_web_search" && fullInput(b.Input) {
+					if act := gjson.GetBytes(b.Input, "action").String(); act != "" && act != "search" {
+						track = false
+					}
+				}
+				if track {
+					if d.searches == nil {
+						d.searchInputs = map[int]*strings.Builder{}
+						d.searches = map[string]*strings.Builder{}
+					}
+					input := &strings.Builder{}
+					if fullInput(b.Input) {
+						input.Write(b.Input)
+						d.whole[ev.Index] = true
+					}
+					d.searchInputs[ev.Index], d.searches[b.ID] = input, input
+				}
+			}
+			if b := ev.ContentBlock; b.Type == "web_fetch_tool_result" {
+				delete(d.searches, b.ToolUseID)
+				return nil
+			}
+			if b := ev.ContentBlock; b.Type == "web_search_tool_result" {
+				input := d.searches[b.ToolUseID]
+				delete(d.searches, b.ToolUseID)
+				if input == nil {
+					return nil
+				}
+				var query struct {
+					Action  string   `json:"action"`
+					Query   string   `json:"query"`
+					Queries []string `json:"queries"`
+				}
+				var results []struct {
+					Type string `json:"type"`
+					Hit
+				}
+				if decodeJSON([]byte(input.String()), &query) != nil || decodeJSON(b.Content, &results) != nil || results == nil {
+					return nil // an error result is no completed search
+				}
+				if query.Action != "" && query.Action != "search" {
+					return nil
+				}
+				q := query.Query
+				if q == "" && len(query.Queries) > 0 {
+					q = strings.Join(query.Queries, "; ")
+				}
+				hits := make([]Hit, 0, len(results))
+				for _, r := range results {
+					if r.Type == "web_search_result" && r.URL != "" {
+						hits = append(hits, r.Hit)
+					}
+				}
+				emit(Event{Kind: KSearch, Text: q, Hits: hits})
+				return nil
+			}
 			if ev.ContentBlock.Type == "tool_use" && fullInput(ev.ContentBlock.Input) {
 				if err := decodeAnthropic(data, emit); err != nil {
 					return err
@@ -1377,6 +1800,12 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 			}
 		case "content_block_delta", "content_block_stop":
 			if d.server[ev.Index] {
+				if input := d.searchInputs[ev.Index]; input != nil && !d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
+					input.WriteString(ev.Delta.PartialJSON)
+				}
+				if ev.Type == "content_block_stop" {
+					delete(d.searchInputs, ev.Index)
+				}
 				return nil
 			}
 			if d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
@@ -1414,13 +1843,14 @@ func decodeAnthropic(data string, emit func(Event)) error {
 			Signature string `json:"signature"`
 		} `json:"content_block"`
 		Delta struct {
-			Type            string `json:"type"`
-			Text            string `json:"text"`
-			PartialJSON     string `json:"partial_json"`
-			Thinking        string `json:"thinking"`
-			EstimatedTokens *int   `json:"estimated_tokens"`
-			Signature       string `json:"signature"`
-			StopReason      string `json:"stop_reason"`
+			Type            string  `json:"type"`
+			Text            string  `json:"text"`
+			PartialJSON     string  `json:"partial_json"`
+			Thinking        string  `json:"thinking"`
+			EstimatedTokens *int    `json:"estimated_tokens"`
+			Signature       string  `json:"signature"`
+			StopReason      string  `json:"stop_reason"`
+			StopSequence    *string `json:"stop_sequence"`
 			// auto mode's review of the reply's calls (automode.go)
 			SafeguardResults json.RawMessage `json:"safeguard_results"`
 			StopDetails      json.RawMessage `json:"stop_details"`
@@ -1482,7 +1912,7 @@ func decodeAnthropic(data string, emit func(Event)) error {
 		}
 	case "message_delta":
 		if ev.Delta.StopReason != "" {
-			emit(Event{Kind: KStop, Stop: stopFromAnthropic(ev.Delta.StopReason)})
+			emit(Event{Kind: KStop, Stop: stopFromAnthropic(ev.Delta.StopReason), AnthropicStop: ev.Delta.StopReason, StopSequence: ev.Delta.StopSequence})
 		}
 		var review json.RawMessage
 		if r := ev.Delta.SafeguardResults; len(r) > 0 && string(r) != "null" {
@@ -1491,7 +1921,13 @@ func decodeAnthropic(data string, emit func(Event)) error {
 		emit(Event{Kind: KUsage, Usage: ev.Usage.usage(), SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
 	case "error":
 		code, status, said := filterRefused(data)
-		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said})
+		if status == 0 {
+			// its type and words, not its message alone: an
+			// overloaded_error said in other words failed as a 502 (#9421)
+			status = eventStatus(data)
+		}
+		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
 	}
 	return nil
 }
@@ -1517,6 +1953,91 @@ type aUsage struct {
 	// reads from Claude Code. A vendor that leaves it out is told by its
 	// stream (hidesReasoning, #4545)
 	OutputTokensDetails *aOutputDetails `json:"output_tokens_details,omitempty"`
+	// ServerToolUse says how many web searches the reply ran with its
+	// provider's own tool, as Anthropic tells them (#5448, #9584); none
+	// run, no field
+	ServerToolUse *aServerToolUse `json:"server_tool_use,omitempty"`
+	// Iterations lists the reply's sampling steps when a server-side tool
+	// ran one of its own: Anthropic's advisor tool. The counts above are
+	// the executor's alone; an advisor_message entry is the advisor
+	// model's call, billed at its rates and in no total above (#6977).
+	// It is read, never told: anthropic() leaves it out.
+	Iterations []aIteration `json:"iterations,omitempty"`
+	// Quota: as cUsage's. It is read, never told: anthropic() leaves it
+	// out.
+	Quota json.RawMessage `json:"quota,omitempty"`
+	// Estimated: how much of the counts above a plugin told the client
+	// without its vendor counting them for this reply, as cUsage's
+	// MagpieEstimated, the cache too: the agy-cli plugin's tool drained
+	// from a generation that already ran is told that generation's
+	// window as read, which Claude Code reads as how full its context
+	// is, while no model call ran for it (plugins#1917, #8773). Told,
+	// never booked (Usage.real). It is read, never told: anthropic()
+	// leaves it out.
+	Estimated *aCounts `json:"magpie_estimated,omitempty"`
+	// Deferred: what a plugin or multi-call turn counted of earlier
+	// upstream calls the counts above leave out, as cUsage's
+	// MagpieDeferred: agy-cli's reply that spans two native calls tells
+	// the latest call's prompt, the context's size, and the earlier
+	// call's comes here. Booked in Usage.billed and told apart as
+	// usage.magpie_deferred (billable, never context; #9584).
+	Deferred *aCounts `json:"magpie_deferred,omitempty"`
+	// MagpieSearches: as cUsage's, read into Usage.searches and told as
+	// server_tool_use.web_search_requests; anthropic() leaves this field 0.
+	MagpieSearches int `json:"magpie_searches,omitempty"`
+}
+
+// aCounts is a plugin's private count of a reply's tokens, in Anthropic's
+// names (aUsage's Estimated and Deferred).
+type aCounts struct {
+	InputTokens              int             `json:"input_tokens"`
+	OutputTokens             int             `json:"output_tokens"`
+	CacheReadInputTokens     int             `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int             `json:"cache_creation_input_tokens"`
+	CacheCreation            *aCacheCreation `json:"cache_creation,omitempty"`
+}
+
+// usage is c as magpie counts, nil when it counts nothing.
+func (c *aCounts) usage() *Usage {
+	if c == nil {
+		return nil
+	}
+	u := Usage{Input: max(c.InputTokens, 0), Output: max(c.OutputTokens, 0),
+		CacheRead: max(c.CacheReadInputTokens, 0), CacheWrite: max(c.CacheCreationInputTokens, 0)}
+	if cc := c.CacheCreation; cc != nil {
+		m5, h := max(cc.Ephemeral5m, 0), max(cc.Ephemeral1h, 0)
+		u.CacheWrite = max(u.CacheWrite, m5+h)
+		u.CacheWrite1h = min(h, u.CacheWrite)
+	}
+	if u == (Usage{}) {
+		return nil
+	}
+	return &u
+}
+
+func (u *Usage) aCounts() *aCounts {
+	if u == nil || u.Input+u.Output+u.CacheRead+u.CacheWrite == 0 {
+		return nil
+	}
+	out := &aCounts{InputTokens: u.Input, OutputTokens: u.Output,
+		CacheReadInputTokens: u.CacheRead, CacheCreationInputTokens: u.CacheWrite}
+	if h := min(u.CacheWrite1h, u.CacheWrite); h > 0 {
+		out.CacheCreation = &aCacheCreation{Ephemeral5m: u.CacheWrite - h, Ephemeral1h: h}
+	}
+	return out
+}
+
+// aIteration is one entry of usage.iterations: "message" for the
+// executor's own sampling, "advisor_message" for an advisor call, with
+// the model that ran it.
+type aIteration struct {
+	Type                     string          `json:"type"`
+	Model                    string          `json:"model,omitempty"`
+	InputTokens              int             `json:"input_tokens"`
+	OutputTokens             int             `json:"output_tokens"`
+	CacheReadInputTokens     int             `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int             `json:"cache_creation_input_tokens"`
+	CacheCreation            *aCacheCreation `json:"cache_creation,omitempty"`
 }
 
 type aCacheCreation struct {
@@ -1528,8 +2049,13 @@ type aOutputDetails struct {
 	ThinkingTokens int `json:"thinking_tokens"`
 }
 
+type aServerToolUse struct {
+	WebSearchRequests int `json:"web_search_requests"`
+}
+
 func (u aUsage) usage() Usage {
-	out := Usage{Input: u.InputTokens, Output: u.OutputTokens, CacheRead: u.CacheReadInputTokens, CacheWrite: u.CacheCreationInputTokens, cacheUnknown: u.CacheUnknown}
+	out := Usage{Input: u.InputTokens, Output: u.OutputTokens, CacheRead: u.CacheReadInputTokens, CacheWrite: u.CacheCreationInputTokens, cacheUnknown: u.CacheUnknown,
+		Counted: quotaModel(u.Quota)}
 	if c := u.CacheCreation; c != nil {
 		out.cacheCreationReported = true
 		out.cacheCreationHasCounts = c.Ephemeral5m+c.Ephemeral1h > 0
@@ -1538,6 +2064,29 @@ func (u aUsage) usage() Usage {
 	}
 	if d := u.OutputTokensDetails; d != nil {
 		out.Reasoning = d.ThinkingTokens
+	}
+	if u.ServerToolUse != nil && u.ServerToolUse.WebSearchRequests > 0 {
+		out.searches = u.ServerToolUse.WebSearchRequests
+	}
+	if u.MagpieSearches > out.searches {
+		out.searches = u.MagpieSearches
+	}
+	out.Estimated, out.Deferred = u.Estimated.usage(), u.Deferred.usage()
+	// the list is cumulative, so one with no advisor call in it says
+	// nothing that replaces an earlier one's
+	if len(u.Iterations) > 0 {
+		a := &advisedUse{}
+		for _, it := range u.Iterations {
+			if it.Type != "advisor_message" {
+				continue
+			}
+			use := aUsage{InputTokens: it.InputTokens, OutputTokens: it.OutputTokens, CacheReadInputTokens: it.CacheReadInputTokens,
+				CacheCreationInputTokens: it.CacheCreationInputTokens, CacheCreation: it.CacheCreation}.usage()
+			a.calls = append(a.calls, advisorCall{served: it.Model, use: use})
+		}
+		if len(a.calls) > 0 {
+			out.advised = a
+		}
 	}
 	return out
 }
@@ -1554,6 +2103,10 @@ func (u Usage) anthropic() aUsage {
 	if u.Reasoning > 0 {
 		out.OutputTokensDetails = &aOutputDetails{ThinkingTokens: u.Reasoning}
 	}
+	if u.searches > 0 {
+		out.ServerToolUse = &aServerToolUse{WebSearchRequests: u.searches}
+	}
+	out.Deferred = u.Deferred.aCounts()
 	return out
 }
 
@@ -1570,7 +2123,7 @@ func stopFromAnthropic(s string) string {
 		return "tool"
 	case "length":
 		return "length"
-	case "refusal", "content_filter":
+	case "refusal", "content_filter", "content-filter":
 		return "filter"
 	}
 	return "stop"
@@ -1586,6 +2139,25 @@ func stopToAnthropic(s string) string {
 		return "refusal"
 	}
 	return "end_turn"
+}
+
+// anthropicStop is the reply's Messages stop_reason and stop_sequence: a
+// Messages reason the shared Stop vocabulary folds (stop_sequence,
+// pause_turn, model_context_window_exceeded) comes back as it was, unless
+// a later event or a tool call read from the text changed the ending.
+// Other APIs' finish reasons get the usual Messages mapping.
+func (res Result) anthropicStop() (string, *string) {
+	stop := stopToAnthropic(res.Stop)
+	switch res.AnthropicStop {
+	case "stop_sequence", "pause_turn", "model_context_window_exceeded":
+		if stopFromAnthropic(res.AnthropicStop) == res.Stop {
+			stop = res.AnthropicStop
+		}
+	}
+	if stop == "stop_sequence" {
+		return stop, res.StopSequence
+	}
+	return stop, nil
 }
 
 // anthropicEncoder writes events as an Anthropic event stream.
@@ -1607,6 +2179,9 @@ type anthropicEncoder struct {
 	// the open text block is such a line's
 	cite  citer
 	cited bool
+	// req is the client's request, whose estimated prompt message_start
+	// tells when the upstream counted none by then (startUsage)
+	req *Request
 }
 
 // anthropicID is a reply's id as Anthropic's API gives one, msg_…: an
@@ -1690,7 +2265,7 @@ func (e *anthropicEncoder) start(ev Event) {
 	}
 	e.w.event("message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": id, "type": "message", "role": "assistant", "model": model, "content": []any{},
-		"stop_reason": nil, "stop_sequence": nil, "usage": ev.Usage.anthropic()}})
+		"stop_reason": nil, "stop_sequence": nil, "usage": startUsage(ev.Usage, e.req)}})
 }
 
 func (e *anthropicEncoder) close() {
@@ -1848,6 +2423,20 @@ func (e *anthropicEncoder) event(ev Event) {
 		e.cite.hits = append(e.cite.hits, ev.Hits...)
 		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
 		e.index++
+	case KFetch:
+		// as Anthropic's own web_fetch tells it: its call with the URL,
+		// then the page read (search_fetch_card.go)
+		e.close()
+		id := fetchCardID()
+		e.w.event("content_block_start", map[string]any{"type": "content_block_start", "index": e.index,
+			"content_block": fetchCallBlock(id, ev.Text, false)})
+		e.delta(map[string]any{"type": "input_json_delta", "partial_json": ev.Text})
+		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
+		e.index++
+		e.w.event("content_block_start", map[string]any{"type": "content_block_start", "index": e.index,
+			"content_block": fetchResultBlock(id, ev.Hits, ev.Code)})
+		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
+		e.index++
 	case KAdvice:
 		// as Anthropic's own advisor tells it: its call, then its result
 		e.close()
@@ -1862,16 +2451,16 @@ func (e *anthropicEncoder) event(ev Event) {
 		e.index++
 	case KError:
 		e.close()
-		typ := "api_error"
-		if ev.Status == http.StatusRequestEntityTooLarge && ev.Code != "context_length_exceeded" {
-			// the same type a 413 JSON body carries (writeErrorSaid)
-			typ = "request_too_large"
-		}
-		failed := map[string]any{"type": typ, "message": ev.Text}
-		if ev.Code != "" {
-			failed["code"] = ev.Code // preserve the upstream error type, including refusals
+		failed := map[string]any{"type": streamErrorType(ev), "message": ev.Text}
+		if code := cmp.Or(ev.Code, ev.VendorCode); code != "" {
+			// preserve the upstream error type, including refusals, and
+			// the vendor's own code for any other: insufficient_quota is
+			// an account out of credit, where its type alone said a rate
+			// limit (#9421)
+			failed["code"] = code
 		}
 		saidError(failed, ev.Said)
+		resetsSaid(failed, ev.Resets)
 		e.w.event("error", map[string]any{"type": "error", "error": failed})
 	}
 	e.col.add(ev)
@@ -1899,7 +2488,8 @@ func (e *anthropicEncoder) finish() {
 	e.cite.flush(e.sayCited)
 	e.close()
 	res := e.col.finish()
-	delta := map[string]any{"stop_reason": stopToAnthropic(res.Stop), "stop_sequence": nil}
+	stop, sequence := res.anthropicStop()
+	delta := map[string]any{"stop_reason": stop, "stop_sequence": sequence}
 	if len(res.SafeguardResults) > 0 {
 		delta["safeguard_results"] = res.SafeguardResults
 	}
@@ -1948,6 +2538,9 @@ func renderAnthropic(res Result, model string) []byte {
 				map[string]any{"type": "server_tool_use", "id": id, "name": "web_search", "input": map[string]any{"query": p.Text}},
 				searchResultBlock(id, p.Hits))
 			cite.hits = append(cite.hits, p.Hits...)
+		case Fetch:
+			id := fetchCardID()
+			content = append(content, fetchCallBlock(id, p.Text, true), fetchResultBlock(id, p.Hits, p.Name))
 		case Advice:
 			content = append(content,
 				map[string]any{"type": "server_tool_use", "id": p.ID, "name": advisorTool, "input": map[string]any{}},
@@ -1958,8 +2551,9 @@ func renderAnthropic(res Result, model string) []byte {
 	if res.Model != "" {
 		model = res.Model
 	}
+	stop, sequence := res.anthropicStop()
 	reply := map[string]any{"id": id, "type": "message", "role": "assistant", "model": model,
-		"content": content, "stop_reason": stopToAnthropic(res.Stop), "stop_sequence": nil, "usage": res.Usage.anthropic()}
+		"content": content, "stop_reason": stop, "stop_sequence": sequence, "usage": res.Usage.anthropic()}
 	if len(res.SafeguardResults) > 0 {
 		reply["safeguard_results"] = res.SafeguardResults
 	}

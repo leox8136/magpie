@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/egress"
 	"github.com/yetone/magpie/internal/fx"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
@@ -37,14 +38,9 @@ func trayUsageEvery() time.Duration {
 	return time.Duration(settings.Shared().TrayUsageEvery) * time.Minute
 }
 
-// trayCardID names a card for settings.TrayUsage: its provider, and the
-// account when there is one, as two of one vendor can be signed in.
-func trayCardID(q provider.SubscriptionQuota) string {
-	if q.User == "" {
-		return q.Provider
-	}
-	return q.Provider + "|" + q.User
-}
+// trayCardID names a card for settings.TrayUsages: provider.QuotaCardID,
+// its provider and the account, or a key's fingerprint (#9103).
+func trayCardID(q provider.SubscriptionQuota) string { return provider.QuotaCardID(q) }
 
 // trayWindows are the windows a card's text shows: those that stop the
 // account (not on-demand spending, nor one that counts a single model's
@@ -223,6 +219,7 @@ func sameTrayWindow(a, b provider.QuotaWindow) bool {
 // none was chosen or none chosen is among cs now, so a card is never left
 // empty.
 func trayShownKinds(cs []trayChoice, kinds []string) []string {
+	kinds = trayKindsNow(cs, kinds)
 	for _, c := range cs {
 		if slices.Contains(kinds, c.kind) {
 			return kinds
@@ -231,18 +228,51 @@ func trayShownKinds(cs []trayChoice, kinds []string) []string {
 	return nil
 }
 
+// trayKindsNow is kinds with a pick saved by a window's name alone, when
+// its span wasn't told ("name:month"), as the kind that window has now
+// that it is (OpenCode Go's month, #8594), so the user's pick still holds.
+func trayKindsNow(cs []trayChoice, kinds []string) []string {
+	var out []string
+	for i, k := range kinds {
+		n, ok := strings.CutPrefix(k, "name:")
+		if !ok || slices.ContainsFunc(cs, func(c trayChoice) bool { return c.kind == k }) {
+			continue
+		}
+		j := slices.IndexFunc(cs, func(c trayChoice) bool { return strings.ToLower(strings.TrimSpace(c.w.Name)) == n })
+		if j < 0 {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(kinds)
+		}
+		out[i] = cs[j].kind
+	}
+	if out == nil {
+		return kinds
+	}
+	return out
+}
+
 // withTrayKinds is qs with each window the menu bar can show named by its
 // kind (TrayKind), for Settings to offer them; qs and its windows, which
-// the caches share, are left as they were.
+// the caches share, are left as they were. A window of models the account
+// doesn't serve (ModelsOff, after provider.WithModelsOff) is one the menu
+// bar leaves out (provider.ModelsShown): it is offered nothing, and the
+// others are named as the menu bar names them without it (plugins#1891:
+// Gemini's 7 days was "7d" to the menu bar and "7d:gemini · 7 days" to
+// Settings while the Claude & GPT pool was off, so picked alone it
+// matched nothing and every window showed).
 func withTrayKinds(qs []provider.SubscriptionQuota) []provider.SubscriptionQuota {
 	out := make([]provider.SubscriptionQuota, len(qs))
 	for i, q := range qs {
 		if len(q.Windows) > 0 {
 			ws := slices.Clone(q.Windows)
-			for _, c := range trayChoices(q) {
+			shown := q
+			shown.Windows = slices.DeleteFunc(slices.Clone(q.Windows), func(w provider.QuotaWindow) bool { return w.ModelsOff })
+			for _, c := range trayChoices(shown) {
 				// the window as the menu bar has it, named with its pool
 				if j := slices.IndexFunc(ws, func(x provider.QuotaWindow) bool {
-					return x.TrayKind == "" && sameTrayWindow(x, c.w)
+					return x.TrayKind == "" && !x.ModelsOff && sameTrayWindow(x, c.w)
 				}); j >= 0 {
 					ws[j].TrayKind, ws[j].TrayExtra = c.kind, c.extra
 				}
@@ -295,6 +325,16 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		if c.extra && !picked {
 			continue // shown nowhere unless picked
 		}
+		if w.NotReadSince != nil {
+			// started again since the reading kept for it: what it holds
+			// now is unknown, so no figure, not "100% left" (plugins#1923)
+			if kinds == nil || picked {
+				short = append(short, "—")
+			}
+			at := w.NotReadSince.In(settings.Location()).Format(trayText(lang, "Jan 2 15:04"))
+			long = append(long, trayWindowName(lang, w.Name)+" "+trayText(lang, "reset at %s, not read since", at))
+			continue
+		}
 		used := math.Max(0, math.Min(100, w.Used))
 		n := int(math.Round(used))
 		word := "%s used"
@@ -335,6 +375,11 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		if w.Balance == nil {
 			continue
 		}
+		if said := strings.TrimSpace(w.BalanceText); said != "" {
+			// in the plugin's own words, as its card says it (#9532)
+			long = append(long, trayWindowName(lang, w.Name)+" "+said)
+			continue
+		}
 		amt := strconv.FormatFloat(math.Round(*w.Balance*100)/100, 'f', -1, 64)
 		if u := pageWord(lang, w.Unit); u != "" {
 			amt += " " + u
@@ -370,7 +415,7 @@ func trayAsOf(lang string, q provider.SubscriptionQuota) string {
 	if q.AsOf == nil {
 		return ""
 	}
-	return "\n" + trayText(lang, "as of %s, couldn't be read just now", q.AsOf.Local().Format(trayText(lang, "Jan 2 15:04")))
+	return "\n" + trayText(lang, "as of %s, couldn't be read just now", q.AsOf.In(settings.Location()).Format(trayText(lang, "Jan 2 15:04")))
 }
 
 func resetAt(w provider.QuotaWindow, now time.Time) time.Time {
@@ -407,7 +452,9 @@ func trayUsageCards(ctx context.Context, lang string, ids []string) []provider.S
 	}
 	var cards []provider.SubscriptionQuota
 	if slices.ContainsFunc(ids, func(id string) bool { return !strings.HasPrefix(id, trayTotal) }) {
-		cards = slices.Clip(provider.Quotas(ctx)) // appended to below: never into the cache's array
+		// less the windows of models the account doesn't serve, as the
+		// Overview leaves them out (Axel Burks on Discord)
+		cards = slices.Clip(provider.ModelsShown(provider.Quotas(ctx))) // appended to below: never into the cache's array
 	}
 	var currency string
 	var rate float64
@@ -423,7 +470,63 @@ func trayUsageCards(ctx context.Context, lang string, ids []string) []provider.S
 		}
 		cards = append(cards, trayTotalCard(lang, id, trayMoney(trayTotalSum(p), noCost), currency, rate))
 	}
-	return trayShown(cards, ids, time.Now(), settings.Shared())
+	shown := trayNotAsked(lang, trayShown(cards, ids, time.Now(), settings.Shared()))
+	return append(shown, trayWithheld(lang, ids, shown)...)
+}
+
+// trayNotAsked is cards with the line of each one magpie reads only when
+// the user refreshes it, and hasn't read yet, in the tray's words.
+func trayNotAsked(lang string, cards []provider.SubscriptionQuota) []provider.SubscriptionQuota {
+	if !slices.ContainsFunc(cards, provider.UsageNotAsked) {
+		return cards
+	}
+	cards = slices.Clone(cards) // never into the cache's array
+	for i, q := range cards {
+		if provider.UsageNotAsked(q) {
+			cards[i].Error = trayText(lang, trayAskedOnly)
+		}
+	}
+	return cards
+}
+
+// trayAskedOnly is the tooltip's line for a card whose usage magpie reads
+// only when the user refreshes it (agy-cli's and agy-tui's, provider.UsageReadWhenAsked)
+// and hasn't read yet.
+const trayAskedOnly = "magpie reads its usage only when you refresh it"
+
+// trayWithheldCard is a usage card's name when magpie reads none of that
+// provider's usage (provider.UsageWithheldCard); a var for tests.
+var trayWithheldCard = provider.UsageWithheldCard
+
+// trayReadWhenAsked is provider.UsageReadWhenAsked; a var for tests.
+var trayReadWhenAsked = provider.UsageReadWhenAsked
+
+// trayWithheld are the cards ticked of a provider whose usage magpie
+// doesn't read on its own (Antigravity's since v0.1.5042; agy-cli's is
+// read when the user refreshes it), one a provider, each with only its
+// tooltip line saying so: the card left the menu bar and the
+// tooltip without a word, and its user watched an empty tray for hours
+// (plugins#1761).
+func trayWithheld(lang string, ids []string, shown []provider.SubscriptionQuota) []provider.SubscriptionQuota {
+	var out []provider.SubscriptionQuota
+	for _, id := range ids {
+		if strings.HasPrefix(id, trayTotal) {
+			continue
+		}
+		pid, _, _ := strings.Cut(id, "|")
+		has := func(q provider.SubscriptionQuota) bool { return q.Provider == pid }
+		if slices.ContainsFunc(shown, has) || slices.ContainsFunc(out, has) {
+			continue
+		}
+		if name, ok := trayWithheldCard(pid); ok {
+			why := "magpie doesn't read its usage: reading it can get the account suspended"
+			if trayReadWhenAsked(pid) {
+				why = trayAskedOnly
+			}
+			out = append(out, provider.SubscriptionQuota{Provider: pid, Name: name, Error: trayText(lang, why)})
+		}
+	}
+	return out
 }
 
 // trayShown is trayPick less what the Usage page's Overview hides
@@ -502,9 +605,9 @@ type trayTotalGot struct {
 }
 
 // sum is p's total as the Requests tab has it, summed again once it is a
-// minute old or of another day.
+// minute old or of another day, as usage cuts days.
 func (m *trayTotalMemo) sum(p usage.Period, now time.Time) usage.Totals {
-	day := now.Format(time.DateOnly)
+	day := now.In(usage.Zone("")).Format(time.DateOnly)
 	m.Lock()
 	g, ok := m.got[p]
 	m.Unlock()
@@ -593,6 +696,33 @@ func trayTokens(lang string, t usage.Totals) string {
 	return trayText(lang, "%s tokens (%s)", trayCount(lang, t.Tokens()+t.CacheRead+t.CacheWrite), strings.Join(parts, " · "))
 }
 
+// trayEgressTip is the line the tooltip begins with while the Claude
+// accounts' way out to the internet is in a region Anthropic doesn't list,
+// or outside the ways out the user allowed (internal/egress); "" otherwise,
+// an unknown one too.
+func trayEgressTip(lang string, r egress.Result) string {
+	if r.State != egress.Unsupported {
+		return ""
+	}
+	if r.Mine {
+		at := r.Loc
+		if r.IP != "" {
+			at = r.IP + " (" + r.Loc + ")"
+		}
+		return "⚠ " + trayText(lang, "Claude's way out to the internet is %s, outside the ways out you allowed", at)
+	}
+	return "⚠ " + trayText(lang, "Claude's way out to the internet is in %s, outside Anthropic's supported regions", r.Loc)
+}
+
+// trayEgress is the Claude accounts' way out as the tray tells it: Unknown
+// with no account.
+var trayEgress = func() egress.Result {
+	if cs := provider.ClaudeProxies(); len(cs) > 0 {
+		return egress.Worst(cs)
+	}
+	return egress.Result{State: egress.Unknown}
+}
+
 // trayIdleTip is the tooltip while the menu bar shows no cards: magpie's
 // name over what went through it today, as the panel's Usage tab counts it
 // (ylorn on Discord: a Linux bar's tooltip said only "magpie"): every
@@ -664,7 +794,12 @@ func trayPick(cards []provider.SubscriptionQuota, ids []string, now time.Time) [
 			}
 			continue
 		}
-		if i := slices.IndexFunc(cards, func(q provider.SubscriptionQuota) bool { return trayCardID(q) == id }); i >= 0 {
+		// or a key's card by the name an older magpie kept it by (#9103),
+		// unless its fingerprint is kept too (ticked again in Settings,
+		// which lists the old id as its own row): one cell, not two
+		if i := slices.IndexFunc(cards, func(q provider.SubscriptionQuota) bool {
+			return trayCardID(q) == id || provider.QuotaCardWas(q) == id && !slices.Contains(ids, trayCardID(q))
+		}); i >= 0 {
 			out = append(out, cards[i])
 		}
 	}
@@ -675,6 +810,26 @@ func trayPick(cards []provider.SubscriptionQuota, ids []string, now time.Time) [
 // ("claude|*") rather than naming one: with several accounts, the one the
 // gateway is sending to is the one worth watching, whichever it is now.
 const trayInUse = "|*"
+
+// trayServedGap is the least time between two reads of the menu bar's
+// cards that another account answering starts. Under "rotate" or "usage"
+// nearly every answer is another account's (~3.4 a second with 12 in
+// flight), and each read put the image up again on the main thread
+// (4 to 11ms on mote), where every window's frames are committed: each
+// window hitched as requests ended (unscientific-9 on Discord).
+const trayServedGap = 2 * time.Second
+
+// trayServedWait says whether another account answering is to read the
+// cards again (run), only when one of ids follows the account in use, and
+// how long to wait first, since is how long ago they were last read: a
+// switch after a quiet spell is shown at once (#1516), a run of them once
+// every trayServedGap.
+func trayServedWait(ids []string, since time.Duration) (run bool, wait time.Duration) {
+	if !slices.ContainsFunc(ids, func(id string) bool { return strings.HasSuffix(id, trayInUse) }) {
+		return false, 0
+	}
+	return true, max(trayServedGap-since, 0)
+}
 
 // trayInUseAccount is the account of an agent's the gateway goes to first;
 // a var for tests.
@@ -747,6 +902,7 @@ func trayName(q provider.SubscriptionQuota) string {
 // "18%"), in columns of two when it has more, or its balance alone.
 type trayCell struct {
 	ID     string // stable provider/account identity, captured with the drawn cell
+	Logo   string // the card's icon name ("claude-color"), as the Usage page names it
 	Icon   []byte // the logo as the Usage page has it (SVG or PNG); nil for none
 	Mono   bool   // a black glyph, drawn in the menu bar's text colour
 	Letter string // drawn in its place when there is no logo, or it can't be read
@@ -763,6 +919,30 @@ func trayPlain(cells []trayCell) []trayCell {
 	}
 	return out
 }
+
+// trayClaudeLogos are the logos of Claude's cards: Claude Code's
+// subscription, and a plugin's that signs in to Anthropic.
+var trayClaudeLogos = []string{"claude-color", "claudecode-color"}
+
+// trayAnthropic are the cells with Anthropic's "A\" mark in place of
+// Claude's logo (settings.TrayAnthropicMark): a black glyph, drawn in the
+// menu bar's text colour as every logo there is.
+func trayAnthropic(cells []trayCell) []trayCell {
+	out := slices.Clone(cells)
+	for i, c := range out {
+		if !c.Plain && slices.Contains(trayClaudeLogos, c.Logo) {
+			out[i].Icon, out[i].Mono = trayAnthropicMark, true
+		}
+	}
+	return out
+}
+
+// trayAnthropicMark is Anthropic's mark drawn here, not taken from any
+// file of theirs: a bold "A" whose legs slant as its counter does, and a
+// backslash of the same weight and slant beside it.
+var trayAnthropicMark = []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">` +
+	`<path fill="#000" fill-rule="evenodd" d="M0.6 20 6.84 4h3.6l6.24 16h-3.4l-1.4-3.6H5.4L4 20Zm6.05-6.8h3.98L8.64 8.1Z"/>` +
+	`<path fill="#000" d="M12.84 4h3.4l6.24 16h-3.4Z"/></svg>`)
 
 // trayUsageView is trayCardsView with every window shown, in English.
 func trayUsageView(cards []provider.SubscriptionQuota, now time.Time, left, pace bool) (cells []trayCell, label, tip string) {
@@ -795,6 +975,7 @@ func trayCardsView(lang string, cards []provider.SubscriptionQuota, now time.Tim
 			cells = append(cells, c)
 			continue
 		}
+		c.Logo = q.Icon
 		c.Icon, c.Mono = trayIconFile(q.Icon)
 		if r := []rune(strings.TrimSpace(q.Name)); len(r) > 0 {
 			c.Letter = strings.ToUpper(string(r[0]))

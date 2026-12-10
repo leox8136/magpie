@@ -31,11 +31,29 @@ import (
 // "(?-i)" in it makes case matter from there on: "re:(?-i)openrouter/.*:FREE".
 const RegexpPrefix = "re:"
 
+// FreePrefix starts a group's member rule that takes, of the models the
+// rest of it matches, only those their catalog marks free (Entry.Free,
+// catalog.Model's: the vendor's or its plugin's own word, as the catalog
+// was last read): "free:workbuddy/*" is WorkBuddy's free models, today's
+// and those its next list marks so (#5903). The flag alone decides: a
+// model listed at $0, at a rate of 0, on an account named Free or with
+// "free" in its id is not taken for one, and the rule is no promise that
+// a request costs nothing — the flag is the catalog's, not the bill's.
+// The rest is a glob, a "re:" pattern or an id, matched as on its own.
+const FreePrefix = "free:"
+
 // IsPattern reports whether a member as typed is a pattern rather than a
-// model's id: a regular expression ("re:…") or a glob with "*" in it. No
-// vendor's model id has a "*" in it, so a glob can't be taken for one.
+// model's id: a regular expression ("re:…"), a free rule ("free:…") or a
+// glob with "*" in it. No vendor's model id has a "*" in it or starts
+// with either prefix, so none can be taken for one.
 func IsPattern(s string) bool {
 	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, FreePrefix) || isIDPattern(s)
+}
+
+// isIDPattern is IsPattern for a rule over ids alone, as a provider's
+// AutoInclude takes them: a regular expression or a glob.
+func isIDPattern(s string) bool {
 	return strings.HasPrefix(s, RegexpPrefix) || strings.Contains(s, "*")
 }
 
@@ -52,6 +70,74 @@ type backtracking struct{ x *regexp2.Regexp }
 func (b backtracking) MatchString(s string) bool {
 	ok, err := b.x.MatchString(s)
 	return err == nil && ok
+}
+
+// asciiStarMatcher matches an ASCII glob pattern ("*" only, never crossing
+// '\n') case-insensitively without compiling a regexp. Any non-ASCII target
+// falls back to RE2 so Unicode simple case folding (e.g. 'k' <-> U+212A,
+// 's' <-> U+017F) stays identical to regexp "(?i)^...$".
+type asciiStarMatcher string
+
+func (m asciiStarMatcher) MatchString(s string) bool {
+	if isASCIIString(s) {
+		return asciiStarMatchFold(string(m), s)
+	}
+	return compileGlobRegexp(string(m)).MatchString(s)
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiFoldEq(a, b byte) bool {
+	if a == b {
+		return true
+	}
+	if a >= 'A' && a <= 'Z' {
+		a += 'a' - 'A'
+	}
+	if b >= 'A' && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
+func asciiStarMatchFold(pat, s string) bool {
+	pi, si := 0, 0
+	star, match := -1, 0
+	for si < len(s) {
+		if pi < len(pat) && pat[pi] == '*' {
+			star = pi
+			match = si
+			pi++
+		} else if pi < len(pat) && asciiFoldEq(pat[pi], s[si]) {
+			pi++
+			si++
+		} else if star >= 0 && s[match] != '\n' {
+			match++
+			si = match
+			pi = star + 1
+		} else {
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
+}
+
+func compileGlobRegexp(p string) *regexp.Regexp {
+	parts := strings.Split(p, "*")
+	for i, s := range parts {
+		parts[i] = regexp.QuoteMeta(s)
+	}
+	return regexp.MustCompile("(?i)^" + strings.Join(parts, ".*") + "$")
 }
 
 // compilePattern is a pattern as the regexp it means. A glob's "*" is any
@@ -78,11 +164,42 @@ func compilePattern(p string) (matcher, error) {
 		y.MatchTimeout = patternTimeout
 		return backtracking{y}, nil
 	}
-	parts := strings.Split(p, "*")
-	for i, s := range parts {
-		parts[i] = regexp.QuoteMeta(s)
+	if isASCIIString(p) {
+		return asciiStarMatcher(p), nil
 	}
-	return regexp.MustCompile("(?i)^" + strings.Join(parts, ".*") + "$"), nil
+	return compileGlobRegexp(p), nil
+}
+
+// rule is a group's pattern compiled: the ids it matches, and with free
+// set only the models among them their catalog marks free (FreePrefix).
+type rule struct {
+	ids  matcher
+	free bool
+}
+
+// takes reports whether the rule puts e in its group.
+func (r rule) takes(e Entry) bool {
+	return (!r.free || e.Free) && r.ids.MatchString(e.ID)
+}
+
+// compileRule is a group's pattern as the rule it means: a "free:" one's
+// scope is compiled as a pattern of its own, and each model it matches
+// must be marked free besides.
+func compileRule(p string) (rule, error) {
+	scope, free := strings.CutPrefix(p, FreePrefix)
+	if !free {
+		x, err := compilePattern(p)
+		return rule{ids: x}, err
+	}
+	scope = strings.TrimSpace(scope)
+	switch {
+	case scope == "":
+		return rule{}, fmt.Errorf("%q names no models after %s: free:workbuddy/* is WorkBuddy's models its catalog marks free", p, FreePrefix)
+	case strings.HasPrefix(scope, FreePrefix):
+		return rule{}, fmt.Errorf("%q says %s twice", p, FreePrefix)
+	}
+	x, err := compilePattern(scope)
+	return rule{ids: x, free: true}, err
 }
 
 // CleanPatterns are a group's patterns as they are kept: trimmed, each
@@ -91,13 +208,16 @@ func CleanPatterns(in []string) ([]string, error) {
 	var out []string
 	for _, p := range in {
 		p = strings.TrimPrefix(strings.TrimSpace(p), "magpie/")
+		if scope, ok := strings.CutPrefix(p, FreePrefix); ok {
+			p = FreePrefix + strings.TrimPrefix(strings.TrimSpace(scope), "magpie/")
+		}
 		if p == "" || slices.Contains(out, p) {
 			continue
 		}
 		if !IsPattern(p) {
-			return nil, fmt.Errorf("%q is a model's id, not a pattern: a pattern has a * in it, or starts with %s", p, RegexpPrefix)
+			return nil, fmt.Errorf("%q is a model's id, not a pattern: a pattern has a * in it, or starts with %s or %s", p, RegexpPrefix, FreePrefix)
 		}
-		if _, err := compilePattern(p); err != nil {
+		if _, err := compileRule(p); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -106,9 +226,21 @@ func CleanPatterns(in []string) ([]string, error) {
 }
 
 // PatternMatches reports whether a pattern matches a "provider/model" id.
+// A free rule's scope is matched (FreePrefix): the flag is the model's,
+// not its id's, and a caller asks this of a model the rule took.
 func PatternMatches(pattern, id string) bool {
-	x, err := compilePattern(pattern)
-	return err == nil && x.MatchString(id)
+	if scope, free := strings.CutPrefix(pattern, FreePrefix); free {
+		scope = strings.TrimSpace(scope)
+		if scope == "" || strings.HasPrefix(scope, FreePrefix) {
+			return false
+		}
+		pattern = scope
+	}
+	if !strings.HasPrefix(pattern, RegexpPrefix) && isASCIIString(pattern) && isASCIIString(id) {
+		return asciiStarMatchFold(pattern, id)
+	}
+	r, err := compilePattern(pattern)
+	return err == nil && r.MatchString(id)
 }
 
 // matchesIn are the models g's patterns match among entries — the models
@@ -119,10 +251,10 @@ func matchesIn(entries []Entry, g Group) []string {
 	if len(g.Match) == 0 {
 		return nil
 	}
-	var res []matcher
+	var res []rule
 	for _, p := range g.Match {
-		if x, err := compilePattern(p); err == nil {
-			res = append(res, x)
+		if r, err := compileRule(p); err == nil {
+			res = append(res, r)
 		}
 	}
 	named := map[string]bool{}
@@ -135,7 +267,7 @@ func matchesIn(entries []Entry, g Group) []string {
 		if named[e.ID] || slices.Contains(out, e.ID) {
 			continue
 		}
-		if slices.ContainsFunc(res, func(x matcher) bool { return x.MatchString(e.ID) }) {
+		if slices.ContainsFunc(res, func(r rule) bool { return r.takes(e) }) {
 			out = append(out, e.ID)
 		}
 	}
@@ -276,9 +408,9 @@ func PatternHits(g Group) []PatternHit {
 	out := make([]PatternHit, 0, len(g.Match))
 	for _, p := range g.Match {
 		h := PatternHit{Pattern: p}
-		if x, err := compilePattern(p); err == nil {
+		if r, err := compileRule(p); err == nil {
 			for _, e := range entries {
-				if x.MatchString(e.ID) {
+				if r.takes(e) {
 					h.Models++
 				}
 			}

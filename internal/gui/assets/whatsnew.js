@@ -17,12 +17,110 @@ function wnRange(last) {
   return b;
 }
 
+// What's yours first (neko1990 on X: "the changes to my agents, providers
+// and plugins; the ones I don't use shouldn't take my attention"). A line
+// that names an agent of yours (connected or set up), a provider you added
+// or a subscription with accounts, or a plugin installed and on, comes
+// first in its section; a line that names only ones you don't use folds
+// under Other changes, closed; a line that names none, a general fix,
+// stays where it is. Names are matched as written, whole words, the
+// longest first; one shorter than three letters, or one that is also a
+// protocol, a model family or a word of magpie's own, ties nothing. With
+// nothing of yours set up, or the lists not had in time, the notes are as
+// they were.
+const WN_LOOSE = new Set(["magpie", "memory", "library", "anthropic", "openai", "claude", "gemini", "google", "chat", "auto", "other", "custom", "global", "china", "relay", "router", "plan", "curl", "aside"]);
+async function wnTies() {
+  const within = (p) => Promise.race([p.catch(() => null), new Promise((r) => setTimeout(() => r(null), 1500))]);
+  const [pv, pl] = await Promise.all([within(providers ? Promise.resolve(providers) : api("providers")), within(api("plugins"))]);
+  const used = new Map();
+  const put = (name, on) => {
+    const n = String(name || "").replace(/\s*\(.*$/, "").split(" · ")[0].trim();
+    if (n.length >= 3 && !WN_LOOSE.has(n.toLowerCase())) used.set(n, !!(used.get(n) || on));
+  };
+  const accts = pv?.providers || [];
+  const agents = state?.agents || [];
+  const agentOn = (a) => { try { return agentUsed(a); } catch { return false; } };
+  for (const a of agents) put(a.name, agentOn(a));
+  // a subscription and the agent of the same id are one thing to its user
+  // (Codex the agent, ChatGPT the subscription)
+  for (const s of typeof SUBS === "undefined" ? [] : SUBS) {
+    const a = agents.find((x) => x.id === s.agent);
+    const on = accts.some((p) => p.account?.agent === s.agent) || (a && agentOn(a));
+    put(s.name, on);
+    if (on && a) put(a.name, true);
+  }
+  for (const pr of pv?.presets || []) put(pr.name, pr.added || accts.some((p) => p.preset === pr.id));
+  for (const p of accts) put(p.name, true);
+  for (const e of pl?.plugins || []) {
+    const on = !e.off && !e.error;
+    for (const n of [e.ownName, ...(e.providers || []), ...(e.serves || []), ...(e.moved || []).map((id) => SUBS.find((x) => x.agent === id)?.name)]) put(n, on);
+  }
+  if (![...used.values()].some(Boolean)) return null;
+  const alt = [...used.keys()].sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const re = new RegExp("(^|[^A-Za-z0-9_.-])(" + alt + ")(?![A-Za-z0-9_-])", "g");
+  return (text) => {
+    let named = "", m;
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      if (used.get(m[2])) return "mine";
+      named = "other";
+    }
+    return named;
+  };
+}
+
+// wnFocus puts box's lines in that order: in each list a line of yours
+// first, a line about only what you don't use moved under Other changes
+// (closed), under its heading, a heading left with nothing dropped.
+function wnFocus(box, tie) {
+  if (!tie) return box;
+  const out = new Map(); // heading (or null) → its lines that go
+  const left = new Set();
+  for (const ul of box.querySelectorAll(":scope > ul")) {
+    const lis = [...ul.children], kind = new Map(lis.map((li) => [li, tie(li.textContent)]));
+    const go = lis.filter((li) => kind.get(li) === "other");
+    ul.append(...lis.filter((li) => kind.get(li) === "mine"), ...lis.filter((li) => !kind.get(li)));
+    if (!go.length) continue;
+    let h = ul.previousElementSibling;
+    while (h && !h.classList.contains("wn-h")) h = h.previousElementSibling;
+    if (!out.has(h)) out.set(h, []);
+    out.get(h).push(...go);
+    go.forEach((li) => li.remove());
+    if (!ul.children.length) ul.remove();
+    if (h) left.add(h);
+  }
+  if (!out.size) return box;
+  for (const h of left) {
+    let n = h.nextElementSibling, kept = 0;
+    for (; n && !n.classList.contains("wn-h"); n = n.nextElementSibling) kept += n.tagName === "UL" ? n.children.length : 1;
+    if (!kept) h.remove();
+    else if (h.querySelector(".wn-n")) h.querySelector(".wn-n").textContent = String(kept);
+  }
+  const [d, body] = advFold({ cls: "wn-other", label: t("Other changes"), inner: box.className });
+  let all = 0;
+  for (const [h, lis] of out) {
+    if (h) {
+      const c = h.cloneNode(true);
+      c.querySelector(".wn-n")?.replaceChildren(String(lis.length));
+      body.append(c);
+    }
+    const ul = el("ul");
+    ul.append(...lis);
+    body.append(ul);
+    all += lis.length;
+  }
+  d.querySelector("summary").append(el("span", "wn-n", String(all)));
+  box.append(d);
+  return box;
+}
+
 // auto: shown by itself after an update, with "Don't show again today"
 // (#525: releases come many a day); Settings' row opens it without one.
 // more (from Settings): failed, the current version's notes couldn't be
 // had, retry asks again; current and url, the version and its release
 // page, for a dialog with no notes.
-function showWhatsNew(releases, auto, more = {}) {
+async function showWhatsNew(releases, auto, more = {}) {
+  const tie = await wnTies().catch(() => null);
   const ed = el("div", "editor whatsnew");
   const head = el("div", "ehead");
   head.append(el("b", "", t("What's new in {v}", { v: "v" + (releases[0]?.version || more.current) })));
@@ -36,7 +134,7 @@ function showWhatsNew(releases, auto, more = {}) {
       h.append(el("b", "", "v" + wait.at(-1).version + (wait.length > 1 ? " – v" + wait[0].version : "")), el("span", "badge", t("Not installed yet")));
       sec.append(h);
     }
-    sec.append(mergedNotes(releases, more.total));
+    sec.append(wnFocus(mergedNotes(releases, more.total), tie));
     ed.append(sec);
   }
   else for (const r of releases) {
@@ -44,7 +142,7 @@ function showWhatsNew(releases, auto, more = {}) {
     const h = el("div", "wn-ver");
     h.append(el("b", "", "v" + r.version));
     if (r.pending) h.append(el("span", "badge", t("Not installed yet")));
-    sec.append(h, noteBlocks(r.notes));
+    sec.append(h, wnFocus(noteBlocks(r.notes), tie));
     ed.append(sec);
   }
   if (more.failed || !releases.length) {
@@ -86,14 +184,17 @@ function showWhatsNew(releases, auto, more = {}) {
 }
 
 // noteBlocks draws a release's markdown as text: headings (tHeading),
-// bullets, paragraphs, inline bold, code and links, never as HTML; #123
-// links the issue.
+// bullets, paragraphs, tables (noteTable), inline bold, code and links,
+// never as HTML; #123 links the issue.
 function noteBlocks(md) {
   const box = el("div", "wn-notes");
+  const lines = String(md || "").split(/\r?\n/);
   let list = null;
-  for (const line of String(md || "").split(/\r?\n/)) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const h = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
     const li = /^\s*[-*+]\s+(.*)$/.exec(line);
+    let tb;
     if (h) {
       list = null;
       box.append(inlineMD(el("div", "wn-h wn-h" + Math.min(h[1].length, 4)), tHeading(h[2])));
@@ -104,12 +205,77 @@ function noteBlocks(md) {
       list = null;
     } else if (list && /^\s{2,}\S/.test(line)) {
       inlineMD(list.lastElementChild, " " + line.trim());
+    } else if ((tb = tableAt(lines, i))) {
+      list = null;
+      box.append(noteTable(tb));
+      i = tb.end - 1;
     } else {
       list = null;
       box.append(inlineMD(el("p"), line.trim()));
     }
   }
   return box;
+}
+
+// tableAt reads a GitHub table starting at lines[i] (Dark_Modest on
+// Discord: the performance releases' before/after numbers came as raw
+// "| a | b |" lines): a header row, a delimiter row of as many cells
+// (---, :--, --: or :-:), then rows up to a blank line or another block.
+// Without a delimiter row that fits, it is null and the lines stay text.
+// end: the first line after the table.
+function tableAt(lines, i) {
+  const head = lines[i], delim = lines[i + 1];
+  if (delim === undefined || !head.includes("|") || !delim.includes("|")) return null;
+  const cols = tableCells(head), marks = tableCells(delim);
+  if (cols.length !== marks.length || !marks.every((c) => /^:?-+:?$/.test(c))) return null;
+  const align = marks.map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : "");
+  const rows = [];
+  let end = i + 2;
+  for (; end < lines.length; end++) {
+    const l = lines[end];
+    if (!l.trim() || /^\s{0,3}(#{1,6}\s|[-*+]\s|>|```|~~~)/.test(l)) break;
+    const cells = tableCells(l).slice(0, cols.length);
+    while (cells.length < cols.length) cells.push("");
+    rows.push(cells);
+  }
+  return { cols, align, rows, end };
+}
+
+// tableCells is a table row's cells, trimmed: split at each "|" not
+// escaped, the row's outer pipes dropped, "\|" read as a "|" in its cell.
+function tableCells(line) {
+  const s = line.trim(), cells = [];
+  let c = "";
+  for (let k = 0; k < s.length; k++) {
+    if (s[k] === "\\" && s[k + 1] === "|") c += s[++k];
+    else if (s[k] !== "|") c += s[k];
+    else if (k > 0) { cells.push(c.trim()); c = ""; }
+  }
+  if (c.trim() || !s.endsWith("|") || s.endsWith("\\|")) cells.push(c.trim());
+  return cells;
+}
+
+// noteTable draws tableAt's table, each cell through inlineMD, aligned as
+// its delimiter says, in a box that scrolls sideways when it is wider
+// than the dialog.
+function noteTable(tb) {
+  const wrap = el("div", "wn-tbl");
+  const table = el("table");
+  const row = (cells, tag) => {
+    const tr = el("tr");
+    cells.forEach((c, k) => {
+      const td = inlineMD(el(tag), c);
+      if (tb.align[k]) td.classList.add("wn-al-" + tb.align[k]);
+      tr.append(td);
+    });
+    return tr;
+  };
+  const thead = el("thead"), tbody = el("tbody");
+  thead.append(row(tb.cols, "th"));
+  tbody.append(...tb.rows.map((r) => row(r, "td")));
+  table.append(thead, tbody);
+  wrap.append(table);
+  return wrap;
 }
 
 // NOTE_ORDER: the merged notes' sections, what's new first
@@ -133,16 +299,25 @@ function mergedNotes(releases, total = 0) {
       li = sec.some((b) => b.text === text) ? null : { text, v: r.version };
       if (li) sec.push(li);
     };
-    for (const line of String(r.notes || "").split(/\r?\n/)) {
+    const lines = String(r.notes || "").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const h = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
       const b = /^\s*[-*+]\s+(.*)$/.exec(line);
+      let tb;
       if (h) {
         sec = of(tHeading(h[1]));
         li = null;
       } else if (b) put(b[1]);
       else if (!line.trim()) li = null;
       else if (li && /^\s{2,}\S/.test(line)) li.text += " " + line.trim();
-      else put(line.trim());
+      else if ((tb = tableAt(lines, i))) {
+        // a table is a line of its own, kept whole
+        put(lines.slice(i, tb.end).join("\n"));
+        if (li) li.table = tb;
+        li = null;
+        i = tb.end - 1;
+      } else put(line.trim());
     }
   }
   const rank = (k) => { const i = NOTE_ORDER.findIndex((o) => t(o) === k); return i < 0 ? NOTE_ORDER.length : i; };
@@ -157,7 +332,8 @@ function mergedNotes(releases, total = 0) {
     h.append(k, el("span", "wn-n", String(items.length)));
     const list = el("ul");
     for (const it of items) {
-      const e = inlineMD(el("li"), it.text);
+      const e = it.table ? el("li", "wn-tli") : inlineMD(el("li"), it.text);
+      if (it.table) e.append(noteTable(it.table));
       e.append(el("span", "wn-v", "v" + it.v));
       list.append(e);
     }
@@ -211,12 +387,12 @@ async function confirmUpdate(u, go, b) {
   wnAsking = true;
   // the notes' answer asks the feed again first, and names a release out
   // since the one downloaded (#910), which the restart then waits for
-  let w;
+  let w, tie;
   try {
-    w = await Promise.race([
+    [w, tie] = await Promise.all([Promise.race([
       api(updatePath("update/notes")).catch(() => null),
       new Promise((r) => setTimeout(() => r(null), WN_WAIT)),
-    ]);
+    ]), wnTies().catch(() => null)]);
   } finally {
     wnAsking = false;
     b?.classList.remove("busy");
@@ -230,14 +406,14 @@ async function confirmUpdate(u, go, b) {
   const box = el("div", "wn-list");
   if (releases.length > 1) {
     const sec = el("section", "wn-rel");
-    sec.append(mergedNotes(releases, w?.total));
+    sec.append(wnFocus(mergedNotes(releases, w?.total), tie));
     box.append(sec);
   }
   else for (const r of releases) {
     const sec = el("section", "wn-rel");
     const h = el("div", "wn-ver");
     h.append(el("b", "", "v" + r.version));
-    sec.append(h, noteBlocks(r.notes));
+    sec.append(h, wnFocus(noteBlocks(r.notes), tie));
     box.append(sec);
   }
   if (!releases.length) {

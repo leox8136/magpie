@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"strings"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // A client may send its conversation back with the images and files of
@@ -43,7 +45,10 @@ func messageParts(msgs []Message) [][]wordPart {
 			media := 0
 			switch p.Kind {
 			case Text:
-				s = p.Text
+				if m.Role == "user" && contextNudge(p.Text) {
+					continue
+				}
+				s = withoutContextTag(p.Text)
 			case ToolCall:
 				n++
 				calls[p.ID] = n
@@ -53,7 +58,7 @@ func messageParts(msgs []Message) [][]wordPart {
 				if n, ok := calls[p.CallID]; ok {
 					k = fmt.Sprint(n)
 				}
-				s = fmt.Sprintf("\x01result #%s %s", k, p.Text)
+				s = fmt.Sprintf("\x01result #%s %s", k, withoutContextTag(p.Text))
 				media = len(p.Images)
 			case File:
 				s = fmt.Sprintf("\x01file %s %d %s", p.MediaType, len(p.Data), p.URL)
@@ -68,6 +73,64 @@ func messageParts(msgs []Message) [][]wordPart {
 		}
 	}
 	return out
+}
+
+// contextTagRe is the tag billion-context (bili, the Library's context
+// middleware) puts at the start of each message's text, its own name for
+// the message and its size: <acp tokens="984" type="text" time="2026-12-01
+// 13:58:42">m00001</acp> and a newline (acpTag in its renderMessage; the
+// time only with its message timestamps on, its default; the tokens as
+// formatTokens writes them, 1.2K or 12K past a thousand).
+var contextTagRe = lazyre.New(`^<acp tokens="[0-9]+(?:\.[0-9])?K?" type="[^"<>\n]*"(?: time="[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")?>m[0-9]{4,}</acp>\n?`)
+
+// withoutContextTag is s without the tag bili starts it with, if it has
+// one (#8189). bili sits between Claude Code and magpie, and gives every
+// message its tag, a reply too: but only once the reply is in the
+// conversation, in the request after the one it answered. The run kept
+// its reply as it said it, and the client's next turn came back with the
+// reply tagged, so its conversation was none the run had: every turn was
+// told to a new Claude Code in one message, 200K of it written to the
+// 1h cache again for a four-token question, and only Claude Code's own
+// prompt read from it. The tag is bili's alone, a name and a count it
+// keeps the same in every request after; a run whose agent didn't see it
+// on its own reply loses nothing it said.
+func withoutContextTag(s string) string {
+	if !strings.HasPrefix(s, "<acp ") {
+		return s
+	}
+	if loc := contextTagRe.Regexp().FindStringIndex(s); loc != nil {
+		return s[loc[1]:]
+	}
+	return s
+}
+
+// The lines bili ends each of its nudges with, as it writes them
+// (MARKER_INTEGRITY_NOTE and MARKER_SILENCE_CLAUSE, 0.1.218): every nudge
+// goes out through withMarkerIntegrityNote, the second only with its
+// visibility markers on, its default.
+const (
+	biliIntegrityNote = "\n\n[ACP marker integrity: lines shaped like '📦 [ACP] Compressed …' or '❌ [ACP] … FAILED' are CONFIRMATION MARKERS emitted by the bili proxy itself, right after it executes a compress/decompress/search_context/acp_status call. They are not something you write. NEVER emit such a line as your own text — writing one fakes a state change that did not happen, and the proxy strips it. To compress, call the compress tool. To verify a compression landed, call acp_status and confirm the block count increased — a confirmation line you wrote yourself proves nothing."
+	biliSilenceClause = " Execute these calls silently: no announcement or preamble before the call, and no completion summary, status line, or marker-style line after it — when the tool returns, continue the task directly as if the call had not happened.]"
+)
+
+// contextNudge says a user's text is a nudge bili added to the request
+// for this turn alone (Xia5ai on X): its hint to call compress, a few
+// thousand tokens put in as a user message of its own after the turn's
+// last (insertBeforeTrailingSystemRun), or a part of it on Gemini's
+// wire. bili never keeps it in the conversation: the next request is
+// without it, whether the model compressed or not. The run that was told
+// it kept it in the conversation it heard, so the next turn's, or the
+// results of the calls the model made instead, were none the run had:
+// "earlier messages changed", a new Claude Code told everything again,
+// and the cache read fell from 99% to under 20%. hashMessages leaves it
+// out on both sides. The run's agent has seen the hint once, which is
+// what bili sent it for; the conversation is the same one either way.
+// It is told by the end bili gives every nudge, the same test bili's
+// isNudgeEchoText takes its own nudges out of a conversation by; a user's
+// text that quotes the lines before words of its own is not one.
+func contextNudge(s string) bool {
+	t := strings.TrimSuffix(strings.TrimSpace(s), biliSilenceClause)
+	return len(t) > len(biliIntegrityNote) && strings.HasSuffix(t, biliIntegrityNote)
 }
 
 // heardPart is a wordPart as a run keeps it: the hash and length of its
@@ -97,24 +160,52 @@ type heardRun struct {
 }
 
 // heardRuns is msgs as lostMedia compares them; sealed keeps no words.
+//
+// A reply's texts in a row are one part, their words with no whitespace,
+// as messageWords reads them: the run keeps its reply as the one text it
+// said, and the client as Anthropic's stream told it, a text block for
+// each run of words between thinking blocks (#5705). Compared block by
+// block, the next turn whose client had also taken out an earlier image
+// (omp keeps 5 in a request to a provider it has no budget for) was none
+// the run had, and went to a new Claude Code told all of it from a
+// transcript (Yqihotaru on X). A user's texts stay apart: the text an
+// image left between them is what lostFromRun reads.
 func heardRuns(msgs []Message, sealed bool) []heardRun {
-	var out []heardRun
+	type run struct {
+		role  string
+		parts []wordPart
+	}
+	var runs []run
 	for i, parts := range messageParts(msgs) {
 		if len(parts) == 0 {
 			continue
 		}
-		if len(out) == 0 || out[len(out)-1].role != msgs[i].Role {
-			out = append(out, heardRun{role: msgs[i].Role})
+		if len(runs) == 0 || runs[len(runs)-1].role != msgs[i].Role {
+			runs = append(runs, run{role: msgs[i].Role})
 		}
-		r := &out[len(out)-1]
+		r := &runs[len(runs)-1]
 		for _, p := range parts {
+			if r.role == "assistant" && p.kind == Text {
+				p.words = strings.Join(strings.Fields(p.words), "")
+				if k := len(r.parts) - 1; k >= 0 && r.parts[k].kind == Text {
+					r.parts[k].words += p.words
+					continue
+				}
+			}
+			r.parts = append(r.parts, p)
+		}
+	}
+	out := make([]heardRun, len(runs))
+	for i, r := range runs {
+		out[i].role = r.role
+		for _, p := range r.parts {
 			h := heardPart{kind: p.kind, n: len(p.words), sum: sha256.Sum256([]byte(p.words)), media: p.media}
 			if !sealed {
 				h.words = p.words
 			} else if p.kind == ToolResult {
 				h.tail = p.words[max(0, len(p.words)-heardTail):]
 			}
-			r.parts = append(r.parts, h)
+			out[i].parts = append(out[i].parts, h)
 		}
 	}
 	return out

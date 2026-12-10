@@ -104,12 +104,12 @@ func TestPromptTextKeepsOnlyTheLastBodies(t *testing.T) {
 		tr.keepBody(id, provider.Anthropic, body, false)
 	}
 	for id := int64(1); id <= promptBodies+2; id++ {
-		if _, ok := tr.keptBodyOf(id); ok != (id > 2) {
+		if _, _, ok := tr.keptBodyOf(id); ok != (id > 2) {
 			t.Fatalf("body %d kept %v", id, ok)
 		}
 	}
 	tr.keepBody(100, provider.Anthropic, make([]byte, promptBodyMax+1), false)
-	if _, ok := tr.keptBodyOf(100); ok {
+	if _, _, ok := tr.keptBodyOf(100); ok {
 		t.Fatal("kept a body over promptBodyMax")
 	}
 	big := make([]byte, promptBodiesMax/3)
@@ -118,12 +118,12 @@ func TestPromptTextKeepsOnlyTheLastBodies(t *testing.T) {
 	}
 	total := 0
 	for _, b := range tr.bodies {
-		total += len(b.body)
+		total += b.n
 	}
-	if _, ok := tr.keptBodyOf(203); !ok || total > promptBodiesMax {
+	if _, _, ok := tr.keptBodyOf(203); !ok || total > promptBodiesMax {
 		t.Fatalf("kept %d bytes", total)
 	}
-	if _, ok := tr.keptBodyOf(200); ok {
+	if _, _, ok := tr.keptBodyOf(200); ok {
 		t.Fatal("kept the oldest past promptBodiesMax")
 	}
 }

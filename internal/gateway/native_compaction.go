@@ -61,12 +61,26 @@ func compactionTriggerIn(body []byte) bool {
 
 // sealedCompactions are the encrypted_content of the compaction items in
 // a Responses request's input that a vendor sealed: magpie's own
-// ("magpie1:") are text by the time a request is sent, and aren't.
+// ("magpie1:") are text by the time a request is sent, and aren't. The
+// items are read in place (gjsonList), each only to its type: gjson's
+// Array made a Result of every item of a long Codex conversation, and its
+// Get walked each to its type, twice a try (#8033).
 func sealedCompactions(body []byte) []string {
 	if !bodyHas(body, `"compaction`) {
 		return nil
 	}
 	var out []string
+	if gjsonList(body, "input", func(it []byte) bool {
+		if !slices.Contains(compactionKinds, gjsonStr(gjsonMember(it, "type"))) {
+			return true
+		}
+		if enc := gjsonStr(gjsonMember(it, "encrypted_content")); enc != "" && !strings.HasPrefix(enc, magpieCompaction) {
+			out = append(out, strings.Clone(enc))
+		}
+		return true
+	}) {
+		return out
+	}
 	for _, it := range getIn(body, "input").Array() {
 		if !slices.Contains(compactionKinds, it.Get("type").Str) {
 			continue
@@ -157,13 +171,14 @@ func (s *Server) keepsCompaction(from provider.Protocol, p provider.Provider, mo
 	if compactionTriggerIn(body) {
 		return true
 	}
-	if len(sealedCompactions(body)) == 0 {
+	encs := sealedCompactions(body)
+	if len(encs) == 0 {
 		return false
 	}
 	if p.CompactsOn(model) {
 		return true
 	}
-	cp, ok := checkpointOf(body)
+	cp, ok := checkpointOfSealed(encs)
 	return ok && cp.Provider == p.ID
 }
 
@@ -286,7 +301,13 @@ func checkpointFor(enc string) (checkpointWriter, bool) {
 // checkpointOf is who sealed the latest compaction in a Responses
 // request's input that magpie knows the writer of.
 func checkpointOf(body []byte) (checkpointWriter, bool) {
-	encs := sealedCompactions(body)
+	return checkpointOfSealed(sealedCompactions(body))
+}
+
+// checkpointOfSealed is checkpointOf of the sealed compactions a caller
+// has read already (sealedCompactions), so keepsCompaction reads them
+// once.
+func checkpointOfSealed(encs []string) (checkpointWriter, bool) {
 	if len(encs) == 0 {
 		return checkpointWriter{}, false
 	}
@@ -465,7 +486,7 @@ func checkpointError(model string, cp checkpointWriter) string {
 	}
 	why, fix := checkpointGone(model, what, cp)
 	msg := fmt.Sprintf("This conversation was compacted natively by %s: the compaction is sealed (encrypted) to that %s, and no other key or account can read it. The request for %s can't go to it now: %s. magpie doesn't send the compaction to another, which would refuse it, nor drop it or summarise it in its place, which would lose the conversation's earlier context. To go on with this conversation, %s; or start a new conversation.",
-		cp.Who, what, model, why, fix)
+		provider.RestShown(cp.Who), what, model, why, fix)
 	if p, err := provider.Find(cp.Provider); err == nil {
 		if p.NativeCompaction {
 			msg += fmt.Sprintf(" Native compaction is on for %s, so each conversation it compacts is held to the %s that compacted it; turned off (the provider's Compaction row), magpie summarises instead, which any of them can read.", p.ID, what)
@@ -503,7 +524,7 @@ func checkpointGone(model, what string, cp checkpointWriter) (why, fix string) {
 			case !k.On:
 				return fmt.Sprintf("that key of %s is switched off", p.ID), "switch it on again in the provider's keys"
 			case !p.AccountServes(kid, served):
-				return fmt.Sprintf("that key is set not to serve %s (Model settings)", served), fmt.Sprintf("let it serve %s again", served)
+				return fmt.Sprintf("that key is set not to serve %s: its own list of models leaves it out", served), fmt.Sprintf("in Providers, click the model count on that key's row, tick %s and Save, or choose All models", served)
 			}
 			return checkpointNotRouted(model, served)
 		}
@@ -518,19 +539,21 @@ func checkpointGone(model, what string, cp checkpointWriter) (why, fix string) {
 		if !strings.EqualFold(l.User, user) {
 			continue
 		}
+		shown := p.AccountShown(l.User) // as the user named it
 		switch {
 		case l.Lapsed != "":
-			return "its sign-in has lapsed", fmt.Sprintf("sign in to %s again in magpie", l.User)
+			return "its sign-in has lapsed", fmt.Sprintf("sign in to %s again in magpie", shown)
 		case l.Paused:
-			return "it is paused, passed over while magpie's other accounts are on", fmt.Sprintf("turn %s on again: the others can stay on beside it, and only this conversation is held to it", l.User)
+			return "it is paused, passed over while magpie's other accounts are on", fmt.Sprintf("turn %s on again: the others can stay on beside it, and only this conversation is held to it", shown)
 		case !l.On:
-			return "it is switched off in magpie", fmt.Sprintf("switch %s on again: the others can stay on beside it, and only this conversation is held to it", l.User)
+			return "it is switched off in magpie", fmt.Sprintf("switch %s on again: the others can stay on beside it, and only this conversation is held to it", shown)
 		case !p.AccountServes(l.User, served):
-			return fmt.Sprintf("it is set not to serve %s (Model settings)", served), fmt.Sprintf("let %s serve %s again", l.User, served)
+			return fmt.Sprintf("it is set not to serve %s: its own list of models leaves it out", served), fmt.Sprintf("in Providers, click the model count on %s's row, tick %s and Save, or choose All models", shown, served)
 		}
 		return checkpointNotRouted(model, served)
 	}
-	return fmt.Sprintf("%s is no longer signed in to magpie", user), fmt.Sprintf("sign in to %s again in magpie", user)
+	shown := p.AccountShown(user)
+	return fmt.Sprintf("%s is no longer signed in to magpie", shown), fmt.Sprintf("sign in to %s again in magpie", shown)
 }
 
 // checkpointNotRouted is checkpointGone for a writer that is on and may
@@ -597,7 +620,7 @@ func (c *compactionWatch) sealed() string {
 		}
 	}
 	if b[0] == '{' {
-		fromItems(gjson.GetBytes(b, "output").Array())
+		fromItems(topGet(b, "output").Array())
 		return found
 	}
 	for line := range bytes.SplitSeq(b, []byte("\n")) {

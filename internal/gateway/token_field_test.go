@@ -181,7 +181,7 @@ func TestChatTokenFieldIsolationAndRetryBound(t *testing.T) {
 			body = bytes.Replace(body, []byte(`"max_tokens"`), []byte(`"max_completion_tokens"`), 1)
 			original = bytes.Clone(body)
 		}
-		res, err := s.forward(context.Background(), p, provider.Chat, "/chat/completions", body, nil)
+		res, err := s.forward(context.Background(), p, provider.Chat, tc.model, "/chat/completions", body, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,7 +220,7 @@ func TestChatTokenFieldFromExtraBody(t *testing.T) {
 			p := provider.Provider{ID: "relay", Chat: up.URL, Key: "k", ExtraBody: provider.ExtraBody{tc.field: json.RawMessage(`64`)}}
 			s := New()
 			for range 2 {
-				res, err := s.forward(context.Background(), p, provider.Chat, "/chat/completions", []byte(tc.body), nil)
+				res, err := s.forward(context.Background(), p, provider.Chat, "", "/chat/completions", []byte(tc.body), nil)
 				if err != nil {
 					t.Fatal(err)
 				}

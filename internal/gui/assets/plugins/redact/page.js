@@ -7,6 +7,8 @@
 // (/api/masking/sent), kept for the newest requests only.
 
 const stillMotion = calm;
+// a placeholder magpie sent for a value, {{KIND_xxxx}}; only this page reads it
+const PLACEHOLDER = /\{\{[^{}\s]{1,64}\}\}/g;
 // maskMatches is text's stand-ins as matchAll gives them: its {{…}}
 // placeholders, and the made-up keys "Keep a key's form" sent (redact's
 // shape.go), the keys of info that are no placeholder, which only the
@@ -47,7 +49,7 @@ try { if (localStorage.getItem("magpie.maskDays") === "30") maskDays = 30; } cat
 let maskDrawn = "";   // what the card says, so a redraw that changes nothing is skipped
 let maskKeyRead = false; // the address's key=, a masked call opened from the tray panel
 // the list: by request or by value, and what it is narrowed to
-const maskL = { mode: "req", facet: "", kind: "", agent: "", provider: "", records: [], more: false, busy: false, error: "", read: false };
+const maskL = { mode: "req", facet: "", kind: "", agent: "", provider: "", q: "", records: [], more: false, unknown: false, busy: false, error: "", read: false };
 let maskO = null;     // the request open, while it is
 
 // maskLoad reads the summary for the days shown, when what is kept is
@@ -165,6 +167,10 @@ function drawMaskCard() {
   stat(t("Different values"), sum.distinct);
   stat(t("Requests"), sum.requests);
   if (sum.blocked) stat(t("Held back"), sum.blocked, "held");
+  if (sum.putBack || sum.notPutBack) {
+    stat(t("Put back"), sum.putBack);
+    stat(t("Not put back"), sum.notPutBack, sum.notPutBack ? "held" : "");
+  }
   nums.append(stats);
   const days = el("div", "msk-days");
   nums.append(days);
@@ -226,6 +232,12 @@ function maskChecked(sum) {
     const says = [];
     if (c.looked) says.push(t("{n} checked", { n: fmtN(c.looked) }), c.masked ? t("{n} masked", { n: fmtN(c.masked) }) : t("none to mask"));
     if (c.whole) says.push(t("{n} sent as written", { n: fmtN(c.whole) }));
+    // turns the local model hadn't read in time: the rules masked them
+    // alone, which only the log said (plugins#1749)
+    if (c.rules) {
+      says.push(t("{n} by the rules alone", { n: fmtN(c.rules) }));
+      b.title = t("The local model hadn't read these when their wait ran out, so the rules masked them alone");
+    }
     const tx = el("span", "tx");
     tx.append(el("span", "nm", who.name), el("span", "ct", says.join(" · ")));
     b.append(icon(who.icon || "generic"), tx);
@@ -432,7 +444,38 @@ function maskQuery(before) {
   if (f === "blocked") q.set("blocked", "1");
   if (maskL.agent) q.set("agent", maskL.agent);
   if (maskL.provider) q.set("provider", maskL.provider);
+  if (maskL.q) q.set("q", maskL.q);
   return "masking/records?" + q;
+}
+// the search (r3inbowari on X): was this word masked, and where? The
+// server looks through every record kept, past the page shown, at what
+// each value stood for as this magpie's masker remembers it, so a value
+// masked before magpie last started can't be found (unknown says one was
+// looked at). The field is made once and moved into each redraw, keeping
+// its focus and caret while the list is read again as it is typed.
+const MASK_Q_MAX = 200;
+let maskQField = null, maskQTimer = 0;
+function maskQBox() {
+  if (maskQField) return maskQField;
+  const q = maskQField = el("input", "sess-filter msk-q");
+  q.type = "search";
+  q.id = "maskQ";
+  q.spellcheck = false;
+  q.autocomplete = "off";
+  q.maxLength = MASK_Q_MAX;
+  q.placeholder = t("Find a masked word");
+  q.setAttribute("aria-label", t("Find a masked word"));
+  q.oninput = () => {
+    clearTimeout(maskQTimer);
+    maskQTimer = setTimeout(() => {
+      const v = q.value.trim();
+      if (v !== maskL.q) maskNarrow({ q: v });
+    }, 250);
+  };
+  q.onkeydown = (e) => {
+    if (e.key === "Escape" && q.value) { e.preventDefault(); e.stopPropagation(); q.value = ""; q.oninput(); }
+  };
+  return q;
 }
 // maskNarrow: the list for other filters, read again from the start
 function maskNarrow(change) {
@@ -453,6 +496,7 @@ function maskFetch(more) {
       const got = r?.records || [];
       maskL.records = more ? [...maskL.records, ...got] : got;
       maskL.more = !!r?.more;
+      maskL.unknown = (more && maskL.unknown) || !!r?.unknown;
     })
     .catch((e) => { if (seq === maskSeq) maskL.error = e.message; })
     .finally(() => {
@@ -482,6 +526,7 @@ function drawMaskList() {
   if (!box) return;
   const sum = (maskSumDays === maskDays && maskSum) || null;
   maskTipOff();
+  const qf = maskQField, typing = qf && document.activeElement === qf, [qa, qb] = typing ? [qf.selectionStart, qf.selectionEnd] : [];
   box.replaceChildren();
   const bar = el("div", "msk-bar");
   bar.append(segs([["req", t("By request")], ["val", t("By value")]], maskL.mode, (v) => { maskL.mode = v; drawMaskList(); }));
@@ -501,9 +546,19 @@ function drawMaskList() {
     // and is in the list too
     const agents = [...new Set([...(sum?.agents || []), ...(sum?.checked || [])].map((a) => a.name))].filter((n) => n && n !== "other");
     pick("agent", "Every agent", "Agent", agents.map((n) => ({ v: n, name: maskWho(n, "agent").name })));
-    pick("provider", "Every provider", "Provider", (sum?.providers || []).map((p) => ({ v: p.name, name: maskWho(p.name, "provider").name })));
+    const pv = el("button", "sess-pick");
+    pv.type = "button";
+    const items = (sum?.providers || []).map((p) => ({ id: p.name, ...maskWho(p.name, "provider") }));
+    if (maskL.provider && !items.some((x) => x.id === maskL.provider)) items.unshift({ id: maskL.provider, ...maskWho(maskL.provider, "provider") });
+    provCombo("provPick", pv, { items, value: maskL.provider, all: "Every provider", head: "Provider", pick: (v) => maskNarrow({ provider: v || "" }) });
+    bar.append(pv);
+    bar.append(maskQBox());
   }
   box.append(bar);
+  if (typing && maskL.mode === "req") {
+    qf.focus({ preventScroll: true });
+    try { qf.setSelectionRange(qa, qb); } catch {}
+  }
 
   // what was masked and how: counts that narrow the list
   const facets = el("div", "msk-facets");
@@ -579,7 +634,19 @@ async function maskClear() {
 function maskRequestList(box) {
   const filtered = maskL.facet || maskL.kind || maskL.agent || maskL.provider;
   if (maskL.error) return void box.append(el("div", "msk-none err", t(maskL.error)));
-  if (!maskL.records.length) return void box.append(el("div", "msk-none", maskL.busy || !maskL.read ? t("Loading…") : maskNoneChecked() || (filtered ? t("Nothing masked matches these filters") : t("Nothing masked yet"))));
+  // what the search can't see: values from before magpie last started
+  const unseen = () => el("div", "msk-qnote", t("magpie remembers masked values only while it runs, so requests from before it last started aren't searched"));
+  if (!maskL.records.length) {
+    if (maskL.q && maskL.read && !maskL.busy) {
+      const none = el("div", "msk-none msk-qnone");
+      none.append(el("div", "", t("No masked value has “{q}” in it", { q: maskL.q })));
+      if (filtered) none.append(el("div", "msk-qsub", t("Only the requests these filters show were searched")));
+      box.append(none);
+      if (maskL.unknown) box.append(unseen());
+      return;
+    }
+    return void box.append(el("div", "msk-none", maskL.busy || !maskL.read ? t("Loading…") : maskNoneChecked() || (filtered ? t("Nothing masked matches these filters") : t("Nothing masked yet"))));
+  }
   let day = "", list = null;
   for (const r of maskL.records) {
     const d = new Date(r.t).toDateString();
@@ -593,11 +660,12 @@ function maskRequestList(box) {
     }
     list.append(maskRecordRow(r));
   }
+  if (maskL.q && maskL.unknown && !maskL.more) box.append(unseen());
 }
 // maskNoneChecked: with no record to list, the requests masking looked
 // over and found nothing in, for the agent picked or for all
 function maskNoneChecked() {
-  if (maskL.facet || maskL.kind || maskL.provider || maskSumDays !== maskDays) return "";
+  if (maskL.facet || maskL.kind || maskL.provider || maskL.q || maskSumDays !== maskDays) return "";
   const cs = (maskSum?.checked || []).filter((c) => !maskL.agent || c.name === maskL.agent);
   const n = cs.reduce((a, c) => a + c.looked, 0);
   if (!n || cs.some((c) => c.masked)) return "";
@@ -618,7 +686,9 @@ function maskRoute(into, r) {
 function maskKindsOf(r) {
   const by = {};
   for (const x of r.values || []) by[x.k] = (by[x.k] || 0) + (x.n || 1);
-  return Object.entries(by).sort((x, y) => y[1] - x[1]);
+  // a search's find first: the kind of the value it was listed for
+  const hit = new Set((r.values || []).filter((x) => r.hits?.includes(x.p)).map((x) => x.k));
+  return Object.entries(by).sort((x, y) => hit.has(y[0]) - hit.has(x[0]) || y[1] - x[1]).map((e) => [...e, hit.has(e[0])]);
 }
 function maskRecordRow(r) {
   const row = el("button", "msk-row" + (r.blocked ? " held" : ""));
@@ -631,8 +701,8 @@ function maskRecordRow(r) {
   if (r.blocked) kinds.append(el("span", "msk-held", t("Held back")));
   else if (r.what && r.what !== "chat") kinds.append(el("span", "msk-what", MASK_WHAT[r.what] ? t(MASK_WHAT[r.what]) : r.what));
   const ranked = maskKindsOf(r);
-  for (const [k, n] of ranked.slice(0, 3)) {
-    const c = el("span", "msk-kind");
+  for (const [k, n, hit] of ranked.slice(0, 3)) {
+    const c = el("span", "msk-kind" + (hit ? " hit" : ""));
     c.append(maskDot(k), el("span", "", maskKindName(k)), el("b", "", "×" + fmtN(n)));
     kinds.append(c);
   }
@@ -687,10 +757,15 @@ function maskOneOpen(key, r) {
       o.r = rec;
       drawMaskOne();
       const ps = (rec.values || []).map((x) => x.p);
+      // a read that failed (not magpie's 404 for a body it no longer
+      // holds) is said as such, never as a restart (#4045)
       const vals = ps.length ? api("masking/values", { ps }).then((x) => {
         for (const [p, v] of Object.entries(x?.values || {})) { o.vals.set(p, v); maskValues.set(p, v); }
-      }).catch(() => {}) : null;
-      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), () => null);
+      }).catch(() => { o.unread = true; }) : null;
+      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), (e) => {
+        if (e?.message !== "404 page not found") o.unread = true;
+        return null;
+      });
       return Promise.all([sent, vals]).then(([body]) => {
         if (maskO !== o) return;
         o.sent = body;
@@ -741,6 +816,9 @@ function drawMaskOne() {
   back.type = "button";
   back.append(svg("m9.5 3.5-4.5 4.5 4.5 4.5", 12, 1.7), el("span", "", t("Masking")));
   back.onclick = maskOneClose;
+  // the mouse's Back takes it, and Forward opens it again (backforward.js)
+  back.dataset.back = "";
+  back.forward = () => () => maskOneOpen(o.key, o.r);
   bar.append(back);
   if (r) bar.append(el("span", "msk-crumb", "/"), el("span", "msk-when", maskDayName(r.t) + " " + new Date(r.t).toLocaleTimeString(intlLang(), { hour: "2-digit", minute: "2-digit", second: "2-digit" })));
   bar.append(el("span", "grow"));
@@ -927,11 +1005,28 @@ function maskContent(r, o, info) {
   const known = o.sent || o.vals.size;
   const views = [["here", t("Original")], ["vendor", t("What the vendor saw")], ["both", t("Side by side")]];
   const sg = segs(views, o.view, (v) => { o.view = v; drawMaskOne(); });
-  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") b.disabled = true;
+  // without the request's text: what is gone and why, said once under the
+  // choices and as the title of each one that can't be had (#4045). After
+  // a restart nothing of the text is left, by design: the record on disk
+  // never holds it (maskrec), so no folder or volume brings it back
+  // (brianeee2 on X, in Docker). A request held back sent nothing, and its
+  // card says so.
+  const snips = o.leaves || o.sent === undefined ? null : maskSnipTexts(r);
+  const gone = !snips || r.blocked ? ""
+    : o.unread && !known ? t("magpie couldn't read this request's text or its values just now, so only what the vendor saw can be shown.")
+    : snips.length ? (o.vals.size
+      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
+      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it."))
+    : t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.");
+  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") {
+    b.disabled = true;
+    if (gone) b.title = gone;
+  }
   head.append(sg);
   sec.append(head);
   const view = known || o.sent === undefined ? o.view : "vendor";
   if (o.sent === undefined) return sec.append(el("div", "msk-none", t("Loading…"))), sec;
+  if (gone) sec.append(el("p", "msk-gone", gone));
 
   let items;
   if (o.leaves) {
@@ -946,15 +1041,7 @@ function maskContent(r, o, info) {
   } else {
     // only the lines around each value are left, while memory has the
     // record: the request's whole text was in memory, and is no longer
-    items = maskSnipTexts(r).map((text) => ({ leaf: { path: "", role: "", text } }));
-    if (items.length && !r.blocked) sec.append(el("p", "msk-gone", o.vals.size
-      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
-      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it.")));
-    // after a restart nothing of the text is left, by design: the record on
-    // disk never holds it (maskrec), so no folder or volume brings it back
-    // (brianeee2 on X, in Docker). A request held back sent nothing, and
-    // its card says so.
-    else if (!items.length && !r.blocked) sec.append(el("p", "msk-gone", t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.")));
+    items = snips.map((text) => ({ leaf: { path: "", role: "", text } }));
   }
   const list = el("div", "msk-msgs" + (view === "both" ? " both" : ""));
   if (view === "both") {
@@ -969,7 +1056,7 @@ function maskContent(r, o, info) {
       const b = el("button", "msk-foldb");
       b.type = "button";
       b.setAttribute("aria-expanded", String(o.open.has(i)));
-      b.append(svg(CHEV_R, 10, 1.8), el("span", "", t(it.fold.length === 1 ? "1 part unchanged" : "{n} parts unchanged", { n: fmtN(it.fold.length) })), el("span", "msk-size", fmtBytes(size)));
+      b.append(el("span", "", t(it.fold.length === 1 ? "1 part unchanged" : "{n} parts unchanged", { n: fmtN(it.fold.length) })), svg(CHEV_R, 10, 1.8), el("span", "msk-size", fmtBytes(size)));
       b.onclick = () => { if (o.open.has(i)) o.open.delete(i); else o.open.add(i); drawMaskOne(); };
       f.append(b);
       if (o.open.has(i)) {

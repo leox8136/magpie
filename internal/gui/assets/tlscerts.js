@@ -57,13 +57,26 @@ function drawPin(pin, draft, peek, seen) {
 window.tlsTyped = (draft, body) => {
   for (const k of ["clientCert", "clientKey", "serverCA", "serverPin"]) if (draft[k] != null) body[k] = draft[k].trim();
   if (draft.resolve) body.resolve = draft.resolve;
+  if (draft.addresses) body.addresses = draft.addresses;
 };
 
-window.tlsCertRows = function ({ p, pr, draft, at, certTakes, onHTTPS, addressOf, asTyped, show, save }) {
+window.tlsCertRows = function ({ p, pr, draft, at, certTakes, http1Takes, onHTTPS, addressOf, asTyped, show, save }) {
   if (!at.isConnected) return;
   const rows = [], saves = [];
   const keep = (f) => saves.push(f);
-  save((body, own) => { if (!own) for (const f of saves) f(body); if (draft.resolve) body.resolve = draft.resolve; });
+  save((body, own) => { if (!own) for (const f of saves) f(body); if (draft.resolve) body.resolve = draft.resolve; if (draft.addresses) body.addresses = draft.addresses; });
+  // The HTTP-version choice is independent of certificate verification.
+  if (http1Takes()) {
+    const [tickRow, box] = tick(t("HTTP/1.1 only"), !!draft.http1);
+    box.onchange = () => { draft.http1 = box.checked; };
+    const row = field(t("HTTP version"), tickRow);
+    rows.push(row);
+    show(() => { for (const e of row) e.style.display = onHTTPS() ? "" : "none"; });
+  }
+  // a Remote magpie's other addresses (evjohnicu on X), or a provider of
+  // the user's own's backup base URLs (acezan on Discord), first
+  const remote = (p?.preset || pr?.id) === "remote-magpie";
+  if (p ? !!p.takesAddresses : remote || !pr) rows.push(addressesRow(p, draft, remote));
   const takes = certTakes() || (p ? !!p.takesServerPin || (!!p.preset && !p.account) : !!pr) && (p?.preset || pr?.id) !== "google-vertex";
   if (takes) rows.push(pinRow({ p, pr, draft, certTakes, addressOf, asTyped, show, save: keep }));
   if (certTakes()) {
@@ -107,6 +120,24 @@ function resolveRow(draft) {
   box.onkeydown = (e) => e.stopPropagation();
   box.oninput = () => { draft.resolve = resolveOf(box.value); };
   return field(t("Connect to"), box, t("Where a host's connection goes, as curl --resolve: the name in the URL stays for TLS and Host. Tried in order; if none connects, it connects as usual. Not used through a proxy."));
+}
+
+// addressesRow: the same magpie reached other ways (Tailscale, EasyTier…),
+// or a provider of the user's own's backup base URLs, one per line; a
+// request goes to the one that last answered, and on to the next when it
+// takes no connection (provider.Addresses).
+function addressesRow(p, draft, remote) {
+  draft.addresses ??= [...(p?.addresses || [])];
+  const box = el("textarea", "words other-addresses");
+  box.rows = 2;
+  box.spellcheck = false;
+  box.value = draft.addresses.join("\n");
+  box.placeholder = remote ? "http://100.101.2.3:3425" : "https://backup.example.com/v1";
+  box.onkeydown = (e) => e.stopPropagation();
+  box.oninput = () => { draft.addresses = box.value.split(/[\s,]+/).filter(Boolean); };
+  return field(t("Other addresses"), box, remote
+    ? t("The same magpie reached another way, such as Tailscale or EasyTier, one per line. When an address takes no connection, the next is tried.")
+    : t("Backup base URLs, one per line. When an address takes no connection, the next is tried; an error the server answers is not sent elsewhere."));
 }
 
 function pinRow({ p, pr, draft, certTakes, addressOf, asTyped, show, save }) {

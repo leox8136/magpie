@@ -752,6 +752,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 
 	if len(r.Tools) > 0 && r.ToolChoice != "none" {
 		var decls []map[string]any
+		w := newRefWork() // one bound for the request's schemas together
 		for _, t := range r.Tools {
 			d := map[string]any{"name": geminiFuncName(t.Name)}
 			if t.Description != "" {
@@ -764,7 +765,9 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 			if ag {
 				d["parameters"] = plainSchema(schema)
 			} else {
-				d["parametersJsonSchema"] = schema
+				// with the $ref loops Vertex AI turns away broken
+				// (ref_loops.go, #9463)
+				d["parametersJsonSchema"] = refLoopsRaw(schema, w)
 			}
 			decls = append(decls, d)
 		}
@@ -1031,6 +1034,15 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 				level = "low"
 			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3):
 				level = "medium"
+			case effort == "xhigh" && gen >= 4:
+				// xhigh is Gemini 4's own level (Google's generateContent
+				// reference lists MINIMAL, LOW, MEDIUM, HIGH, XHIGH), so a
+				// custom Gemini provider's xhigh goes up as xhigh, not held
+				// at high. The effort is already fitted to the model's own
+				// levels (fitFor), so xhigh arrives only for a model whose
+				// catalog has it (gemini-4-neon), or one whose levels aren't
+				// known; every Gemini 3 turns a thinking level xhigh away.
+				level = "xhigh"
 			}
 			// a variant at xhigh (Gemini 4 Hydrogen) is asked at xhigh, which
 			// Google lists for it; a model with no such variant stays at high
@@ -1632,6 +1644,7 @@ type codeAssistDecoder struct {
 	// again with each chunk after it
 	searched bool
 	usage    *Usage
+	prompt   promptCount
 	// held is text that may be the start of a call the model wrote out as
 	// text (see textCall), kept back until it is one or isn't
 	held string
@@ -1656,7 +1669,7 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		// at the status it names, Google's code: a 400 INVALID_ARGUMENT
 		// is the request's fault, never asked again nor the account's
 		// (sse_bare.go)
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: namedStatus([]byte(data))})
+		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: cmp.Or(namedStatus([]byte(data)), eventStatus(data))})
 		return nil
 	}
 	c := ch.geminiChunk
@@ -1665,8 +1678,8 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 	}
 	if c.UsageMetadata != nil {
 		u := c.UsageMetadata
-		d.usage = &Usage{Input: max(u.Prompt-u.Cached, 0), CacheRead: u.Cached,
-			Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}
+		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}, u.Prompt)
+		d.usage = &fit
 	}
 	if !d.started {
 		d.started = true

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/pelletier/go-toml/v2"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
@@ -197,7 +197,7 @@ func readCommandAt(id, f, ext string) (*Command, string, []byte) {
 			Description string `toml:"description"`
 			Prompt      string `toml:"prompt"`
 		}
-		if err := toml.Unmarshal(b, &t); err != nil {
+		if err := edit.UnmarshalTOML(b, &t); err != nil {
 			return nil, "it isn't TOML magpie can read", nil
 		}
 		desc, prompt = t.Description, t.Prompt
@@ -241,7 +241,8 @@ func (l *Library) findCommands(targets []*Target) *CommandProbe {
 		}
 		var mine []SubagentFile
 		if a := l.Applied[id]; a != nil {
-			mine = a.Commands
+			// the skill router's stubs (routerCommands) are magpie's too
+			mine = slices.Concat(a.Commands, a.RouterCommands)
 		}
 		for _, r := range commandReads(id, sp) {
 			ents, err := os.ReadDir(r[0])

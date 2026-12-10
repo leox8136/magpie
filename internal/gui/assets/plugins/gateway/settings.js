@@ -5,6 +5,21 @@
 // Run after app.js, whose helpers it shares (el, segs, input, api,
 // writingPrefs), and before start.js draws Settings.
 
+// Settings › Models › Replies' Concise output (#8530): only the final answer
+// is asked to be shorter; model, route, reasoning and provider parameters
+// stay as the agent and user set them. The core Settings page draws the row
+// before ours, and app.js calls this wrapper after each redraw.
+const renderRepliesWithoutConcise = renderReplies;
+renderReplies = function (s, keep) {
+  renderRepliesWithoutConcise(s, keep);
+  const after = $("#replyModelRow");
+  if (!after) return;
+  after.after(segRow("conciseOutputRow", t("Concise output"),
+    t("Ask for a shorter final answer without changing the model, route, reasoning or provider settings"),
+    [["off", t("Off")], ["on", t("On")]], s.conciseOutput ? "on" : "off",
+    (v) => savePrefs({ ...keep, conciseOutput: v === "on" })));
+};
+
 // renderPort: the gateway's address on this computer (Magic_zero on Discord:
 // 3425 taken by another program, or one easier to tell apart). Only its
 // port, 1024 up, is typed here; magpie moves its gateway there and every
@@ -18,6 +33,7 @@ let portDraft = { value: null, err: "" };
 function portSays(m) {
   let x;
   if ((x = /^port (\d+) is in use by another program/.exec(m))) return t("Port {p} is in use by another program: pick another one", { p: x[1] });
+  if ((x = /^port (\d+) is reserved by Windows/.exec(m))) return t("Windows reserves port {p} for Hyper-V, WSL or Docker: pick another one", { p: x[1] });
   if ((x = /^another magpie serves the gateway at (\S+):/.exec(m))) return t("Another magpie serves the gateway at {url}: set its port there, or quit it first", { url: x[1] });
   if (/from 1024 to 65535/.test(m)) return t("A port is a number from 1024 to 65535");
   return t(m);
@@ -397,16 +413,31 @@ function renderMTLS(s) {
   }
 }
 
-// renderHTTPS: HTTPS for other computers (zhangly1 on X: Claude on another
-// computer on the LAN needed magpie at https://), under Share on local
-// network. On, other computers get the certificate imported here, or one
-// magpie's own CA signs; then the CA's row saves it to Downloads, and the
-// rows under it say how another computer fetches and trusts it. Asked of
-// its own route (https.go), as Browser access is; drawn while magpie
-// answers other computers or the switch is on.
-let httpsState = null;
+// renderHTTPS: HTTPS (zhangly1 on X: Claude on another computer on the
+// LAN needed magpie at https://; eachg0: apps on this computer that take
+// only an https:// base URL), under Local network. On, this computer
+// calls magpie at the https://localhost address shown, which Trust on
+// this computer has the system trust (magpie's local CA, behind the
+// system's own prompt); other computers get the certificate imported
+// here, or one magpie's own CA signs, and while magpie answers them the
+// CA's row saves it to Downloads, and the rows under it say how another
+// computer fetches and trusts it. Asked of its own route (https.go), as
+// Browser access is.
+let httpsState = null, httpsAsking = false;
+// the Network part shown, however it came to show (a tab, a key, a link
+// to one of its rows), asks for the rows it holds
+{
+  const part = $("#setPage-network");
+  if (part) new MutationObserver(() => { if (!part.hidden && prefs) renderHTTPS(prefs); }).observe(part, { attributes: true, attributeFilter: ["hidden"] });
+}
 function httpsSays(m) {
+  if (/^this page is open from another computer: trust/.test(m)) return t("This page is open from another computer: trust magpie from the computer it runs on");
   if (/^this page is open from another computer/.test(m)) return t("This page is open from another computer: turn HTTPS on or off from the computer magpie runs on");
+  let k = /^macOS can't ask for your password in this session: run this in Terminal on the Mac itself: (.*)$/s.exec(m);
+  if (k) return t("macOS can’t ask for your password here: run this in Terminal on the Mac: {command}", { command: k[1] });
+  k = /^run this in a terminal, then try again: (.*)$/s.exec(m);
+  if (k) return t("Run this in a terminal, then try again: {command}", { command: k[1] });
+  if (/^magpie doesn't know where this system keeps/.test(m)) return t("magpie doesn’t know where this system keeps its trusted certificates");
   if (/^a certificate but no private key/.test(m)) return t("A certificate but no private key: choose the key’s file too");
   if (/^a private key but no certificate/.test(m)) return t("A private key but no certificate: choose the certificate’s file too");
   if (/^the private key belongs to none/.test(m)) return t("The private key belongs to none of the certificates");
@@ -417,12 +448,19 @@ function httpsSays(m) {
 function renderHTTPS(s, asked) {
   const box = $("#httpsList");
   if (!box) return;
-  // asked while the rows can show, and again once the saved switch moves
-  // from what it said: every Settings draw asking cost a request a draw,
-  // and a page's write counts read it as a write (#6709)
-  if (!asked && s && (s.lan || s.onNetwork || s.https) && (!httpsState || !httpsState.on !== !s.https)) api("settings/https").then((h) => { httpsState = h; renderHTTPS(prefs, true); }).catch(() => {});
+  // asked while sharing or HTTPS is on (Settings' search finds the rows
+  // from any part), or once Settings shows Network and sharing (by its tab
+  // or a search, above), and again once the saved switch moves from what
+  // it said: asked on every draw, it was a request at every start, and a
+  // page's write counts read it as a write (#6709)
+  const wanted = s && (s.lan || s.onNetwork || s.https || (view === "settings" && !$("#setPage-network")?.hidden));
+  if (!asked && wanted && !httpsAsking && (!httpsState || !httpsState.on !== !s.https)) {
+    httpsAsking = true;
+    api("settings/https").then((h) => { httpsState = h; }, () => {}).finally(() => { httpsAsking = false; renderHTTPS(prefs, true); });
+  }
   const h = httpsState;
-  if (!s || !h || (!s.lan && !s.onNetwork && !h.on)) return void box.replaceChildren();
+  if (!s || !h) return void box.replaceChildren();
+  const far = s.lan || s.onNetwork;
   const post = (what, body) => writingPrefs(api("settings/https" + what, body))
     .then((nh) => {
       httpsState = nh; renderHTTPS(prefs, true);
@@ -442,9 +480,22 @@ function renderHTTPS(s, asked) {
     return r;
   };
   row("https-row", "HTTPS",
-    h.served && !h.on ? t("Already served over https:// by Require a client certificate or --tls-cert") : t("Other computers call magpie at https://; this computer can still use http://"),
+    h.served && !h.on ? t("Already served over https:// by Require a client certificate or --tls-cert") : t("magpie answers at https:// too; http:// still works on this computer"),
     segs([["off", t("Off")], ["on", t("On")]], h.on ? "on" : "off", (v) => post("", { on: v === "on" })));
-  if (h.served) {
+  const code = (cls, name, text) => {
+    const c = el("code", "sub https-cmd", text);
+    c.title = text;
+    return row(cls, name, c, copyBtn(text, name, t("Copied")));
+  };
+  if (h.local) {
+    code("https-local", t("This computer"), h.local);
+    const tr = h.trust || {};
+    row("https-trust", t("Trust on this computer"), tr.fingerprint ? el("div", "sub wraps", "SHA-256 " + tr.fingerprint) : "",
+      segs([["off", t("Off")], ["on", t("On")]], tr.trusted ? "on" : "off", (v) => post("/trust", { on: v === "on" })));
+    if (tr.command) code("https-trust-cmd", t("Run in a terminal"), tr.command);
+    if (tr.trusted && tr.file) code("https-node", t("Claude Code and other Node apps"), "NODE_EXTRA_CA_CERTS=" + tr.file);
+  }
+  if (h.served && far) {
     const c = h.cert;
     const until = c && new Date(c.until).toLocaleDateString(intlLang(), { year: "numeric", month: "short", day: "numeric" });
     const from = !c ? "" : c.from === "files" ? "--tls-cert " + c.file : c.from === "imported" ? t("Your certificate") : t("Signed by magpie’s CA");
@@ -476,7 +527,7 @@ function renderHTTPS(s, asked) {
     }
     row("https-cert", t("Certificate"), sub, ...tools);
   }
-  if (h.ca) {
+  if (h.ca && far) {
     const save = el("button", "text", t("Save"));
     save.type = "button";
     save.onclick = () => post("/ca", {});
@@ -491,11 +542,7 @@ function renderHTTPS(s, asked) {
       ["Linux", "sudo cp magpie-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates"],
       [t("Claude Code and other Node apps"), "NODE_EXTRA_CA_CERTS=/path/to/magpie-ca.crt"],
     ];
-    for (const [name, cmd] of steps.filter(Boolean)) {
-      const code = el("code", "sub https-cmd", cmd);
-      code.title = cmd;
-      row("https-step", name, code, copyBtn(cmd, name, t("Copied")));
-    }
+    for (const [name, cmd] of steps.filter(Boolean)) code("https-step", name, cmd);
   }
   box.replaceChildren(...rows);
 }
@@ -631,6 +678,34 @@ function mcpRows(s, box) {
 }
 // the line was drawn from boot.js before this script came
 if (sideGwAt) renderSideGw();
+// sideGwRead: the line read from /api/providers, while there is a sidebar
+// and it has only boot.js's address (moved here from app.js for the core's
+// budget). The list is not read yet: the read the Providers page is made
+// ready with (#1519) serves both, one read, not two.
+function sideGwRead() {
+  if (!(sideGwRead.due && sideNav() && (!sideGwAt || sideGwAt.boot))) return;
+  if (!providers && mode !== "panel") {
+    prefetchProviders();
+    if (providersEarly) return void providersEarly.read.then((r) => renderSideGw(r?.gateway), () => {});
+  }
+  api("providers").then((r) => renderSideGw(r?.gateway), () => {});
+}
+// the address shown from the start, not only once a page has read the
+// providers: read for the sidebar only while there is one
+if (mode === "window") setTimeout(() => { sideGwRead.due = true; sideGwRead(); }, 1500);
+// the gateway moved outside the page (MAGPIE_ADDR, settings.json's port):
+// each read of the state (app.js load) names gateway.URL(), and a line that
+// names another address, or the list read early for it, is read again as
+// at boot (#8856). The boot line's list still on its way is waited for: it
+// is read after the state. A window back with the gateway where it was
+// reads nothing more.
+window.sideGwMoved = (gw) => {
+  const at = sideGwAt, e = providersEarly;
+  if (!gw || !at?.url || gw == (e?.got?.gateway || at).url) return;
+  at.boot = 1;
+  if (e?.got) providersEarly = null;
+  sideGwRead();
+};
 function renderLAN(s) {
   const box = $("#lanList");
   box.replaceChildren();
@@ -653,6 +728,18 @@ function renderLAN(s) {
     if (ns.rekeyed) status(ns.rekeyed, "err");
   })
     .catch((e) => { status(t(e.message), "err"); renderSettings(); });
+  // MAGPIE_ADDR on the network (Docker's image, a service that carried
+  // it) listens there whatever the switch says: the row says it is on, and
+  // what turns it off (rael_tao on X: Off, and still [::] after a restart)
+  if (s.onNetwork && !s.lan) {
+    const port = (s.addrEnv || "").split(":").pop() || String(s.port || 3425);
+    const on = segs([["off", t("Off")], ["on", t("On")]], "on", () => {});
+    for (const b of on.querySelectorAll("button")) b.disabled = true;
+    row(t("Share on local network"), s.inContainer
+      ? t("MAGPIE_ADDR={addr} listens on every address in this container: publish the port as -p 127.0.0.1:{port}:{port} to keep the gateway on this computer", { addr: s.addrEnv, port })
+      : t("MAGPIE_ADDR={addr} has the gateway listen on the network whatever is set here: set it to 127.0.0.1:{port}, or unset it, and restart magpie to keep the gateway on this computer", { addr: s.addrEnv, port }), "", on);
+    return;
+  }
   row(t("Share on local network"), t("Agents on other computers on this network, or through a tunnel to this one such as Cloudflare Tunnel, can use magpie’s models with a gateway key from Gateway"), "",
     segs([["off", t("Off")], ["on", t("On")]], s.lan ? "on" : "off", (v) => set({ on: v === "on" })));
   if (!s.lan) return;
@@ -771,7 +858,11 @@ function renderWebPage(asked) {
   const head = $("#webPageHead"), box = $("#webPageList");
   if (!box) return;
   head.hidden = box.hidden = web;
-  if (web) return;
+  // in a browser on the page, its passkeys stand in its place (passkeys.js)
+  if (web) {
+    if (!asked) window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {});
+    return;
+  }
   if (!asked) api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {});
   const s = webPageState;
   if (!s) return;
@@ -794,7 +885,8 @@ function renderWebPage(asked) {
     t("The app serves this window’s page with a key in its link, as magpie web does, while it runs. For a tunnel such as Cloudflare Tunnel, point it at http://127.0.0.1:{port}", { port: s.port }),
     segs([["", t("Off")], ["local", t("This computer")], ["lan", t("Local network")]], s.mode || "", (mode) => set({ mode }))).classList.add("web-page-mode");
   if (s.mode) {
-    const why = s.error ? el("div", "sub err", s.error.startsWith("port ") ? t("Port {p} is taken by another program, magpie web perhaps: magpie tries again every few seconds", { p: s.port }) : t(s.error))
+    const why = s.error ? el("div", "sub err", /^port \d+ is reserved by Windows/.test(s.error) ? portSays(s.error)
+      : s.error.startsWith("port ") ? t("Port {p} is taken by another program, magpie web perhaps: magpie tries again every few seconds", { p: s.port }) : t(s.error))
       : el("div", "sub say", s.serving ? t("Served; anyone with this link can change every setting") : t("Starting…"));
     const links = [s.link, ...(s.mode === "lan" ? s.network || [] : [])].filter(Boolean);
     const box2 = el("div", "web-page-links");
@@ -842,6 +934,8 @@ function remoteSays(m) {
   if (/turned the key away/.test(m)) return t("That magpie turned the key away: use the key in the link it printed");
   if (/doesn't let this computer in/.test(m)) return t("That magpie doesn’t let this computer in: add this computer’s address to its allowed addresses");
   if ((x = /^(\S+) is a name on the internet/.exec(m))) return t("{host} is a name on the internet: open it over https://, or the key crosses the network unencrypted", { host: x[1] });
+  if ((x = /^(\S+) isn't reached through Tailscale/.exec(m))) return t("{host} isn’t reached through Tailscale from this computer: turn Tailscale on, or open it over https://", { host: x[1] });
+  if ((x = /^(\S+) is a Tailscale address, which a Mac opens over https:\/\/ only/.exec(m))) return t("{host} is a Tailscale address, which a Mac opens over https:// only: type the machine’s .ts.net name, or open it over https://", { host: x[1] });
   if ((x = /^(\S+)'s certificate isn't trusted/.exec(m))) return t("{host}’s certificate isn’t trusted by this computer", { host: x[1] });
   if ((x = /^(\S+) doesn't answer/.exec(m))) return t("{host} doesn’t answer", { host: x[1] });
   if ((x = /^(\S+) answered .*not as a magpie page/.exec(m))) return t("{host} doesn’t answer as a magpie page: check the address and port (magpie web’s is 3430)", { host: x[1] });
@@ -878,7 +972,11 @@ function renderRemote(asked) {
   open.onclick = () => {
     open.disabled = true;
     api("remote", { url: addr.value, key: key.value })
-      .then((r) => { remoteState = r; remoteDraft = { url: null, key: "" }; renderRemote(true); })
+      .then((r) => {
+        remoteState = r; remoteDraft = { url: null, key: "" }; renderRemote(true);
+        // plain http over Tailscale (@baysonfox on X): its WireGuard encrypts the way
+        if (r.tailnet) status(t("Over Tailscale, which encrypts the connection"), "ok");
+      })
       .catch((e) => { open.disabled = false; status(remoteSays(e.message), "err"); });
   };
   for (const f of [addr, key]) f.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") open.onclick(); };

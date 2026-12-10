@@ -1,8 +1,8 @@
 // A key's balance typed by hand (tenacious_eagle on Discord): for a key
 // whose vendor tells no balance magpie can read, the user types what the
-// vendor's page says is left, and magpie counts down from it by what its
-// own usage prices the calls it sends on the key (provider/
-// key_balance_own.go). Typing it again sets it anew. It may be typed in
+// vendor's page says is left, and magpie counts down from it by what it
+// prices the calls on the key, here and on the computers sharing usage
+// (provider/key_balance_own.go). Typing it again sets it anew. It may be typed in
 // yuan ("¥100", or picked beside the field, which starts at the balance's
 // own currency, else Settings' one), and may refill each month, week or
 // day (Kelen_Yc on X).
@@ -41,7 +41,7 @@ function lastDay(s) {
 }
 const weekdayName = (d) => new Date(2026, 10, 1 + d).toLocaleDateString(intlLang(), { weekday: "long" }); // 2026-11-02 is a Monday
 function keyBalancePill(p, k) {
-  const b = k.balance, name = k.name || k.masked, cny = b?.currency === "cny";
+  const b = k.balance, name = keyShown(k), cny = b?.currency === "cny";
   const pill = el("button", "abal" + (b ? " set" : ""));
   pill.type = "button";
   pill.textContent = b ? t("≈{usd} left", { usd: b.left == null ? (cny ? "¥" : "$") + "…" : moneyText(b.left, cny) }) : t("Set balance");
@@ -61,7 +61,7 @@ function keyBalancePill(p, k) {
         set: moneyText(b.set, cny), when: new Date(b.from || b.at).toLocaleString(intlLang()),
         spent: moneyText(b.spent || 0, false) + (cny && b.rate ? " (" + moneyText((b.spent || 0) * b.rate, true) + ")" : ""),
       }),
-      b.left == null ? t("The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
+      b.left == null ? t(b.spentUnknown ? "Some synced usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
       b.refill && b.next ? t("Refills to {set} on {when}", { set: moneyText(b.set, cny), when: new Date(b.next).toLocaleString(intlLang(), { dateStyle: "medium" }) }) : "",
       ...xs.map((x) => t("Of it, {left} of the {set} typed {when} is spent first and counts through {last}", { left: x.left == null ? "…" : moneyText(x.left, cny), set: moneyText(x.set, cny),
         when: new Date(x.at).toLocaleString(intlLang()), last: dateText(x.last) })),
@@ -171,8 +171,16 @@ function keyBalancePill(p, k) {
     i.after(cur);
   };
   const day = (s) => { const n = Number(s.trim()); return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null; };
-  const monthly = () => pillNumber(pill, String(b.refill?.every === "month" ? b.refill.day : 1), "1–31", "abal-in", t("Refill day of the month"), day,
-    t("A day of the month is a whole number from 1 to 31"), b.refill?.every === "month" ? b.refill.day : null, (d) => refill({ every: "month", day: d }));
+  // the day typed between words that say it is the month's (feng on
+  // Discord): "Day [1] of each month", "每月 [1] 日", in each language's
+  // own order
+  const monthly = () => {
+    const box = el("span", "abal-day"), slot = el("span"), [before, after] = t("Day {day} of each month").split("{day}");
+    box.append(...before.trim() ? [el("span", "abal-day-w", before.trim())] : [], slot, ...after.trim() ? [el("span", "abal-day-w", after.trim())] : []);
+    pill.replaceWith(box);
+    pillNumber(slot, String(b.refill?.every === "month" ? b.refill.day : 1), "1–31", "abal-in abal-dn", t("Refill day of the month"), day,
+      t("A day of the month is a whole number from 1 to 31"), b.refill?.every === "month" ? b.refill.day : null, (d) => refill({ every: "month", day: d }));
+  };
   const weekly = () => openProtoMenu(pill, [1, 2, 3, 4, 5, 6, 7].map((d) => ({ v: d, name: weekdayName(d), literalName: true, note: "" })),
     b.refill?.every === "week" ? b.refill.day : 0, (d) => refill({ every: "week", day: d }), "Refills on", "sess-menu");
   pill.onclick = (e) => {

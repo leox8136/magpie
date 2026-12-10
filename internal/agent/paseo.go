@@ -28,7 +28,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-const paseoMark = "via magpie"
+const paseoMark = provider.ViaMagpie
 
 // paseoModels are magpie's models as Paseo's additionalModels entries.
 func paseoModels() []map[string]any {
@@ -36,18 +36,27 @@ func paseoModels() []map[string]any {
 	labels := listLabels("paseo")
 	rows := []map[string]any{}
 	seen := map[string]bool{}
-	for _, o := range viaMagpie("paseo", "") {
+	via := viaMagpieShared("paseo", "")
+	alike := map[string]int{}
+	for _, o := range via {
+		alike[cmp.Or(labels[o.Ref], o.Label, o.Value)]++
+	}
+	for _, o := range via {
 		id := provider.ClaudeSpelled(mark1M(o.Value))
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		note := strings.TrimSuffix(o.Note, " · "+paseoMark)
-		desc := paseoMark
-		if note != "" && note != paseoMark {
-			desc = note + " · " + paseoMark
+		// what the label doesn't say, as Claude Code's /model (#8645)
+		label := cmp.Or(labels[o.Ref], o.Label, o.Value)
+		desc := pickerNote(o, label, alike[label] > 1)
+		if !paseoOurs(map[string]any{"description": desc}) {
+			desc = cmp.Or(desc, paseoMark)
+			if desc != paseoMark {
+				desc += " · " + paseoMark
+			}
 		}
-		rows = append(rows, map[string]any{"id": id, "label": cmp.Or(labels[o.Ref], o.Label, o.Value), "description": desc})
+		rows = append(rows, map[string]any{"id": id, "label": label, "description": desc})
 	}
 	return rows
 }
@@ -107,6 +116,33 @@ func paseoWrite(path string, on bool) error {
 	return edit.SetJSON(path, edit.KV{Path: paseoKey, Value: out})
 }
 
+// paseoClaudeOff says Paseo has its Claude provider turned off, where
+// magpie's models are: agents.providers.claude.enabled is false. Paseo
+// reads a missing one as on (provider-registry.ts: override?.enabled ??
+// enabledByDefault ?? true, which Claude doesn't set), and a file it
+// can't parse (JSON.parse, a BOM stripped) or a value its schema refuses
+// is unknown, so not off (BoYanZh, #9088).
+func paseoClaudeOff(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var c struct {
+		Agents struct {
+			Providers struct {
+				Claude struct {
+					Enabled *bool `json:"enabled"`
+				} `json:"claude"`
+			} `json:"providers"`
+		} `json:"agents"`
+	}
+	if json.Unmarshal(edit.TrimBOM(b), &c) != nil {
+		return false
+	}
+	e := c.Agents.Providers.Claude.Enabled
+	return e != nil && !*e
+}
+
 func paseo(home string) *Agent {
 	dir := os.Getenv("PASEO_HOME")
 	if dir == "" {
@@ -123,7 +159,7 @@ func paseo(home string) *Agent {
 		return false
 	}
 	return &Agent{
-		ID: "paseo", Name: "Paseo", Icon: "generic", Aliases: []string{"getpaseo"},
+		ID: "paseo", Name: "Paseo", Icon: "paseo", Aliases: []string{"getpaseo"},
 		Dir: dir, Path: path,
 		detect: func() bool { return isDir(dir) },
 		Notice: func() string {
@@ -139,6 +175,10 @@ func paseo(home string) *Agent {
 			return paseoWrite(path, true)
 		},
 		ListsModels: true,
+		MenuIn: func() (string, bool) {
+			return "Claude Code", paseoClaudeOff(path)
+		},
+		MenuOf: "claude",
 		Fields: []Field{{
 			Key: "provider", Label: "provider",
 			Get: func() string {

@@ -32,6 +32,9 @@ var Vars = []string{
 	"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "COPILOT_PROVIDERS_CONFIG",
 	// Claude Code's temp folder, the images its sessions were given
 	"CLAUDE_CODE_TMPDIR",
+	// the Git Bash Claude Code runs hooks in on Windows, which magpie's split
+	// plugin hooks are written for
+	"CLAUDE_CODE_GIT_BASH_PATH",
 	// Zed, or a fork of it that keeps its settings (ZedG)
 	"MAGPIE_ZED_BIN", "MAGPIE_ZED_CONFIG_DIR", "MAGPIE_ZED_PROCESS_NAMES",
 	// Codex's state database, when it is kept apart from CODEX_HOME
@@ -50,12 +53,19 @@ var Vars = []string{
 	"PRIME_AGENT_CODING_AGENT_DIR",
 	// mu's agent folder (agentDirFor in kyrn/bin/mu.mjs), KYRN_ its old name
 	"MU_AGENT_DIR", "KYRN_AGENT_DIR", "MU_CODING_AGENT_DIR", "KYRN_CODING_AGENT_DIR",
-	// StepCode: config root resolution and folder overrides
-	"STEP_CODING_AGENT_DIR", "STEPCODE_CONFIG_DIR",
+	// the folder Feynman's .feynman goes in (getFeynmanHome in
+	// src/config/paths.ts)
+	"FEYNMAN_HOME",
+	// StepCode: config root resolution and folder overrides, and the folder
+	// it keeps its sessions in instead
+	"STEP_CODING_AGENT_DIR", "STEPCODE_CONFIG_DIR", "STEP_CODING_AGENT_SESSION_DIR",
 	// MothX's config folder ($MOTHX_DIR/settings.json)
 	"MOTHX_DIR",
 	// Kiro Crew's CLI search path adds $BUN_INSTALL/bin
 	"BUN_INSTALL",
+	// the package caches the MCP check reads a runner's server from
+	// (library/mcp_scan.go): npm's (npx), bun's and uv's
+	"NPM_CONFIG_CACHE", "BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR",
 	// Shelley's socket ($SHELLEY_SOCKET), which magpie tells it through
 	"SHELLEY_SOCKET",
 	// PenguinHarness's data root and the Project its CLI works in
@@ -69,6 +79,8 @@ var Vars = []string{
 	"QODER_CONFIG_DIR", "QODERCN_CONFIG_DIR",
 	// Grok: its home, and where its CLI is installed
 	"GROK_HOME", "GROK_BIN_DIR",
+	// Kigi's home (its config.toml), ~/.kigi without it
+	"KIGI_SHARE_DIR",
 	// Grok App's data folder (its agent-home/config.toml), else the OS's app-data one
 	"GROK_APP_HOME",
 	// Kimi Code and its shared folder
@@ -86,15 +98,24 @@ var Vars = []string{
 	"OMB_DATA_DIR",
 	// Avibe's home (its config/config.json and its control socket), ~/.avibe without it
 	"AVIBE_HOME",
+	// context-mode's data folder (its projects/*/context.db), ~/.context-mode
+	// without it
+	"CONTEXT_MODE_DATA_DIR",
 	// Kun's data folder (its runtime.json and model-connections.v2.json),
 	// ~/.kun/data without it
 	"KUN_DATA_DIR",
+	// Nowledge Mem's config folder (its remote_llm.json), and where its
+	// backend listens (the nmem CLI's), 127.0.0.1:14242 without it
+	"NMEM_APP_CONFIG_DIR",
+	"NMEM_API_URL",
 	// AstrBot's root, the folder holding its data/ (else ~/.astrbot, the desktop app's)
 	"ASTRBOT_ROOT",
 	// Dim alpha's folder (dima), ~/.dimcode-alpha without it
 	"DIMCODE_HOME",
 	// Mistral Vibe's folder (config.toml, skills, AGENTS.md), ~/.vibe without it
 	"VIBE_HOME",
+	// Bub's folder (config.yml, mcp.json), ~/.bub without it
+	"BUB_HOME",
 	// jcode's folder, ~/.jcode without it
 	"JCODE_HOME",
 	// OpenClaw: its config file, its state folder (openclaw.json in it), a
@@ -102,6 +123,8 @@ var Vars = []string{
 	"OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "OPENCLAW_PROFILE", "OPENCLAW_HOME",
 	// MiMo Code, MiniMax Code, OpenHanako, Hermes, dsh, WorkBuddy, CodeBuddy Code
 	"MIMOCODE_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "HANA_HOME", "PASEO_HOME", "HERMES_HOME", "DSH_HOME",
+	// dsh-web's search provider, which magpie leaves to the user when set
+	"DSH_WEB_SEARCH_PROVIDER",
 	"WORKBUDDY_CONFIG_DIR", "CODEBUDDY_CONFIG_DIR",
 	// DS Bot's data folder, and its Electron userData holding locations.json
 	"DS_BOT_HOME", "DS_BOT_SHELL_DATA",
@@ -124,6 +147,9 @@ var Vars = []string{
 	"XDG_STATE_HOME",
 	// PI-Desktop's data folder, where Sessions reads its chat titles
 	"PI_DESKTOP_DATA_DIR",
+	// PI-Desktop's user-wide folder (~/.agents without it), its MCP
+	// servers and skills in it
+	"PI_DESKTOP_AGENTS_DIR",
 	// Mister Morph's config file
 	"MISTER_MORPH_CONFIG",
 	// T3 Code's base folder (its settings in userdata/)
@@ -157,6 +183,9 @@ var Vars = []string{
 	// cargo's folder, whose bin holds an rtk cargo installed: the Library
 	// finds rtk there and upgrades it with cargo (cargoBins)
 	"CARGO_HOME",
+	// claude-mem's data folder, its claude-mem.db in it, which the Memory
+	// page imports from (internal/claudemem); ~/.claude-mem without it
+	"CLAUDE_MEM_DATA_DIR",
 	// Google Cloud's credentials file and gcloud's folder, which Vertex AI's
 	// tokens are minted from (and Gemini CLI's own, on Vertex AI)
 	"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
@@ -170,6 +199,7 @@ var Vars = []string{
 var NotPaths = map[string]bool{
 	"PI_PROFILE": true, "OMP_PROFILE": true,
 	"WINDSURF_API_SERVER_URL": true, "ZCODE_CREDENTIAL_SECRET": true,
+	"AGY_LLM_GATEWAY_URL": true, "NMEM_API_URL": true,
 	"PI_CONFIG_DIR": true, "OPENCODE_DB": true,
 	"STEPCODE_CONFIG_DIR": true,
 	"MAGPIE_ZED_BIN":      true, "MAGPIE_ZED_PROCESS_NAMES": true,

@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
@@ -27,7 +30,9 @@ import (
 // /codex/models lists.
 
 // codexSign authenticates a request to the ChatGPT backend with the
-// tokens token hands out, and says it comes from Codex CLI.
+// tokens token hands out, and says it comes from the Codex client whose
+// turn it is (keepCodexClient), else from the one set in Settings, Codex
+// CLI by default.
 func codexSign(token func(context.Context) (tok, accountID string, err error)) func(context.Context, *http.Request, []byte) error {
 	return func(ctx context.Context, req *http.Request, body []byte) error {
 		tok, accountID, err := token(ctx)
@@ -43,14 +48,60 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 		// the client whose request this is (its version header, relayed)
 		ver := newerVersion(codexVersion(), req.Header.Get("version"))
 		req.Header.Set("version", ver)
-		codexClientHeaders(req.Header, ver)
+		if !keepCodexClient(req.Header, ver) {
+			codexClientHeaders(req.Header, ver)
+		}
 		if body == nil {
 			return nil
 		}
 		req.Header.Set("Accept", "text/event-stream")
 		sessionHeaders(req.Header, body)
+		if strings.HasSuffix(req.URL.Path, "/responses") {
+			CodexRoutingHint(req.Header, body)
+		}
 		return nil
 	}
+}
+
+// CodexRoutingHintHeader is the header Codex names a turn's model and
+// service tier in for the ChatGPT backend.
+const CodexRoutingHintHeader = "X-Codex-Routing-Hint"
+
+// CodexRoutingHint says in h the model and service tier body goes out at,
+// as Codex 0.17x says them on each turn to the ChatGPT backend (codex-rs
+// core/src/client.rs build_routing_hint_header, over HTTP and in the
+// WebSocket's handshake): "model=<model>;tier=<service_tier>", or
+// "model=<model>" with no tier. Codex sends none with the guardian's
+// reviews (x-codex-guardian: reviewer), nor with a request through a
+// provider of its own (model_provider = "magpie"), which is how a Codex
+// not signed in to ChatGPT reaches magpie's accounts.
+//
+// It is said from the body that goes, not taken from Codex's: magpie
+// changes the tier on the way (the Codex service tier setting, Ultrafast
+// sent as priority to an account whose plan lacks it, a model without it,
+// the Ultra pick) and the model too (a fallback, a group), and a hint
+// naming the tier or model the body doesn't ask is not what Codex ever
+// sends (PaulT on Discord: gpt-6.2-astra at Ultrafast on two Pro accounts
+// kept answering 529 server_is_overloaded).
+func CodexRoutingHint(h http.Header, body []byte) {
+	h.Del(CodexRoutingHintHeader)
+	if h.Get("X-Codex-Guardian") == "reviewer" {
+		return
+	}
+	model := gjson.GetBytes(body, "model")
+	if model.Type != gjson.String || model.Str == "" {
+		return
+	}
+	v := "model=" + model.Str
+	if tier := gjson.GetBytes(body, "service_tier"); tier.Type == gjson.String && tier.Str != "" {
+		v += ";tier=" + tier.Str
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return
+		}
+	}
+	h.Set(CodexRoutingHintHeader, v)
 }
 
 // codexClientHeaders are what every request Codex CLI makes carries,
@@ -72,6 +123,52 @@ func codexClientHeaders(h http.Header, ver string) {
 	}
 	h.Set("originator", "codex_cli_rs")
 	h.Set("User-Agent", codexUserAgent(ver))
+}
+
+// CodexOwnClient says originator and ua, a request's, name one of OpenAI's
+// own Codex clients as each sends itself: an originator beginning "codex"
+// (codex_cli_rs, codex_exec, codex_vscode, Codex Desktop…) and a
+// User-Agent beginning with it and its version, as codex-rs builds both
+// (login/src/auth/default_client.rs). An app that runs Codex under its
+// own name (an ACP adapter, VS Code's agent host) is not one.
+func CodexOwnClient(originator, ua string) bool {
+	o := strings.TrimSpace(originator)
+	return strings.HasPrefix(strings.ToLower(o), "codex") && strings.HasPrefix(ua, o+"/")
+}
+
+// keepCodexClient keeps the originator and User-Agent of the Codex client
+// whose turn h carries (CodexOwnClient), its version in the User-Agent
+// made ver, the version header's; false, and nothing changed, when the
+// user chose a client in Settings or the turn names none of Codex's.
+//
+// AdamLin on Discord: the Codex app's turns on gpt-6.2-sol at max, through
+// magpie's four ChatGPT accounts, ended on 529 server_is_overloaded, and
+// never with the app talking to ChatGPT itself. Through the accounts they
+// went out as codex_cli_rs, magpie's default, where the app says "Codex
+// Desktop", and the backend routes some models by the originator
+// (35aaaa4b9, ouhthuo on X). A turn relayed as it came to the app's own
+// sign-in kept the app's name; one magpie's accounts served did not.
+func keepCodexClient(h http.Header, ver string) bool {
+	if CodexClient() != "" {
+		return false
+	}
+	o := strings.TrimSpace(h.Get("originator"))
+	ua := h.Get("User-Agent")
+	if !CodexOwnClient(o, ua) {
+		return false
+	}
+	rest := ua[len(o)+1:]
+	m := claudeSemverRE.FindStringIndex(rest)
+	if m == nil || m[0] != 0 {
+		return false
+	}
+	end := m[1] // past a pre-release's tag too (0.174.0-alpha.2)
+	for end < len(rest) && rest[end] != ' ' {
+		end++
+	}
+	h.Set("originator", o)
+	h.Set("User-Agent", o+"/"+ver+rest[end:])
+	return true
 }
 
 // codexDesktopOriginator is the originator the Codex app gives
@@ -305,14 +402,25 @@ func codexInstructions(model string) string {
 // streams only, keeps nothing (so its items carry no ids), carries Codex's
 // instructions — the client's own riding first in the input — and rejects
 // the sampling knobs, explicit cache options and any service tier but
-// Fast's and Ultrafast's.
+// Fast's ("fast" sent as "priority") and Ultrafast's.
 func codexBody(body []byte) []byte {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil || m == nil {
-		return body
+	m, ok := decodeObject(body)
+	if !ok {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil || m == nil {
+			return body
+		}
 	}
+	if out := codexBodyOf(m); out != nil {
+		return out
+	}
+	return body
+}
+
+// codexBodyOf is codexBody's request from the body's decoded object, or
+// nil if it can't be encoded.
+func codexBodyOf(m map[string]any) []byte {
 	// prompt_cache_options, which pi-ai sends as {"mode":"explicit"}: the
 	// ChatGPT backend turns it away on every model it serves ("is not
 	// supported on this model", 400, tried 2026-10-14 on gpt-5.5,
@@ -321,8 +429,12 @@ func codexBody(body []byte) []byte {
 	for _, k := range []string{"max_output_tokens", "max_completion_tokens", "temperature", "top_p", "previous_response_id", "user", "safety_identifier", "prompt_cache_options"} {
 		delete(m, k)
 	}
-	// Codex's Fast mode sends "priority", its Ultrafast "ultrafast"; any
-	// other tier stays out
+	// Codex's Fast mode sends "priority", its Ultrafast "ultrafast"; its
+	// older word for Fast, "fast", goes as Codex sends it (Archivemylife
+	// on X); any other tier stays out
+	if m["service_tier"] == "fast" {
+		m["service_tier"] = "priority"
+	}
 	if t := m["service_tier"]; t != "priority" && t != "ultrafast" {
 		delete(m, "service_tier")
 	}
@@ -354,9 +466,16 @@ func codexBody(body []byte) []byte {
 		if firstLine(own) == firstLine(codex) {
 			codex = own
 		} else {
-			input = append([]any{map[string]any{"type": "message", "role": "developer",
-				"content": []any{map[string]any{"type": "input_text", "text": own}}}}, input...)
+			input = append([]any{DeveloperMessage(own)}, input...)
 		}
+	}
+	if codex != "" && InstructionsAfterInput(model) {
+		// GPT-6.2 reads top-level instructions after the input, so they
+		// went uncached every turn; they go first in the input, where
+		// Codex puts its own (BaseInstructionsFragment)
+		input = append([]any{DeveloperMessage(codex)}, input...)
+		codex = ""
+		delete(m, "instructions")
 	}
 	if input == nil {
 		input = []any{}
@@ -372,6 +491,9 @@ func codexBody(body []byte) []byte {
 	// a call's name the backend refuses, in a history another provider's
 	// model wrote, turned the whole request away (codex_names.go)
 	codexToolNames(m)
+	// and a tool's schema the backend's strict mode can't compile, a
+	// oneOf above all, turned it away too (codex_strict.go)
+	codexToolStrict(m)
 	if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
 	}
@@ -402,9 +524,43 @@ func codexBody(body []byte) []byte {
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
-		return body
+		return nil
 	}
 	return out
+}
+
+// InstructionsAfterInput says model is one OpenAI reads a request's
+// top-level instructions for after its input, not before it: GPT-6.2 and
+// later ("Starting with GPT-6.2, models append top-level instructions
+// after input and bill those tokens at the uncached input rate",
+// developers.openai.com/api/docs/guides/prompt-caching). Sent so, they
+// end the prompt the cache keeps, and from the second turn on what is
+// cached ends where the last turn's input did: on a ChatGPT account
+// gpt-6.2-sol had 1,920 of 8,271 input tokens cached on a third turn with
+// Codex's instructions on top, 6,016 with them first in the input
+// (gpt-6-sol cached 5,632 of 6,843 with them on top). Such a model is
+// sent its instructions as a developer message first in the input, which
+// is where Codex puts its own on every model.
+func InstructionsAfterInput(model string) bool {
+	if i := strings.LastIndexByte(model, '/'); i >= 0 {
+		model = model[i+1:]
+	}
+	g := gptVersionRE.FindStringSubmatch(strings.ToLower(model))
+	if g == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(g[1])
+	minor, _ := strconv.Atoi(g[2]) // "" (gpt-7) is 0
+	return major > 6 || major == 6 && minor >= 2
+}
+
+var gptVersionRE = lazyre.New(`^gpt-(\d+)(?:\.(\d+))?(?:$|-)`)
+
+// DeveloperMessage is text as a Responses developer message, as Codex
+// sends its base instructions in the input.
+func DeveloperMessage(text string) map[string]any {
+	return map[string]any{"type": "message", "role": "developer",
+		"content": []any{map[string]any{"type": "input_text", "text": text}}}
 }
 
 // conversationKey names the conversation a request belongs to, for a client

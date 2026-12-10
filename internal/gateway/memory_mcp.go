@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/access"
 	// search by meaning, when switched on (memory.Semantic)
 	_ "github.com/yetone/magpie/internal/memembed"
 	"github.com/yetone/magpie/internal/memory"
@@ -42,6 +43,12 @@ const MemoryMCPPath = "/mcp/magpie/memory"
 const (
 	MemoryCwdHeader    = "X-Magpie-Cwd"
 	MemoryClientHeader = "X-Magpie-Mcp-Client"
+	// MemoryProject*Header carry the project the memory stdio bridge found on
+	// the agent's computer. They are used only for a remote request that has
+	// already passed the Memory gateway-key permission check.
+	MemoryProjectKeyHeader  = "X-Magpie-Memory-Project-Key"
+	MemoryProjectNameHeader = "X-Magpie-Memory-Project-Name"
+	MemoryProjectRootHeader = "X-Magpie-Memory-Project-Root"
 )
 
 const (
@@ -54,16 +61,29 @@ const (
 const memoryServerName = "magpie-memory"
 
 func (s *Server) memoryMCP(w http.ResponseWriter, r *http.Request) {
-	// what is known about this computer's user, and what goes into every
-	// agent's instructions here (the digest): only an agent on this
-	// computer reads or writes it, as the hub gives it (HereOnly). Another
-	// computer's gateway key, which may be a friend's, and a web page,
-	// even one Settings lists, are turned away.
-	if !local(r) || fromBrowser(r) {
-		http.Error(w, "magpie's memory MCP server answers the agents on this computer alone", http.StatusForbidden)
+	if !memoryReaches(r) {
+		http.Error(w, "magpie's memory MCP server answers the agents on this computer, and another computer's only while magpie is shared and by a gateway key let use Magpie Memory (the key's ··· › Advanced in magpie's gateway keys, or `magpie gateway-key memory <id> on`); never a web page", http.StatusForbidden)
 		return
 	}
 	serveMCP(w, r, "magpie's memory", memoryServerName, 1<<20, s.memoryMCPCall)
+}
+
+// memoryReaches is whether r may read and write magpie's memory: what is
+// known about this computer's user, and what goes into every agent's
+// instructions here (the digest). An agent on this computer may; another
+// computer's only while magpie is shared, by a gateway key the user let
+// use it themselves (access.Key.Memory, Niapyaya on X: an agent on a
+// remote machine saving to it), as the hub gives it (HubVisitor's
+// Memory). Any other key, which may be a friend's and uses every MCP
+// server unless held to some, and a web page, one Settings lists and that
+// sends a key included, are turned away. From elsewhere a page is told by
+// hubFromPage, not fromBrowser, whose Sec-Fetch-Mode Node's fetch sends
+// too (#5522): the MCP SDK's own transport, which a remote agent uses.
+func memoryReaches(r *http.Request) bool {
+	if local(r) {
+		return !fromBrowser(r)
+	}
+	return sharedWith(r) && access.Caller(r.Context()).Memory && !hubFromPage(r)
 }
 
 var memoryKinds = strings.Join(memory.Kinds, ", ")
@@ -87,12 +107,19 @@ func memoryMCPTools() []any {
 				},
 			},
 			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": false},
+			// declared whole, never behind the agent's own tool search
+			// (hubAlwaysLoaded): Codex, Antigravity and agy show a deferred
+			// server's tools by name only, and their agents never searched
+			// memory, its "when starting work" unread (af3g453f on X)
+			"_meta": hubAlwaysLoadMeta(),
 		},
 		map[string]any{
 			"name":  memorySaveTool,
 			"title": "Save memory",
 			"description": "Remembers one thing for later conversations, in every agent: what the user asks you to remember, a preference or rule they state, a correction they make, a fact about them or the project that will still hold next time. " +
-				"One fact per memory, written so it reads on its own. Don't save what is in the code or its history, a task's progress, or secrets. Saving what is already remembered merges into it; with id, changes that memory.",
+				"One fact per memory, written so it reads on its own. Don't save what is in the code or its history, a task's progress, or secrets. " +
+				"Memory is for what holds for the user across projects. A rule, convention or fact of one project belongs in that project's own instruction files or docs (AGENTS.md and the like) when it keeps them: offer to write it there instead, and don't save what they already say or what disagrees with them. " +
+				"Saving what is already remembered merges into it; with id, changes that memory.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -141,7 +168,7 @@ func (s *Server) memoryMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 			"protocolVersion": mcpVersion(m),
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": memoryServerName, "title": "Magpie Memory", "version": Version},
-			"instructions":    "Memory shared by every agent the user works with. Search it before asking the user something they may have said before; save what they ask to be remembered, and preferences, rules and corrections they state; forget what they say no longer holds.",
+			"instructions":    "Memory shared by every agent the user works with. Search it when starting a task, and before asking the user something they may have said before; save what they ask to be remembered, and preferences, rules and corrections they state; forget what they say no longer holds.",
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -247,6 +274,9 @@ type memoryCaller struct {
 	agentFrom, projectFrom string
 	// asked is the project argument the call named ("" for none)
 	asked bool
+	// elsewhere: dir is on the agent's computer, as its memory bridge
+	// named it, not a folder here to look in
+	elsewhere bool
 }
 
 // memoryCallerOf is the caller of r: the agent its key or User-Agent
@@ -254,7 +284,8 @@ type memoryCaller struct {
 // the project of the folder the hub's _meta names, else the folder `magpie
 // mcp memory` runs in, else the one the agent says when asked (roots/list)
 // or the Codex turn names. An agent on another computer has no folder
-// here.
+// here: the project its `magpie mcp memory` found there, named in
+// MemoryProject*Header, is taken instead (#8880).
 func memoryCallerOf(r *http.Request, rawMeta json.RawMessage) memoryCaller {
 	var meta hubCallMeta
 	var extra struct {
@@ -287,6 +318,41 @@ func memoryCallerOf(r *http.Request, rawMeta json.RawMessage) memoryCaller {
 		}
 	}
 	if !local(r) {
+		// A remote agent's folder is not on this computer, so ProjectOf cannot
+		// inspect it. The memory bridge computed this metadata locally. The
+		// request has already passed memoryReaches, which requires a key the
+		// user explicitly enabled for Memory. Such a caller could name any
+		// known project with the project argument already; a folder-only
+		// project is kept apart under its key (#8880).
+		key := strings.TrimSpace(r.Header.Get(MemoryProjectKeyHeader))
+		keyID := access.Caller(r.Context()).KeyID
+		if strings.HasPrefix(key, "dir:") && keyID == "" {
+			key = "" // no key of its own to keep it apart under
+		}
+		if key != "" && len(key) <= 512 && !strings.ContainsAny(key, "\r\n") {
+			name := strings.TrimSpace(r.Header.Get(MemoryProjectNameHeader))
+			if len(name) > 256 || strings.ContainsAny(name, "\r\n") {
+				name = ""
+			}
+			root := strings.TrimSpace(r.Header.Get(MemoryProjectRootHeader))
+			if len(root) > 4096 || strings.ContainsAny(root, "\r\n") {
+				root = ""
+			}
+			// A path-only project has no repository identity to share. Keep it
+			// separate for each gateway key so remote paths cannot collide with
+			// this computer or another user's remote project.
+			if strings.HasPrefix(key, "dir:") {
+				key = "dir:remote:" + keyID + ":" + strings.TrimPrefix(key, "dir:")
+			}
+			if name == "" {
+				name = filepath.Base(strings.TrimRight(key, "/"))
+			}
+			c.project = &memory.Project{Key: key, Name: name}
+			if root != "" {
+				c.project.Roots = []string{root}
+			}
+			c.dir, c.projectFrom, c.elsewhere = root, "the project named by the remote memory bridge", true
+		}
 		return c
 	}
 	var dirs []string
@@ -359,7 +425,7 @@ func (c memoryCaller) inProject(arg string) (memoryCaller, error) {
 		if p == nil {
 			return c, false
 		}
-		c.project, c.dir, c.projectFrom, c.asked = p, d, "the project argument (a folder)", true
+		c.project, c.dir, c.projectFrom, c.asked, c.elsewhere = p, d, "the project argument (a folder)", true, false
 		return c, true
 	}
 	if filepath.IsAbs(arg) {
@@ -385,13 +451,14 @@ func (c memoryCaller) inProject(arg string) (memoryCaller, error) {
 	}
 	if len(byName) == 1 {
 		p := byName[0]
-		c.project, c.dir, c.projectFrom, c.asked = &memory.Project{Key: p.Key, Name: p.Name, Roots: p.Roots}, "", "the project argument (a key)", true
+		c.project, c.dir, c.projectFrom, c.asked, c.elsewhere = &memory.Project{Key: p.Key, Name: p.Name, Roots: p.Roots}, "", "the project argument (a key)", true, false
 		if len(p.Roots) > 0 {
 			c.dir = p.Roots[len(p.Roots)-1]
 		}
 		return c, nil
 	}
-	if c.dir != "" {
+	// a folder relative to the agent's own, unless that is on its computer
+	if c.dir != "" && !c.elsewhere {
 		if out, ok := folder(filepath.Join(c.dir, arg)); ok {
 			return out, nil
 		}
@@ -553,7 +620,7 @@ func memoryLine(m *memory.Memory, c memoryCaller) string {
 	if m.Pinned {
 		l += ", pinned"
 	}
-	l += ", " + memoryStamp(m.Updated) + ": " + strings.Join(strings.Fields(m.Text), " ")
+	l += ", " + memoryStamp(m.Updated) + ": " + memory.Indented(m.Text, "  ")
 	if m.Why != "" {
 		l += " (why: " + strings.Join(strings.Fields(m.Why), " ") + ")"
 	}
@@ -593,8 +660,10 @@ func memorySave(c memoryCaller, a memoryArgs) (string, error) {
 		}
 	}
 	if which == "" && a.ID == "" {
+		// by kind (memory.DefaultScope); a save naming no kind holds
+		// everywhere
 		which = "global"
-		if c.project != nil && !slices.Contains([]string{"", memory.Profile, memory.Preference, memory.Rule}, kind) {
+		if kind != "" && memory.DefaultScope(kind, c.project) != memory.Global {
 			which = "project"
 		}
 	}
@@ -648,7 +717,50 @@ func memorySave(c memoryCaller, a memoryArgs) (string, error) {
 	if !added {
 		return "Already remembered, merged: " + memoryLine(m, c), nil
 	}
-	return "Remembered: " + memoryLine(m, c), nil
+	return "Remembered: " + memoryLine(m, c) + projectFilesNote(c, m), nil
+}
+
+// projectInstructionFiles are the files, under a project's root, an agent
+// reads the project's own instructions from.
+var projectInstructionFiles = []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md", ".cursorrules"}
+
+// projectFilesNote points a save that belongs in the project's own
+// instruction files there: a project's rules kept in memory too disagree
+// with those files once the files are tidied (flying_crp on X). It is for
+// a memory of the caller's project, or a rule or procedure kept for
+// everyone, saved in a project that keeps such files; "" otherwise. It
+// names only the files found, never this app nor a vendor.
+func projectFilesNote(c memoryCaller, m *memory.Memory) string {
+	// a remote agent's project files are on its computer, not here
+	if c.project == nil || m == nil || c.elsewhere {
+		return ""
+	}
+	inProject := m.Scope == memory.ScopeOf(c.project)
+	switch {
+	case inProject && m.Kind != memory.Profile && m.Kind != memory.Preference:
+	case m.Scope == memory.Global && (m.Kind == memory.Rule || m.Kind == memory.Procedure):
+	default:
+		return ""
+	}
+	var found []string
+	for _, root := range c.project.Roots {
+		for _, f := range projectInstructionFiles {
+			if fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(f))); err == nil && !fi.IsDir() {
+				found = append(found, f)
+			}
+		}
+		if len(found) > 0 {
+			break
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	files := strings.Join(found, ", ")
+	if inProject {
+		return "\nThis project keeps its own instructions in " + files + ". A rule or fact of the project is better written there, where everyone working on it reads it and it is kept up to date with the project: offer the user to add it there, and forget this memory once it is."
+	}
+	return "\nIf this holds only in this project, it belongs in the project's own " + files + " rather than in memory: offer the user to add it there, and forget this memory once it is."
 }
 
 func memoryForget(a memoryArgs) (string, error) {
@@ -660,7 +772,7 @@ func memoryForget(a memoryArgs) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "Forgotten: [" + m.ID + "] " + strings.Join(strings.Fields(m.Text), " "), nil
+	return "Forgotten: [" + m.ID + "] " + memory.Indented(m.Text, "  "), nil
 }
 
 // memoryStamp is when a memory was last changed, in the reader's own zone

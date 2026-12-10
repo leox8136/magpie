@@ -55,6 +55,10 @@ func TestGeminiModelPathKeepsSlashes(t *testing.T) {
 		"a//b":                       "a%2F%2Fb",
 		"/abs":                       "%2Fabs",
 		"trail/":                     "trail%2F",
+		// the models/ Google's lists name a model by is the path's own
+		"models/gemini-nano-banana-2.1": "gemini-nano-banana-2.1",
+		"models/example/model-demo":     "example/model-demo",
+		"models/../x":                   "..%2Fx",
 	} {
 		if got := GeminiModelPath(in); got != want {
 			t.Errorf("GeminiModelPath(%q) = %q, want %q", in, got, want)
@@ -292,7 +296,7 @@ func TestGeminiAsked(t *testing.T) {
 			t.Errorf("Base(Gemini) of %q = %q, want %q", in, got, want)
 		}
 	}
-	if got, _ := tiny(Provider{Gemini: "https://api.wandapi.ai"}, Gemini, "gemini-3.8-flash"); got != "https://api.wandapi.ai/v1beta/models/gemini-3.8-flash:generateContent" {
+	if got, _ := tiny(context.Background(), Provider{Gemini: "https://api.wandapi.ai"}, Gemini, "gemini-3.8-flash"); got != "https://api.wandapi.ai/v1beta/models/gemini-3.8-flash:generateContent" {
 		t.Errorf("a model's test asks %s", got)
 	}
 }

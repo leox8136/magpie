@@ -77,7 +77,7 @@ mkdir -p "$proj"
 f="$proj/$sid.jsonl"
 had=$(cat "$f" 2>/dev/null | wc -l | tr -d ' ')
 echo '{"type":"system","subtype":"init","session_id":"'$sid'"}'
-n=0; m=0
+n=0; m=0; pending=
 say() {
   m=$((m+1))
   echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","usage":{"input_tokens":1}}}}'
@@ -86,7 +86,9 @@ say() {
   echo '{"type":"stream_event","event":{"type":"message_stop"}}'
   echo '{"type":"assistant","uuid":"a'$$'-'$m'","sessionId":"'$sid'","message":{"id":"m'$$'-'$m'","role":"assistant","content":[{"type":"text","text":"'"$1"'"}]}}' >> "$f"
   if [ -f `+logs+`/late ]; then sleep 1; fi
-  echo '{"type":"assistant","uuid":"a'$$'-'$m'","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","content":[{"type":"text","text":"'"$1"'"}]}}'
+  reply='{"type":"assistant","uuid":"a'$$'-'$m'","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","content":[{"type":"text","text":"'"$1"'"}]}}'
+  if [ "$m" = 1 ] && [ -f `+logs+`/defer-first-line ]; then pending=$reply; return; fi
+  echo "$reply"
   echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
 }
 while read -r line; do
@@ -95,6 +97,11 @@ while read -r line; do
     echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'"}}'
     continue ;;
   esac
+  if [ -n "$pending" ]; then
+    echo "$pending"
+    echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
+    pending=
+  fi
   n=$((n+1))
   echo "told $line" >> $log
   echo '{"type":"user","uuid":"u'$$'-'$n'","sessionId":"'$sid'","message":{"role":"user","content":"x"}}' >> "$f"
@@ -482,7 +489,9 @@ func TestClaudeInteractiveSideQuestionAfterAFirstReplyOfWordsKeepsTheReply(t *te
 func TestClaudeShelvedSideQuestionAfterAFirstReplyOfWordsKeepsTheReply(t *testing.T) {
 	h := newPrefixHarness(t)
 	h.interactive()
-	if err := os.WriteFile(filepath.Join(h.logs, "late"), nil, 0o600); err != nil {
+	// Deliver the first assistant line only after the side question reaches
+	// the stand-in, regardless of how long the client took to send it.
+	if err := os.WriteFile(filepath.Join(h.logs, "defer-first-line"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tools := `"tools":` + prefixTools + `,`
@@ -588,6 +597,14 @@ func TestClaudeCutReplyKeepsTheWholeReply(t *testing.T) {
 		`{"parentUuid":"u2","isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","message":{"id":"msg_01C","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"run the tests"}],"stop_reason":"end_turn"},"requestId":"req_3","type":"assistant","uuid":"a4","timestamp":"2026-11-03T10:00:08.000Z"}`,
 	}
 	lines := strings.Join(rows, "\n") + "\n"
+	partial := strings.Join(rows[:5], "\n") + "\n"
+	if end := cutAfterReply([]byte(partial), "msg_01B", true); end >= 0 {
+		t.Fatalf("accepted an incomplete reply at %d", end)
+	}
+	complete := partial + rows[5] + "\n"
+	if end := cutAfterReply([]byte(lines), "msg_01B", true); end != len(complete) {
+		t.Fatalf("completed reply ends at %d, want %d", end, len(complete))
+	}
 	if err := os.WriteFile(filepath.Join(dir, "S.jsonl"), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}

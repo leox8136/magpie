@@ -26,7 +26,10 @@ import (
 
 // hello is the line pf-serve writes once the model is loaded.
 type hello struct {
-	Device   string `json:"device"`
+	Device string `json:"device"`
+	// ID is the GPU's ggml id ("Vulkan1"), what PF_DEVICE takes; pf-serve
+	// before pf-v5 says none
+	ID       string `json:"id"`
 	GPU      bool   `json:"gpu"`
 	MS       int    `json:"ms"`
 	GPUError string `json:"gpuError"`
@@ -175,7 +178,18 @@ type candidate struct {
 // A CPU without what pf-serve is built for runs pf-serve-base, on the
 // CPU alone: pf-serve-vulkan is built like pf-serve, and would end the
 // same way.
+//
+// On Windows on Arm pf-serve runs emulated (onArmWindows): on the CPU,
+// since the x64 pf-serve-vulkan has no x64 Vulkan driver to load there,
+// pf-serve and then pf-serve-base, for an emulation without AVX2.
 func candidates(cpu bool) []candidate {
+	if onArmWindows() {
+		out := []candidate{{exe("pf-serve"), true}}
+		if _, err := os.Stat(exe("pf-serve-base")); err == nil {
+			out = append(out, candidate{exe("pf-serve-base"), true})
+		}
+		return out
+	}
 	if !fullX86() {
 		if _, err := os.Stat(exe("pf-serve-base")); err == nil {
 			return []candidate{{exe("pf-serve-base"), true}}
@@ -220,7 +234,8 @@ func start(cpu bool, stop <-chan struct{}) (*helper, error) {
 	}()
 	var errs []error
 	gpuLost := ""
-	for _, c := range candidates(cpu) {
+	// the CPU the user picked (chosenDevice) is never left for the GPU
+	for _, c := range candidates(cpu || chosenDevice() == CPU) {
 		h, err := startOne(c.path, c.cpu, stop)
 		if err == nil {
 			if gpuLost != "" {
@@ -275,11 +290,34 @@ func startOne(path string, cpu bool, stop <-chan struct{}) (*helper, error) {
 	// slower. A PF_MOE_CHUNK the user set is inherited through Environ.
 	if cpu {
 		cmd.Env = append(cmd.Env, "PF_DEVICE=cpu")
+	} else if d := chosenDevice(); deviceID.MatchString(d) {
+		// the GPU the user picked; one that isn't there, or doesn't
+		// load, leaves pf-serve its own pick, and the CPU after it.
+		// pf-serve before pf-v5 reads cpu alone, and runs on its own
+		// pick still, until upgrade fetches serveTag's.
+		cmd.Env = append(cmd.Env, "PF_DEVICE="+d)
 	}
 	wait := loadTimeout
 	if !cpu {
 		wait = gpuLoadTimeout
 	}
+	h, err := startHelper(cmd, wait, onWhat(cpu), stop)
+	if err != nil {
+		// the name it was given ("failed to read GGUF: <name>"), as the
+		// path the user can find
+		if msg := strings.ReplaceAll(err.Error(), " "+modelName(), " "+modelPath()); msg != err.Error() {
+			err = errors.New(msg)
+		}
+	}
+	return h, err
+}
+
+// startHelper starts cmd, a program that speaks pf-serve's protocol on its
+// stdin and stdout, and waits up to wait for its hello line: Privacy
+// Filter's pf-serve, or a plugin's detector (external.go). onWhat ends a
+// load that took too long's error.
+func startHelper(cmd *exec.Cmd, wait time.Duration, onWhat string, stop <-chan struct{}) (*helper, error) {
+	path := cmd.Path
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -313,7 +351,7 @@ func startOne(path string, cpu bool, stop <-chan struct{}) (*helper, error) {
 	case s = <-line:
 	case <-giveUp(wait):
 		h.kill()
-		return nil, fmt.Errorf("%s: the model didn't load in %s%s", baseName(path), wait, onWhat(cpu))
+		return nil, fmt.Errorf("%s: the model didn't load in %s%s", baseName(path), wait, onWhat)
 	case <-stop:
 		h.kill()
 		return nil, errStopped
@@ -324,9 +362,6 @@ func startOne(path string, cpu bool, stop <-chan struct{}) (*helper, error) {
 		if why == "" {
 			why = h.died()
 		}
-		// the name it was given ("failed to read GGUF: <name>"), as the
-		// path the user can find
-		why = strings.ReplaceAll(why, " "+modelName(), " "+modelPath())
 		return nil, fmt.Errorf("%s: %s", baseName(path), why)
 	}
 	return h, nil
@@ -521,7 +556,7 @@ func heldBack() error {
 	if srv.lastErr == nil || !time.Now().Before(srv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings → Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy",
 		srv.lastErr, time.Until(srv.retryAt).Round(time.Second))
 }
 
@@ -660,7 +695,7 @@ func (h *helper) classify(texts []string) ([][]redact.Found, error) {
 		}
 	}()
 	if _, err := h.in.Write(b.Bytes()); err != nil {
-		return nil, fmt.Errorf("pf-serve %s (%v)", h.died(), err)
+		return nil, fmt.Errorf("%s %s (%v)", baseName(h.cmd.Path), h.died(), err)
 	}
 	beforeRead(h)
 	r := &reader{r: h.out}

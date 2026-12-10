@@ -119,10 +119,16 @@ type pluginPanel struct {
 	Titles map[string]string `json:"titles,omitempty"`
 	URL    string            `json:"url"`   // the panel, under pluginPagePrefix
 	Reads  []string          `json:"reads"` // what it may read, of plugin.PageReads
-	token  string
-	dir    string
-	file   string
-	hosted bool
+	// Providers are, for a provider panel of a plugin that gives
+	// providers, the ids magpie knows them by: its panels are in their
+	// editors only. A plugin that gives none has its panels in every
+	// provider's editor. Marvis's first-line panel was in every provider's
+	// editor, Kimi's among them, and in none of Marvis's own (11-21).
+	Providers []string `json:"providers,omitempty"`
+	token     string
+	dir       string
+	file      string
+	hosted    bool
 }
 
 // pageKeyChars are what a window page's key can't have
@@ -134,6 +140,19 @@ var pageKeyChars = strings.NewReplacer("@", "", "/", "-", ".", "-", "_", "-", " 
 func windowParts() (pages []pluginPage, panels []pluginPanel) {
 	seen := map[string]bool{}
 	replaced := map[string]bool{}
+	// the providers each plugin gave when last listed, read once and only
+	// when a panel is a provider's
+	var gives map[string][]string
+	providersOf := func(spec string) []string {
+		if gives == nil {
+			gives = map[string][]string{}
+			ps, _ := plugin.Listed()
+			for _, pp := range ps {
+				gives[pp.Spec] = append(gives[pp.Spec], provider.PluginID(pp.ID))
+			}
+		}
+		return gives[spec]
+	}
 	for _, e := range plugin.Load().Plugins {
 		if e.Off {
 			continue
@@ -193,6 +212,9 @@ func windowParts() (pages []pluginPage, panels []pluginPanel) {
 				token: tok, dir: spec.Dir, URL: pluginPagePrefix + tok + "/" + filepath.ToSlash(rel), file: filepath.ToSlash(rel), hosted: !only}
 			if p.Title == "" {
 				p.Title = cmp.Or(plugin.InstalledName(e.Spec), plugin.ShortName(name))
+			}
+			if p.Slot == "provider" {
+				p.Providers = providersOf(e.Spec)
 			}
 			panels = append(panels, p)
 		}
@@ -520,6 +542,67 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// the sidebar's Plugins group folded under its heading, or open
+	// a sidebar group folded or opened under its heading (pluginfold.js):
+	// Work, Models, Insights, Extend or Plugins, the last kept as before
+	mux.HandleFunc("POST /api/nav/fold", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Group  string
+			Folded *bool
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Folded == nil || !slices.Contains(navGroups, in.Group) {
+			http.Error(rw, `send "group" (work, models, insights, extend or plugins) and "folded"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Group == "plugins" {
+			s.PluginPagesFolded = *in.Folded
+		} else {
+			s.NavFolded = slices.DeleteFunc(s.NavFolded, func(g string) bool { return g == in.Group })
+			if *in.Folded {
+				s.NavFolded = append(s.NavFolded, in.Group)
+			}
+			if len(s.NavFolded) == 0 {
+				s.NavFolded = nil
+			}
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// the Plugins group's alone, what a window before nav/fold sends
+	mux.HandleFunc("POST /api/plugin-pages/fold", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Folded *bool }
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Folded == nil {
+			http.Error(rw, `send "folded"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.PluginPagesFolded = *in.Folded
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	mux.HandleFunc("GET /api/plugin-panels", func(rw http.ResponseWriter, r *http.Request) {
 		_, out := windowParts()
 		if out == nil {
@@ -559,6 +642,29 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 			return
 		}
 		writeJSON(rw, v)
+	})
+	// whether a page's local service keeps the desktop window out of its
+	// frame (pageframed.go): asked once the page said hello
+	mux.HandleFunc("POST /api/plugin-pages/framed", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Spec string `json:"spec"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 64<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		out := map[string]string{}
+		if window := windowOrigin(r); window != nil && !web {
+			for _, p := range pluginPages() {
+				if p.Spec == in.Spec {
+					if v := framedRefusal(r.Context(), &p, window); v != "" {
+						out["refused"] = v
+					}
+					break
+				}
+			}
+		}
+		writeJSON(rw, out)
 	})
 	// a page's or a panel's own options, as plugins.json keeps them: no
 	// other plugin's
@@ -669,16 +775,32 @@ func pageRead(read string, params map[string]any) (any, error) {
 			Cost   float64   `json:"cost"`
 			Models []model   `json:"models"`
 		}{Period: string(period), Since: s.Since, Calls: s.Calls, Errors: s.Errors, Input: s.Input, Output: s.Output, Cache: s.CacheRead, Cost: s.Cost, Models: []model{}}
-		for i, g := range s.Models {
-			if i == 20 {
-				break
-			}
-			m := g.Model
-			if m == "" {
-				m = g.ID
-			}
-			out.Models = append(out.Models, model{Model: m, Calls: g.Calls, Input: g.Input, Output: g.Output, Cost: g.Cost})
+		// The ledger groups by provider, model and endpoint. Combine every
+		// row for the name the plugin sees before choosing the top 20.
+		byName := make(map[string]model)
+		for _, g := range s.Models {
+			name := cmp.Or(g.Model, g.ID)
+			m := byName[name]
+			m.Model = name
+			m.Calls += g.Calls
+			m.Input += g.Input
+			m.Output += g.Output
+			m.Cost += g.Cost
+			byName[name] = m
 		}
+		for _, m := range byName {
+			out.Models = append(out.Models, m)
+		}
+		slices.SortFunc(out.Models, func(a, b model) int {
+			if n := cmp.Compare(b.Input+b.Output, a.Input+a.Output); n != 0 {
+				return n
+			}
+			if n := cmp.Compare(b.Calls, a.Calls); n != 0 {
+				return n
+			}
+			return cmp.Compare(a.Model, b.Model)
+		})
+		out.Models = out.Models[:min(len(out.Models), 20)]
 		return out, nil
 	}
 	return nil, fmt.Errorf("no read %q", read)
@@ -687,4 +809,20 @@ func pageRead(read string, params map[string]any) (any, error) {
 func isHTML(rel string) bool {
 	ext := strings.ToLower(filepath.Ext(rel))
 	return ext == ".html" || ext == ".htm"
+}
+
+// navGroups are the sidebar's groups a heading folds (index.html's
+// data-gl, and Plugins)
+var navGroups = []string{"work", "models", "insights", "extend", "plugins"}
+
+// navFolded is what boot.js says is folded: the groups settings.json
+// keeps, in the sidebar's order, a name it doesn't know left out
+func navFolded(s settings.Settings) []string {
+	var out []string
+	for _, g := range navGroups {
+		if g == "plugins" && s.PluginPagesFolded || g != "plugins" && slices.Contains(s.NavFolded, g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }

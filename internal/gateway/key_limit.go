@@ -29,7 +29,9 @@ const remoteKeyLimitHeader = "X-Magpie-Limit-Reset"
 // keyLimited holds a gateway key's requests to its limit (#585, see
 // package budget for the rules): one that would go over is refused with a
 // 429 before any provider is asked, saying the key, the limit and when it
-// resets; one let in holds a reservation until it ends. A key with a limit
+// resets; one let in holds a reservation until it ends. A realtime
+// session's upgrade (a GET) is held as a request is, its reservation for
+// as long as the session lasts. A key with a limit
 // while plugins/budget is off is refused with a 503, and nothing is sent. Reads, the
 // bridge's tool callbacks and counting tokens cost nothing and pass.
 //
@@ -45,7 +47,9 @@ func keyLimited(next http.Handler) http.Handler {
 		if who.Issuer != nil {
 			limits = append(slices.Clone(limits), who.Issuer.Limits()...)
 		}
-		if !who.Limited() || r.Method != http.MethodPost || strings.HasPrefix(r.URL.Path, "/_magpie/") || strings.HasPrefix(r.URL.Path, "/mcp/") || r.URL.Path == accountingPath+"/retry" || r.URL.Path == KeysPath {
+		// a realtime session is opened by a GET and spends as a chat does
+		rt := realtimeUpgrade(r)
+		if !who.Limited() || r.Method != http.MethodPost && !rt || strings.HasPrefix(r.URL.Path, "/_magpie/") || strings.HasPrefix(r.URL.Path, "/mcp/") || r.URL.Path == accountingPath+"/retry" || r.URL.Path == KeysPath {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -60,7 +64,10 @@ func keyLimited(next http.Handler) http.Handler {
 		size, model := r.ContentLength, ""
 		// a compressed body (#1223) is reserved at its decoded size and model
 		costCap := slices.ContainsFunc(limits, func(l *access.Limit) bool { return l.Cost > 0 })
-		if enc := r.Header.Get("Content-Encoding"); costCap || scoped || size < 0 || (enc != "" && !strings.EqualFold(enc, "identity")) {
+		if rt {
+			// no body: the model is named in the query
+			size, model = 0, strings.TrimSpace(r.URL.Query().Get("model"))
+		} else if enc := r.Header.Get("Content-Encoding"); costCap || scoped || size < 0 || (enc != "" && !strings.EqualFold(enc, "identity")) {
 			// a turn on Codex's own path reads to its own limit (codexBackend)
 			var most int64
 			if strings.HasPrefix(r.URL.Path, CodexPath+"/") {
@@ -72,6 +79,11 @@ func keyLimited(next http.Handler) http.Handler {
 				return
 			}
 			size, model = int64(len(b)), budget.ModelOf(b)
+		}
+		// a Gemini call names its model in its path, not its body: held
+		// at that model's price, and to a limit of it (#8933)
+		if m, ok := geminiPathModel(r.URL.Path); ok && model == "" {
+			model = m
 		}
 		now := limitClock()
 		if scoped {
@@ -146,6 +158,21 @@ func reserveFor(who access.Identity, size int64, model string, now time.Time) (r
 	return release, nil
 }
 
+// geminiPathModel is the model of a call to /v1beta/models/{model}:{method},
+// as gemini reads it: up to the last colon, since a model's id may hold one
+// (an ollama tag) and a method never does.
+func geminiPathModel(path string) (string, bool) {
+	call, ok := strings.CutPrefix(path, "/v1beta/models/")
+	if !ok {
+		return "", false
+	}
+	i := strings.LastIndex(call, ":")
+	if i <= 0 {
+		return "", false
+	}
+	return call[:i], true
+}
+
 // protoOfPath is the API a path is of, for an error said its way.
 func protoOfPath(path string) provider.Protocol {
 	switch {
@@ -153,7 +180,7 @@ func protoOfPath(path string) provider.Protocol {
 		return provider.Anthropic
 	case strings.HasPrefix(path, "/v1beta/"):
 		return provider.Gemini
-	case strings.HasSuffix(path, "/responses"):
+	case strings.HasSuffix(path, "/responses"), strings.HasSuffix(path, "/responses/compact"):
 		return provider.Responses
 	}
 	return provider.Chat
@@ -174,10 +201,14 @@ func protoOfPath(path string) provider.Protocol {
 // (scopeQuotas). An account is not named: a key its owner tells no quota
 // is told no account either. A key held to nothing has none of these.
 // "mcp" is the MCP servers and tools a key may use, when its owner chose
-// some.
+// some. "full" says the caller may use all of this magpie (fullCaller).
 func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
-	who := access.Caller(r.Context())
+	// the key's own hold, not its agent's choice of account (#8635)
+	who := access.Caller(r.Context()).BeforeAgent()
 	out := map[string]any{"limited": false, "key": who.KeyName}
+	if fullCaller(r, who) {
+		out["full"] = true
+	}
 	if heldKey(who) {
 		var heldTo []string
 		if who.Limited() {
@@ -231,6 +262,14 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxConcurrency > 0 {
 		out["issuerMaxConcurrency"] = who.Issuer.MaxConcurrency
 	}
+	// "maxSessions", how many of its conversations may be active at once
+	// (session_cap.go), and its issuer's
+	if who.KeyID != "" && who.MaxSessions > 0 {
+		out["maxSessions"] = who.MaxSessions
+	}
+	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxSessions > 0 {
+		out["issuerMaxSessions"] = who.Issuer.MaxSessions
+	}
 	if who.KeyID == "" || len(who.Limits()) == 0 {
 		writeJSON(w, 200, out)
 		return
@@ -244,4 +283,20 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	}
 	out["limited"], out["limit"], out["limits"] = true, budget.Binding(all), all
 	writeJSON(w, 200, out)
+}
+
+// fullCaller: the caller may use all of this magpie, as its owner does:
+// this computer with no key, or a key held to no budget, model, account
+// or MCP server, neither read-only nor the Magpie Browser extension's,
+// not issued under another, never expiring and with no cap on requests or
+// conversations at once, while magpie is shared. Another magpie adding this one as its
+// Remote magpie with such a key takes its MCP servers, skills and prompts
+// too (library.AddedRemote; starballl on X: a hub's, set up once there);
+// a key held to anything was made to give someone a part, and is not.
+func fullCaller(r *http.Request, who access.Identity) bool {
+	if who.KeyID == "" {
+		return local(r)
+	}
+	return (local(r) || sharedWith(r)) && !heldKey(who) && len(who.MCP) == 0 && !who.ReadOnly && !who.Browser &&
+		who.Issuer == nil && who.Expires.IsZero() && who.MaxConcurrency == 0 && who.MaxSessions == 0
 }

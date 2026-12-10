@@ -174,6 +174,7 @@ magpie library sync     # エージェントに書き直す</pre>
 &lt;!-- magpie:end --&gt;</pre>
     </div>
     <p>マーカーの外はすべてあなたのもので、変更されません。名前付きのセットを複数持ち、それぞれ別のエージェントに渡せます。セットを自分のファイルに置くこともできます。</p>
+    <p id="markets"><span class="ui">指示</span>タブ上部の<span class="ui">指示マーケット</span>には <a href="https://usemagpie.ai/instructions">usemagpie.ai/instructions</a> で共有された指示が、<span class="ui">ルール</span>タブの<span class="ui">ルールマーケット</span>には <a href="https://usemagpie.ai/rules">usemagpie.ai/rules</a> のルールが並びます。検索し、利用者の多い順や新しい順に並べ、開いて全文を読み、<span class="ui">インポート</span>でライブラリに編集できるコピーとして入れます。自分のものを共有するには、開いて<span class="ui">共有…</span>を選びます。送られる内容がそのまま表示され、タイトルと説明を付けます。もう一度共有すると同じリンクが更新され、<span class="ui">共有を停止</span>で取り下げます。秘密を含むルールや指示は共有されません。<a href="/docs/ja/privacy#library">送られるもの</a>。</p>
     <div class="table-wrap"><table>
       <tr><th>エージェント</th><th>ファイル</th></tr>
       <tr><td>Claude Code</td><td><code>~/.claude/CLAUDE.md</code></td></tr>
@@ -195,6 +196,7 @@ magpie library sync     # エージェントに書き直す</pre>
       <tr><td>Claude Code</td><td><code>~/.claude.json</code></td></tr>
       <tr><td>Codex</td><td><code>~/.codex/config.toml</code></td></tr>
       <tr><td>Gemini CLI</td><td><code>~/.gemini/settings.json</code></td></tr>
+      <tr><td>Qwen Code</td><td><code>~/.qwen/settings.json</code></td></tr>
       <tr><td>Antigravity</td><td><code>~/.gemini/config/mcp_config.json</code></td></tr>
       <tr><td>OpenCode</td><td><code>opencode.json</code></td></tr>
       <tr><td>Cursor</td><td><code>~/.cursor/mcp.json</code></td></tr>
@@ -203,11 +205,12 @@ magpie library sync     # エージェントに書き直す</pre>
     </table></div>
     <ul>
       <li><b>変数。</b>ヘッダーや環境変数の値にある <code>${NAME}</code> は、各エージェントの書き方で書き込まれます。その書き方を持たないエージェントにはそのサーバーを渡さず、ページに理由が出ます。</li>
-      <li><b>SSE。</b>Codex、Goose、dsh、Grok、Command Code、Zed は SSE のサーバーを使えません。Claude Desktop はリモートのサーバーを一切受け付けません。</li>
-      <li><b>ツールごとのオフ。</b>Codex、Gemini CLI、Crush、Hermes Agent、Claude Code、OpenCode では、ツールを 1 つずつオフにでき、それぞれの設定に書かれます。ほかのエージェントにはサーバー全体が渡ります。</li>
+      <li><b>SSE。</b>Codex、Goose、dsh、Grok、Command Code、Zed は SSE のサーバーを使えません。Claude Desktop がリモートのサーバーを受け付けるのは magpie のゲートウェイを使っている間だけで、https か、このコンピューター上の http に限ります。</li>
+      <li><b>ツールごとのオフ。</b>Codex、Gemini CLI、Qwen Code、Crush、Hermes Agent、Claude Code、OpenCode では、ツールを 1 つずつオフにでき、それぞれの設定に書かれます。ほかのエージェントにはサーバー全体が渡ります。</li>
       <li><b>サインイン。</b>OAuth が必要なサーバーは magpie で一度だけサインインします。エージェントは magpie のゲートウェイの <code>/mcp/&lt;name&gt;</code> 経由で使います。</li>
       <li><b>このコンピュータだけ。</b>ここに置いておくサーバーは <span class="ui">ほかのコンピュータと同期</span> をオフにします（<code>magpie library mcp local &lt;name&gt; on</code>）。</li>
       <li><b>ここでは別のコマンド。</b>同期したサーバーのプログラムがこのコンピュータでは別の場所にある（Mac と WSL など）ときは、コマンドの下の <span class="ui">このコンピュータでは別のコマンドを使う</span> をクリックします。名前、エージェント、メモはそのまま同期され、ほかのコンピュータは自分のコマンドを実行し続けます（<code>magpie library mcp here &lt;name&gt; &lt;コマンド…&gt;</code>）。</li>
+      <li><b>Magpie Settings。</b><span class="ui">発見</span> にあるサーバーで、選んだエージェントが magpie の設定（エージェントとそのモデル、プロバイダー、ルーティンググループ、設定）を読み、頼まれたときにエージェントのモデルやモデルの設定を変えられます。キーやサインイン情報は読まず、何も削除せず、このコンピュータのエージェントにだけ応えます（<code>magpie mcp settings</code>）。</li>
     </ul>
     <p><a href="/docs/ja/mcp-router">MCP ルーター</a> をオンにすると、各エージェントにはこれらのエントリの代わりに <code>magpie</code> という 1 つのサーバーが渡り、コマンドのサーバーは magpie がすべてのエージェントのために 1 回だけ動かします。既定ではオフです。</p>
 
@@ -218,11 +221,20 @@ magpie library sync     # エージェントに書き直す</pre>
       <tr><td>Claude Code</td><td><code>~/.claude/skills</code></td></tr>
       <tr><td>Codex</td><td><code>~/.codex/skills</code></td></tr>
       <tr><td>Gemini CLI</td><td><code>~/.gemini/skills</code></td></tr>
+      <tr><td>Qwen Code</td><td><code>~/.qwen/skills</code></td></tr>
       <tr><td>OpenCode</td><td>設定フォルダの <code>skills</code></td></tr>
       <tr><td>Cursor</td><td><code>~/.cursor/skills</code></td></tr>
       <tr><td>Copilot CLI</td><td><code>~/.copilot/skills</code></td></tr>
       <tr><td>Goose</td><td><code>~/.agents/skills</code></td></tr>
     </table></div>
+    <h3 id="magpie-skills">magpie 自身のスキル</h3>
+    <p>マーケットは magpie 自身のスキルを先頭に、<span class="ui">公式</span>の印つきで並べます。エージェントに magpie を管理させるには、<span class="ui">ライブラリ › スキル › 発見</span>を開き、<b>magpie-setup</b> の<span class="ui">追加</span>をクリックしてエージェントを選びます。あとは自分の言葉で頼むだけです：「DeepSeek のキーを追加して」「ルーティンググループで GLM を Kimi より前に」「Qoder プラグインを入れて」。エージェントは <code>magpie</code> コマンドを実行し、何かを削除する前や、ほかのエージェントが使う設定を変える前に確認します。サインインはブラウザであなたが行います。追加しない限り、どのエージェントにも入りません。</p>
+    <ul>
+      <li><b>magpie-setup</b>：プロバイダーとキー、サブスクリプション、エージェントのモデル、ルーティンググループとルール、プラグイン、予算付きゲートウェイキー、モデル設定、ライブラリ。</li>
+      <li><b>magpie-quota</b>：各サブスクリプションの残りと、リセットを待つこと。</li>
+      <li><b>magpie-sessions</b>：すべてのエージェントのセッションを検索して読む。</li>
+      <li><b>magpie-api</b>：ゲートウェイ自身の HTTP API。複数のモデルに作業を分けるエージェント向け。</li>
+    </ul>
     <h3>リンクかコピーか</h3>
     <p><span class="ui">スキルの渡し方</span> で、スキルをエージェントにどう渡すかを、すべてのエージェントに、または <span class="ui">エージェント別</span> で 1 つずつ決めます。</p>
     <ul>
@@ -297,7 +309,8 @@ magpie library sync     # エージェントに書き直す</pre>
       <li>同じ名前のあなたのファイル、エントリ、スキルには触れません。ページに衝突を出し、選ばせます。</li>
       <li>置き換えるものは先にバックアップに入ります。</li>
     </ul>
-    <p>プロジェクトにもスキルと MCP サーバーを渡せます。プロジェクト自身のフォルダ（<code>.claude/skills</code>、<code>.agents/skills</code>、<code>.mcp.json</code>、<code>.codex/config.toml</code> など）に置かれます。ターミナルからは、<code>magpie library project add .</code> で今いるフォルダを追加し、<code>magpie library project skill add . pdf docx</code> でスキルを渡し、<code>magpie library project skill rm . pdf</code> で外し、<code>magpie library project skills .</code> で一覧できます。</p>
+    <p>プロジェクトにもスキルと MCP サーバーを渡せます。プロジェクト自身のフォルダ（<code>.claude/skills</code>、<code>.agents/skills</code>、<code>.mcp.json</code>、<code>.codex/config.toml</code> など）に置かれます。ターミナルからは、<code>magpie library project add .</code> で今いるフォルダを追加し、<code>magpie library project skill add . pdf docx</code> でスキルを渡し、<code>magpie library project skill rm . pdf</code> で外し、<code>magpie library project skills .</code> で一覧できます。<code>magpie library project plugin on . superpowers</code> で Claude Code がインストールしたプラグイン（またはライブラリのプラグイン）をこのフォルダだけでオンにし、<code>magpie library project plugin off . superpowers</code> でオフに戻し、<code>magpie library project plugin .</code> でオンのものを一覧できます。ターミナルからプラグインをライブラリに入れるには（「プラグインを探す」と「インストール」と同じです）、<code>magpie library plugin import ./my-plugin</code> にフォルダ（Claude プラグイン、Pi パッケージ、marketplace）、<code>owner/repo</code>、または git のアドレスを渡します。<code>agents=none</code> を付けるとプロジェクト専用になり、<code>magpie library plugin</code> でライブラリにあるものを一覧できます。ライブラリはプラグインのフォルダのコピーを持つので、フォルダを編集したあとは <code>magpie library plugin update my-plugin</code> で変更を取り込みます（カードの「更新」と同じです）。<code>magpie library plugin off my-plugin</code> と <code>on</code> で切り替え、<code>magpie library plugin agents my-plugin claude,codex</code> で渡すエージェントを決め、<code>magpie library plugin rm my-plugin</code> で削除します。</p>
+    <p>プロジェクトには専用の指示も持たせられるので、全体の指示にはどこでも通じるルールだけを残せます。指示ページで共有テキストの下にあるプロジェクトを開き、そのプロジェクトだけに必要なことを書きます。magpie はそれを、各エージェントがそのプロジェクトで読むファイルの 2 行のマーカーの間に書き込みます。Claude Code は <code>CLAUDE.md</code>、Codex や Cursor など多くは <code>AGENTS.md</code>、Gemini CLI は <code>GEMINI.md</code> です。ファイルの残りはあなたのものです。magpie が作ったファイルは git に入らず、エージェントをオフにするとその部分は取り除かれます。ターミナルからは <code>magpie library project instructions . text "ここでは pnpm を使う。"</code>、そして <code>… agents claude,codex</code> または <code>… agents none</code>。</p>
   </article>
 </main>
 

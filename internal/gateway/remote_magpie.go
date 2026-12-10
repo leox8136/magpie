@@ -1,16 +1,21 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 
+	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -54,6 +59,12 @@ const (
 	// it again only when its own differ (maskedBefore). Taken only from a
 	// magpie's request.
 	MaskedAsHeader = "X-Magpie-Masked-As"
+	// ViaChainHeader is the computers a request came through before it
+	// reached this one, comma-separated: the agent's first (ViaHeader's),
+	// then each magpie that passed it on. A plugin is told them
+	// (tellCaller). A magpie that sends only ViaHeader is taken as a chain
+	// of that one. Taken only from a magpie's request.
+	ViaChainHeader = "X-Magpie-Via-Chain"
 )
 
 // caller is who a request is recorded as: its agent, and the computer it
@@ -88,9 +99,67 @@ type caller struct {
 	// maskedAs: the magpie that passed it on masked it by the settings
 	// this fingerprint names (MaskedAsHeader)
 	maskedAs string
+	// chain: the computers the request came through before this one, via
+	// first (ViaChainHeader); none for this computer's own
+	chain []string
 }
 
 type callerCtx struct{}
+
+// remoteHeld holds a request another magpie sent to the accounts of this
+// magpie's that the request is held to there (provider.RemoteHeldHeader,
+// equinox0253 on Discord: B's key for one of A's ChatGPT accounts), on
+// top of the key this magpie knows it by: access.Identity.HeldByRemote,
+// which only narrows, so a header anyone sends can take nothing more
+// than the key allows. Every route that picks an account asks that one
+// identity, as it asks a routing group's or an agent's hold. The reply
+// says it held (provider.RemoteHoldsHeader): a magpie from before says
+// nothing, and the one asking sends it no request so held.
+func remoteHeld(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vs := r.Header.Values(provider.RemoteHeldHeader)
+		if len(vs) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		r.Header.Del(provider.RemoteHeldHeader)
+		w.Header().Set(provider.RemoteHoldsHeader, "1")
+		var entries []string
+		for _, v := range vs {
+			for _, a := range strings.Split(v, ",") {
+				if a = strings.TrimSpace(a); a != "" && a != provider.RemoteHoldsAsk {
+					entries = append(entries, a)
+				}
+			}
+		}
+		if len(entries) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		who := access.Caller(r.Context()).HeldByRemote(entries)
+		next.ServeHTTP(w, r.WithContext(access.WithIdentity(r.Context(), who)))
+	})
+}
+
+// passOnHold puts on req, a request to the Remote magpie p, the accounts
+// of p's own ctx's caller is held to (access.Identity.RemoteHeld), for p
+// to hold it to them (remoteHeld there), and takes off any it carried.
+// It fails, and nothing may be sent, when the caller is held to some of
+// p's accounts and p hasn't said it holds a request to them: a magpie
+// from before would serve the request on any account its key allows.
+func passOnHold(ctx context.Context, req *http.Request, p provider.Provider) error {
+	req.Header.Del(provider.RemoteHeldHeader)
+	held, ok := access.Caller(ctx).RemoteHeld(p.ID)
+	if !ok {
+		return nil
+	}
+	if !provider.RemoteHolds(ctx, p) {
+		name := cmp.Or(p.Name, p.ID)
+		return fmt.Errorf("this request is held to some of %s's own accounts, and %s hasn't said it holds a request to them (a magpie from before, or not reached): update magpie there", name, name)
+	}
+	req.Header.Set(provider.RemoteHeldHeader, strings.Join(held, ","))
+	return nil
+}
 
 // withCaller notes on each request who it is recorded as, and takes the
 // headers that said so off it.
@@ -114,6 +183,7 @@ func withCaller(next http.Handler) http.Handler {
 		r.Header.Del(ClientUAHeader)
 		r.Header.Del(ClaudeCacheTTLHeader)
 		r.Header.Del(MaskedAsHeader)
+		r.Header.Del(ViaChainHeader)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -130,7 +200,7 @@ func callerFrom(r *http.Request) caller {
 		c.compact = boundedSession(r.Header.Get(dshCompactHeader))
 	}
 	for _, h := range sessionHeaders {
-		if v := boundedSession(r.Header.Get(h)); v != "" {
+		if v := boundedSession(sessionIn(r.Header, h)); v != "" {
 			c.native = [2]string{h, v}
 			break
 		}
@@ -156,6 +226,7 @@ func callerFrom(r *http.Request) caller {
 			if c.via == "" {
 				c.via, _, _ = net.SplitHostPort(r.RemoteAddr)
 			}
+			c.chain = chainOf(r.Header.Get(ViaChainHeader), c.via)
 		}
 	} else {
 		// Claude Code, known by its token or its User-Agent; Claude
@@ -163,6 +234,27 @@ func callerFrom(r *http.Request) caller {
 		c.claudeHere = (c.agent == "claude" || fromClaudeCode(r.Header)) && c.agent != "claude-desktop" && local(r)
 	}
 	return c
+}
+
+// chainOf is the computers a ViaChainHeader names, when it is a fit one
+// beginning at via (the agent's computer); else via alone, as an older
+// magpie says no more.
+func chainOf(v, via string) []string {
+	if via == "" {
+		return nil
+	}
+	var chain []string
+	for p := range strings.SplitSeq(v, ",") {
+		if p = label(p); p == "" || len(chain) == catalog.MaxVia {
+			chain = nil
+			break
+		}
+		chain = append(chain, p)
+	}
+	if len(chain) == 0 || chain[0] != via {
+		return []string{via}
+	}
+	return chain
 }
 
 // claudeTTLOf is how long the prompt cache of c's request is to be kept,
@@ -199,6 +291,19 @@ func callerOf(r *http.Request) caller {
 		return c
 	}
 	return caller{agent: agentOf(r)}
+}
+
+// ruleAgentOf is the agent a group's rules (pause, send-to, agents=)
+// match r by: for a request another magpie passed on, the agent it was
+// for there, as usage records it, not "magpie", the one that sent it
+// here (#8885); for any other, and for magpie's own ask made for it
+// (search, vision, the router, which keep its context), the agent that
+// sent it (agentOf), as before.
+func ruleAgentOf(r *http.Request) string {
+	if c := callerOf(r); c.via != "" && c.agent != "" && !ownAsked(r) {
+		return c.agent
+	}
+	return agentOf(r)
 }
 
 // label is a header's name for an agent or a computer, if it is a fit one
@@ -263,11 +368,18 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 		return
 	}
 	req.Header.Set(AgentHeader, c.agent)
-	if c.via == "" {
-		c.via = hostName()
+	chain := c.chain
+	if h := hostName(); h != "" {
+		chain = append(slices.Clip(chain), h)
+	}
+	if c.via == "" && len(chain) > 0 {
+		c.via = chain[0]
 	}
 	if c.via != "" {
 		req.Header.Set(ViaHeader, c.via)
+	}
+	if len(chain) > 0 {
+		req.Header.Set(ViaChainHeader, strings.Join(chain, ","))
 	}
 }
 

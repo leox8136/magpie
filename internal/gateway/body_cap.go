@@ -73,14 +73,17 @@ const pageCapLeast = 4 << 20
 
 // pageOverSize is a proxy's refusal of a large body said as its own page:
 // an nginx or CDN "502 Bad Gateway" (or 413, 500, 503, 504, 520 to 524)
-// page or an empty body, in place of the API's answer, to a request of
-// pageCapLeast or more. chenxiang0010's relay (an OpenAI-compatible one
-// in front of DeepSeek) answered an 8.2 MB Claude Code turn so: magpie
-// passed the 502 on, Claude Code asked the same body again nine times
-// and every --resume of the session met the same page. Said as a 413 it
-// goes to the route's next member, isn't asked again unchanged, and tells
-// the user to compact. A small request's page is the relay's own fault
-// and stays what it was.
+// web page in place of the API's answer, to a request of pageCapLeast or
+// more. chenxiang0010's relay (an OpenAI-compatible one in front of
+// DeepSeek) answered an 8.2 MB Claude Code turn so: magpie passed the 502
+// on, Claude Code asked the same body again nine times and every --resume
+// of the session met the same page. Said as a 413 it goes to the route's
+// next member, isn't asked again unchanged, and tells the user to compact.
+// A small request's page is the relay's own fault and stays what it was.
+// An empty body says nothing of size: an upstream that went away answers
+// a large request with one as it does a small one, and said as a 413 it
+// had Codex compact a session that never was too large (#9084). It stays
+// the gateway error it was.
 func pageOverSize(status int, errBody []byte, sent int) bool {
 	if sent < pageCapLeast {
 		return false
@@ -92,7 +95,7 @@ func pageOverSize(status int, errBody []byte, sent int) bool {
 	default:
 		return false
 	}
-	_, ok := provider.Unsaid(errBody)
+	_, ok := provider.WebPage(errBody)
 	return ok
 }
 
@@ -124,8 +127,9 @@ func statedCap(errBody []byte, sent int) int {
 	return least
 }
 
-// bodyCaps are the byte caps providers refused requests over, by
-// provider id, for as long as magpie runs.
+// bodyCaps are the caps providers refused requests over, bytes by
+// provider id (or a model's images, image_cap.go), for as long as magpie
+// runs.
 type bodyCaps struct {
 	mu sync.Mutex
 	m  map[string]int
@@ -262,10 +266,7 @@ func peekError(res *http.Response) []byte {
 func overCap(res *http.Response, errBody []byte, p provider.Provider, size, n, imgs int, page bool) *http.Response {
 	said := provider.APIError(errBody, http.StatusText(res.StatusCode))
 	if page {
-		what := "an empty reply"
-		if w, ok := provider.WebPage(errBody); ok {
-			what = w
-		}
+		what, _ := provider.WebPage(errBody)
 		said = fmt.Sprintf("%s answered %s; a proxy in front of it answers so for a request larger than it takes", p.Name, what)
 	}
 	limit := "what " + p.Name + " takes in one request"
@@ -314,7 +315,12 @@ func historyOf(to provider.Protocol) string {
 // imageWith is the part an image of the protocol is replaced with, ""
 // when part is no image.
 func imageWith(to provider.Protocol, part gjson.Result) string {
-	text, _ := json.Marshal(imageLeftOut)
+	return imageWithText(to, part, imageLeftOut)
+}
+
+// imageWithText is imageWith with the words said in the image's place.
+func imageWithText(to provider.Protocol, part gjson.Result, said string) string {
+	text, _ := json.Marshal(said)
 	switch to {
 	case provider.Responses:
 		if part.Get("type").String() == "input_image" {
@@ -381,6 +387,13 @@ func latestUser(to provider.Protocol, items []gjson.Result) int {
 // be left out: inline ones (of 1 KB or more, which a link never is), not
 // the latest user message's.
 func historyImages(to provider.Protocol, body []byte) []capImage {
+	return bodyImages(to, body, 1<<10, false, imageLeftOut)
+}
+
+// bodyImages are the images of body's history, oldest first, each of
+// least bytes or more, with what said would put in its place; the latest
+// user message's only with all.
+func bodyImages(to provider.Protocol, body []byte, least int, all bool, said string) []capImage {
 	var items []gjson.Result
 	getIn(body, historyOf(to)).ForEach(func(_, it gjson.Result) bool {
 		items = append(items, it)
@@ -394,9 +407,9 @@ func historyImages(to provider.Protocol, body []byte) []capImage {
 			return
 		}
 		if v.IsObject() {
-			if with := imageWith(to, v); with != "" {
+			if with := imageWithText(to, v, said); with != "" {
 				end := v.Index + len(v.Raw)
-				if len(v.Raw) >= 1<<10 && v.Index > 0 && end <= len(body) && string(body[v.Index:end]) == v.Raw {
+				if len(v.Raw) >= least && v.Index > 0 && end <= len(body) && string(body[v.Index:end]) == v.Raw {
 					out = append(out, capImage{at: v.Index, end: end, with: with})
 				}
 				return
@@ -408,7 +421,7 @@ func historyImages(to provider.Protocol, body []byte) []capImage {
 		})
 	}
 	for i, it := range items {
-		if i != keep {
+		if i != keep || all {
 			walk(it, 0)
 		}
 	}

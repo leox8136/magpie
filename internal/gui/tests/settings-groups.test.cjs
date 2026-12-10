@@ -14,7 +14,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { provPrefsProviders, openProvPrefs, inEditor } = require("./reader.cjs");
+const { provPrefsProviders, openProvPrefs, inEditor, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
@@ -61,11 +61,11 @@ function server(lang, posts, over) {
 
 const L = {
   en: {
-    lean: "Short Claude system prompt", reset: "Warm up on reset", daily: "Daily warm-up", checkin: "Daily check-in",
+    lean: "Short Claude system prompt", extra: "Spend extra usage", way: "Way out", region: "Hold requests outside supported regions", allowed: "Allowed ways out", reset: "Warm up on reset", daily: "Daily warm-up", checkin: "Daily check-in",
     on: "On", off: "Off", started: "last started", checked: "Ann checked in today +2, 3-day streak",
   },
   zh: {
-    lean: "精简 Claude 系统提示词", reset: "窗口重置时预热", daily: "每日定时预热", checkin: "每日自动签到",
+    lean: "精简 Claude 系统提示词", extra: "花费额外用量", way: "网络出口", region: "在不支持的地区时暂停请求", allowed: "允许的出口", reset: "窗口重置时预热", daily: "每日定时预热", checkin: "每日自动签到",
     on: "开启", off: "关闭", started: "上次启动于", checked: "Ann 今日已签到 +2, 连续 3 天",
   },
 };
@@ -106,12 +106,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       pages.push(page);
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
-      page.on("pageerror", (e) => {
-        // a goto in WebKit can cut off a fetch "due to access control
-        // checks" (#1350): not this test's
-        if (engine === "webkit" && /due to access control checks/.test(e.message)) return;
-        errors.push(e.message);
-      });
+      recordNavigationErrors(page, engine, errors);
       await page.route("**/*", server(lang, posts, over));
       // edit: the service's editor opened, its lists drawn
       const edit = async (k) => {
@@ -137,14 +132,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#setPage-usage #currencySegs .opt").first().waitFor();
         const parts = await page.evaluate(() => [...document.querySelectorAll("#setPage-usage > *")]
           .map((h) => h.querySelector("#currencySegs") ? "usage" : h.id));
-        assert.deepEqual(parts, ["usage", "usageMore", "alertHead", "alertList"]);
+        assert.deepEqual(parts, ["usage", "usageMore", "alertHead", "alertList", "alertMore"]);
         assert.equal(await page.locator("#warmTabs, .warm-panes").count(), 0, "no tabs left");
         for (const id of ["#warmSegs", "#warmAtSegs", "#claudeWarmSegs", "#claudeWarmAtSegs", "#wbCheckinSegs", "#traeCheckinSegs"]) {
           assert.equal(await page.locator("#setPage-usage").locator(id).count(), 0, id + " is out of Settings");
         }
 
-        // each editor shows its own service's rows alone
-        const visibleRows = () => page.locator(".editor .prov-prefs .row.pref:visible .who .name").allTextContents();
+        // each editor shows its own service's rows alone, by name: a row
+        // that can cost the account carries a risk mark in its name, which
+        // isn't part of it (#9107)
+        const visibleRows = () => page.locator(".editor .prov-prefs .row.pref:visible .who .name").evaluateAll((ns) => ns.map((n) => {
+          const c = n.cloneNode(true);
+          c.querySelectorAll(".badge.risk").forEach((b) => b.remove());
+          return c.textContent;
+        }));
         // each pill shown has its thumb under the option picked, drawn
         // while its list was in the hidden holder or not. A ResizeObserver
         // refits a thumb after the editor sizes its pill, so wait for that
@@ -216,7 +217,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await edit("claude");
         assert.deepEqual(await panes(page), ["claude"]);
         // Claude Code's own run row is Claude's too
-        assert.deepEqual(await visibleRows(), [w.lean, w.reset, w.daily]);
+        assert.deepEqual(await visibleRows(), [w.reset, w.daily, w.lean, w.extra, w.way, w.region, w.allowed]);
         await thumbsUnderPicks("claude");
         await press(page.locator(".editor #claudeWarmSegs .opt").nth(2));
         await last("claudeWarmup", "all");

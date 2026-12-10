@@ -559,10 +559,12 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	// each route's own agent
 	scripts := map[string]int{}
 	for i := range routes {
-		if a := routes[i].Agent; a == "other" || usage.IsLibrary(a) {
-			if a != "other" {
-				scripts[a]++
-			}
+		a := routes[i].Agent
+		switch {
+		case a == "other", strings.EqualFold(a, "Mozilla"): // Older records kept the browser's UA prefix
+			routes[i].Agent = scriptsAgent
+		case usage.IsLibrary(a):
+			scripts[a]++
 			routes[i].Agent = scriptsAgent
 		}
 	}
@@ -907,7 +909,8 @@ func contextRecs(r *http.Request, days int) (out []ctxRec, stamp string) {
 }
 
 func contextRecsLocked(r *http.Request, days int) (out []ctxRec, stamp string) {
-	now := time.Now()
+	// the history's days, cut in this magpie's zone (gateway.HistoryZone)
+	now := time.Now().In(gateway.HistoryZone())
 	list := make([]string, 0, days)
 	for i := days - 1; i >= 0; i-- {
 		list = append(list, now.AddDate(0, 0, -i).Format("2006-01-02"))
@@ -988,11 +991,13 @@ func contextSession(r *http.Request, agent, id string, from, to time.Time) *ctxS
 	if to.IsZero() || to.After(now) {
 		to = now
 	}
-	// day by day at noon, which a change of clocks never moves to another day
-	y, m, dd := from.Local().Date()
-	last := to.Local().Format("2006-01-02")
+	// day by day at noon, which a change of clocks never moves to another
+	// day, in the zone the history's days are cut in
+	zone := gateway.HistoryZone()
+	y, m, dd := from.In(zone).Date()
+	last := to.In(zone).Format("2006-01-02")
 	var list []string
-	for d := time.Date(y, m, dd, 12, 0, 0, 0, time.Local); len(list) < ctxSessionDays; d = d.AddDate(0, 0, 1) {
+	for d := time.Date(y, m, dd, 12, 0, 0, 0, zone); len(list) < ctxSessionDays; d = d.AddDate(0, 0, 1) {
 		day := d.Format("2006-01-02")
 		list = append(list, day)
 		if day >= last {
@@ -1069,6 +1074,15 @@ func contextRoutesAPI(mux *http.ServeMux) {
 				http.Error(rw, "invalid item", http.StatusBadRequest)
 				return
 			}
+		}
+		// Show request content off (llxth1 on X): none, from memory or
+		// the archive; the archive's own page still opens what it saved
+		if gateway.HidesRequestText() {
+			if gw := served.Load(); gw != nil {
+				gw.PromptText(id, "", false) // lets go of what was kept
+			}
+			writeGone(rw, "hidden")
+			return
 		}
 		var pt gateway.PromptText
 		ok := false

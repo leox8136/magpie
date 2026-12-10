@@ -185,15 +185,15 @@
     <p>给同一个供应商加上第二个账号或第二个 Key 并打开后，它的编辑页会多出 <span class="ui">路由</span> 和 <span class="ui">会话保持</span> 两项，决定请求在这些账号或 Key 之间怎么分。</p>
     <p>被限流（429）但还有额度的那个怎么办，也可以选：<span class="ui">保持原位</span>：休息到供应商要求的时间，再回到原来的位置；<span class="ui">排到最后</span>：排到所有没被限流的后面，让负载轮转起来，而不是每次都回到第一个。</p>
     <h2 id="routing"><a class="anchor" href="#routing">路由方式</a></h2>
-    <ul><li><b><span class="ui">智能</span></b>（默认）：第一个在额度充足时接请求，额度快用完时由剩得最多的接手。没余额的歇半小时，额度用完的歇到重置，被限流的歇到供应商要求的时间，出错的歇一分钟，再错就更久。</li><li><b><span class="ui">按顺序</span></b>：请求都发给第一个，它额度用完、被限流或出错时由下一个接手。</li><li><b><span class="ui">轮流</span></b>：你每发一条消息，就按列表顺序交给下一个；Agent 为这条消息做的工具调用留在同一个上。每换一次会损失部分提示词缓存；<span class="ui">会话保持</span>选<span class="ui">整个会话</span>时，改为整个会话固定在一个上。</li><li><b><span class="ui">用量少的优先</span></b>：订阅按已用额度的比例，Key 按最近几小时用掉的 token。</li><li><b><span class="ui">重置前用完</span></b>：交给本周剩余额度按小时算最多的订阅，让每周重置时浪费得最少；用到 90% 以上的，等别的都答不了才用。</li><li><b><span class="ui">按权重</span></b>：按每个 Key 旁边设的权重分，权重 3 的接 3 个请求，权重 1 的接 1 个。只有 Key 能用，账号不行。</li><li><b><span class="ui">免费优先</span></b>：先用不占额度、不花钱的模型，它们答不了时才用花钱的。</li></ul>
+    <ul><li><b><span class="ui">额度优先</span></b>（默认）：第一个在额度充足时接请求，额度快用完时由剩得最多的接手。没余额的歇半小时，额度用完的歇到重置，被限流的歇到供应商要求的时间，出错的歇一分钟，再错就更久。</li><li><b><span class="ui">按顺序</span></b>：请求都发给第一个，它额度用完、被限流或出错时由下一个接手。</li><li><b><span class="ui">轮流</span></b>：你每发一条消息，就按列表顺序交给下一个；Agent 为这条消息做的工具调用留在同一个上。每换一次会损失部分提示词缓存；<span class="ui">会话保持</span>选<span class="ui">整个会话</span>时，改为整个会话固定在一个上。</li><li><b><span class="ui">用量少的优先</span></b>：订阅按已用额度的比例，Key 按最近几小时用掉的 token。</li><li><b><span class="ui">重置前用完</span></b>：交给本周剩余额度按小时算最多的订阅，让每周重置时浪费得最少；用到 90% 以上的，等别的都答不了才用。</li><li><b><span class="ui">按权重</span></b>：按每个 Key 旁边设的权重分，权重 3 的接 3 个请求，权重 1 的接 1 个。只有 Key 能用，账号不行。</li><li><b><span class="ui">免费优先</span></b>：先用不占额度、不花钱的模型，它们答不了时才用花钱的。</li></ul>
     <h2 id="stays"><a class="anchor" href="#stays">会话保持</a></h2>
     <p><span class="ui">会话保持</span> 决定一段对话是否留在答过它的那个账号或 Key 上：</p>
     <ul><li><b><span class="ui">自动</span></b>（默认）：在供应商为它缓存的内容还值得保留时留下，一轮之内总是留下。</li><li><b><span class="ui">整个会话</span></b>：整个会话都留在那里，只要它还能答。</li><li><b><span class="ui">一轮之内</span></b>：Agent 发回工具结果时不动，你再说话时重新路由。</li><li><b><span class="ui">关闭</span></b>：每个请求都重新路由。</li><li><b><span class="ui">严格</span></b>：永远不换，哪怕它被限流或额度用完，错误直接交给 Agent。新会话照常路由。</li></ul>
     <h2 id="groups"><a class="anchor" href="#groups">路由组</a></h2>
     <p>路由组把不同供应商的模型放在一起，比如官方 Claude 订阅里的 Opus 和 Copilot 里的 Opus，或者几个免费模型。Agent 选 <code>group/&lt;id&gt;</code> 作为模型，magpie 按组的路由方式和规则决定每个请求交给谁。组在 <span class="ui">路由</span> 页的 <span class="ui">路由组</span> 里，用 <span class="ui">新建组</span> 创建。</p>
     <ol class="steps">
-      <li><b>magpie 自己会找组</b>两个及以上供应商都提供的模型，自动成为一个组（auto-&lt;模型&gt;），不用设置。不想要可以关掉 <span class="ui">自动创建路由组</span>。</li>
-      <li><b>组里放什么</b>任意模型，用 provider/model 写；也可以放另一个组（最多 8 层），或者用通配符：<code>openrouter/*:free</code> 会把以后新出的免费模型也加进来。</li>
+      <li><b>magpie 自己会找组</b>两个及以上供应商都提供的模型，自动成为一个组（auto-&lt;模型&gt;），不用设置。不想要可以关掉 <span class="ui">自动创建路由组</span>。只有一个供应商提供的模型也想成组（以后加了供应商，Agent 用的名称不变），打开高级里的 <span class="ui">单个供应商也成组</span>。</li>
+      <li><b>组里放什么</b>任意模型，用 provider/model 写；也可以放另一个组（最多 8 层），或者用通配符：<code>openrouter/*:free</code> 会把以后新出的免费模型也加进来。模式前加 <code>free:</code> 只保留最近一次目录标为免费的模型，如 <code>free:workbuddy/*</code>；这是厂商目录的标记，不保证不扣费。</li>
       <li><b>组的路由方式</b>除了上面几种，组还有 <span class="ui">按权重</span>（按每个模型的权重）和 <span class="ui">手动</span>（只用你选的那个，不切换）。</li>
       <li><b>规则</b>可以按一轮的长度、是否带图、要求的推理强度或 Agent，决定一轮先交给哪个模型。</li>
     </ol>

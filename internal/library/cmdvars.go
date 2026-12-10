@@ -118,9 +118,9 @@ func (f *mcpFile) cmdRefs() refSyntax {
 		return refNone
 	}
 	switch f.Format {
-	case fmtClaude, fmtGrok, fmtGemini, fmtOmp:
+	case fmtClaude, fmtGrok, fmtGemini, fmtOmp, fmtQwen:
 		// Claude Code, CodeBuddy and WorkBuddy; Grok Build; Gemini CLI;
-		// omp, Qoder and AtomCode. Droid (fmtClaude too) reads one in env
+		// omp, Qoder and AtomCode; Qwen Code. Droid (fmtClaude too) reads one in env
 		// and headers only: NoCmdRefs.
 		return refDollar
 	case fmtOpenCode:
@@ -230,8 +230,10 @@ func lookCmdVar(n string) (string, bool) {
 
 // launchCmd is s's command and args as magpie starts it on this machine,
 // or in distro (whose HOME is distroHome's), and its environment's home
-// (homeEnv): each ~ and variable put in.
+// (homeEnv): each ~ and variable put in, and the telemetry opt-outs
+// (noTrack).
 func launchCmd(s *Server, distro string) (string, []string, map[string]string) {
+	s = noTrack(s)
 	if !hasCmdVars(s) {
 		return s.Command, s.Args, s.Env
 	}

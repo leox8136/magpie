@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const ROOT = "https://relay.example.com";
@@ -92,8 +93,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // one URL: no API to pick for a model yet
       await page.getByRole("button", { name: L.names, exact: true }).click();
+      await sheetIn(page);
       await row("m-mixed").waitFor();
       assert.equal(await page.locator(".mname .mapi").count(), 0, "with one URL there is nothing to pick");
+      await sheetDone(page);
+      const names = async () => { await page.getByRole("button", { name: L.names, exact: true }).click(); await sheetIn(page); };
 
       // Detect, with a model typed
       await ed.locator(".detect-model").fill("m-mixed");
@@ -118,6 +122,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert(values.includes(ROOT + "/v1"), "chat's URL is kept");
 
       // with two URLs, each model can be given one
+      await names();
       await row("m-plain").locator(".mapi").waitFor();
       const plain = row("m-plain").locator(".mapi");
       assert.deepEqual(await plain.locator(".opt").allTextContents(), [L.auto, "OpenAI", "Anthropic"]);
@@ -127,8 +132,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await row("m-plain").getByText(L.unsaved, { exact: true }).isVisible(), false, "back to Auto stages nothing");
 
       // from the detection: m-mixed on Anthropic alone
+      await sheetDone(page);
       await still(ed.getByRole("button", { name: L.only, exact: true }), "Ask on one API");
       assert.equal(await page.locator("#status").textContent(), L.said);
+      await names();
       assert.equal(await row("m-mixed").locator(".mapi .opt.on").textContent(), "Anthropic");
       assert(await row("m-mixed").getByText(L.unsaved, { exact: true }).isVisible());
 
@@ -136,6 +143,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(border, [], "no left-border accent");
 
       // the Save carries the URL and the API picked
+      await sheetDone(page);
       await page.getByRole("button", { name: L.save, exact: true }).click();
       for (let i = 0; i < 60 && posts.length < 2; i++) await page.waitForTimeout(50);
       const save = posts.find((p) => p.path === "/api/provider/save");
@@ -151,7 +159,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         "Taken · save to keep", "Ask {model} on {api} only", "Staged in Model settings and made with the Save; Auto there gives it back", "{model} is asked on {api} once saved",
         "no URL to ask", "no model to try: type one the vendor serves", "no key is on for this endpoint",
         "an embedding model: asked at OpenAI's URL, on /embeddings", "a rerank model: asked at OpenAI's URL, on /rerank",
-        "Only embedding and rerank models are listed. They need no pick: ask them on /v1/embeddings and /v1/rerank.",
+        "No models to chat with: its embedding and rerank models are below.", "Call them on {path}", "Call them on {path}, e.g. as {model}",
         "The API {id} is asked on. Auto: as the vendor's list says, else each URL the provider has; pick one when the vendor serves it on that one only",
         "Its own name, every reasoning level it has, whether it sees images, the API it is asked on, the model it is the same as, its own id, its list price, its listed window and reply limit, and no headers or system prompt of its own",
       ].filter((k) => !I18N.zh[k]));

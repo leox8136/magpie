@@ -24,12 +24,16 @@ import (
 
 // libRow is one line of the page.
 type libRow struct {
-	kind  string // instructions, mcp, skill, found-mcp, found-skill, rtk
+	kind  string // instructions, mcp, skill, found-mcp, found-skill, same-skill, rtk
 	name  string
 	about string   // what it runs, or what it is
 	on    []string // the agents that get it (or have it, when found)
 	own   bool     // a server the agent's app puts in itself: nothing to bring in
 	bad   int      // agents it couldn't be given to
+	// kept: a skill whose own folder removing it moves to the backups (D
+	// deletes it instead); not one linked from a folder of the user's,
+	// nor one going back to the agents it was brought in from
+	kept bool
 }
 
 // libKinds are what the library can give, by row kind.
@@ -70,7 +74,7 @@ func (m *model) reloadLibrary() {
 		m.lib = append(m.lib, libRow{kind: "mcp", name: s.Name, about: what, on: s.Agents, bad: len(s.Problems)})
 	}
 	for _, s := range v.Skills {
-		r := libRow{kind: "skill", name: s.Name, about: s.Description, on: s.Agents, bad: len(s.Problems)}
+		r := libRow{kind: "skill", name: s.Name, about: s.Description, on: s.Agents, bad: len(s.Problems), kept: s.Kind != "folder" && len(s.Back) == 0 && !s.Missing}
 		if s.Missing {
 			r.about, r.bad = tr("its folder is gone"), r.bad+1
 		} else if s.Gone != "" {
@@ -86,7 +90,12 @@ func (m *model) reloadLibrary() {
 		m.lib = append(m.lib, libRow{kind: "found-mcp", name: f.Server.Name, on: f.Server.Agents, own: f.Own})
 	}
 	for _, f := range v.FoundSkills {
-		m.lib = append(m.lib, libRow{kind: "found-skill", name: f.Name, about: f.Description, on: f.Agents})
+		m.lib = append(m.lib, libRow{kind: "found-skill", name: f.Name, about: f.Description, on: f.Agents, kept: f.Link == ""})
+	}
+	// an agent's own by a library skill's name, which isn't one to bring
+	// in, still the agent's (629911dw on X)
+	for _, f := range v.SameNameSkills {
+		m.lib = append(m.lib, libRow{kind: "same-skill", name: f.Name, about: f.Description, on: f.Agents})
 	}
 	if rv := library.ReadRTK(); rv.Path != "" || len(rv.Agents) > 0 {
 		r := libRow{kind: "rtk", name: "RTK"}
@@ -108,6 +117,15 @@ func (m *model) reloadLibrary() {
 	m.lrow = clamp(m.lrow, len(m.lib))
 }
 
+// libNames are agents' names, by their ids.
+func (m model) libNames(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, m.libName(id))
+	}
+	return out
+}
+
 // libName is an agent's name, by its id.
 func (m model) libName(id string) string {
 	for _, a := range m.libAgents {
@@ -121,6 +139,19 @@ func (m model) libName(id string) string {
 func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	n := len(m.lib)
 	key := msg.String()
+	// D, while a skill's d waits for its second press, takes it out with
+	// its folder deleted rather than kept with the backups
+	if key == "D" && n > 0 && strings.HasPrefix(m.confirm, "library/") {
+		r := m.lib[m.lrow]
+		if r.kept && m.confirm == "library/"+r.kind+"/"+r.name {
+			m.confirm = ""
+			how := library.RemoveSkillsHow
+			if r.kind == "found-skill" {
+				how = library.RemoveFoundSkillsHow
+			}
+			return m, libCmd(func() (*library.Result, error) { return how([]string{r.name}, false) }, trf("deleted %s", r.name))
+		}
+	}
 	if key != "d" {
 		m.confirm = ""
 	}
@@ -151,6 +182,8 @@ func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch r.kind {
 		case "instructions", "mcp", "skill", "rtk":
 			m.openLibAgents(r)
+		case "same-skill":
+			m.flash, m.flashOK = trf("the library has another %s · u gives these agents the library's in its place, their own kept with the backups", r.name), true
 		case "found-mcp", "found-skill":
 			m.flash, m.flashOK = trf("i brings %s into the library, for magpie to give it to other agents too", r.name), true
 			if !r.own {
@@ -165,6 +198,16 @@ func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.openServer(r.name)
 		}
 	case "u":
+		if r.kind == "same-skill" {
+			// set aside with the backups, never deleted: the library's in
+			// its place
+			own := map[string][]string{}
+			for _, id := range r.on {
+				own[id] = []string{r.name}
+			}
+			return m, libCmd(func() (*library.Result, error) { return library.SettleOwnSkills(own, true) },
+				trf("%s has the library's %s now; its own is kept with the backups", strings.Join(m.libNames(r.on), ", "), r.name))
+		}
 		if r.kind != "skill" {
 			return m, nil
 		}
@@ -219,6 +262,9 @@ func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.flash = trf("press d again to take %s out of every agent that has it, kept with the backups", r.name)
 			case "found-mcp":
 				m.flash = trf("press d again to take %s out of every agent that has it, their files kept with the backups", r.name)
+			}
+			if r.kept {
+				m.flash += " · " + tr("D deletes its folder, with no backup")
 			}
 			return m, nil
 		}
@@ -434,6 +480,9 @@ func saveServer(old *library.Server, line string) tea.Cmd {
 			// and whether it is kept to this computer, and out of the hub,
 			// and the user's note on it
 			s.Agents, s.Env, s.Headers, s.OAuth, s.StartupTimeout, s.Local, s.Hub, s.Note = old.Agents, old.Env, old.Headers, old.OAuth, old.StartupTimeout, old.Local, old.Hub, old.Note
+			// and how long the router keeps it unused, and waits for a
+			// call of its tools
+			s.IdleTimeout, s.KeepAlive, s.CallTimeout = old.IdleTimeout, old.KeepAlive, old.CallTimeout
 			// and the synced command, when this computer runs its own
 			// (the line typed is this computer's then; check drops it
 			// for a URL)
@@ -585,6 +634,7 @@ func (m model) viewLibrary() string {
 		"skill":        tr("skills · a adds some from GitHub or a folder, u fetches one from GitHub again"),
 		"found-mcp":    tr("mcp servers in your agents, not in the library"),
 		"found-skill":  tr("skills in your agents, not in the library"),
+		"same-skill":   tr("your agents' own skills by a library skill's name · u uses the library's"),
 		"rtk":          tr("rtk · its hook in each agent, by RTK's own installer"),
 	}
 	// the rows around the cursor, as many as fit

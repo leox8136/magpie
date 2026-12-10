@@ -5,14 +5,16 @@
 // already set to it. A pick is staged as modelPrefs[id].tier, sent with the
 // Save, put back by Escape-free reset (Restore default sends tier ""), and
 // a model with no fast mode has none. In a group's editor the member's
-// button goes Standard speed -> Fast -> Ultrafast -> Standard where the
-// account offers Ultrafast, and saves its `ultra` list. Every language,
+// button opens a menu of Standard speed, Fast and, where the account
+// offers it, Ultrafast (YsiCing on X: a button that stepped through them
+// read as only two), and saves its `ultra` list. Every language,
 // Chromium and WebKit.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../assets"));
 const relay = {
@@ -54,6 +56,8 @@ function serve(lang, saves, posts) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json(groups());
+    // the editor's dry plan of where requests would go: a read, not a save
+    if (url.pathname === "/api/groups/plan") return json({});
     if (url.pathname.startsWith("/api/groups/")) { posts.push({ path: url.pathname, body: JSON.parse(req.postData() || "{}") }); return json(groups()); }
     if (url.pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
@@ -73,6 +77,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await (await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [], saves = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, saves, []));
@@ -87,6 +92,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator(".row.provider", { hasText: "Relay" }).click();
         const editor = page.locator("#modal:not([hidden]) .editor");
         await editor.getByRole("button", { name: L["Model settings"], exact: true }).click();
+        await sheetIn(page);
         const names = editor.locator(".mnames:not([hidden])");
         const row = (id) => names.locator(".mname", { has: page.locator("code", { hasText: new RegExp(`^${id.replace(/\./g, "\\.")}$`) }) });
         const opt = (id, v) => row(id).locator(`.mspeed [data-seg="${v}"]`);
@@ -114,6 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
           await page.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-${width}-model-speed.png`) });
         }
+        await sheetDone(page);
         await editor.locator(".bar button.primary").click();
         for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(20);
         assert.equal(saves.length, 1);
@@ -122,8 +129,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // Restore default sends the usual speed for the one that had its own
         await page.locator(".row.provider", { hasText: "Relay" }).click();
         if (!(await editor.locator(".mnames:not([hidden])").count())) await editor.getByRole("button", { name: L["Model settings"], exact: true }).click();
+        await sheetIn(page);
         await row("gpt-6.1-mini").getByRole("button", { name: L["Restore default"], exact: true }).click();
         assert.equal(await on("gpt-6.1-mini"), "");
+        await sheetDone(page);
         await editor.locator(".bar button.primary").click();
         for (let i = 0; i < 100 && saves.length < 2; i++) await page.waitForTimeout(20);
         assert.equal(saves.length, 2);
@@ -133,11 +142,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     }
   }
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
-    test(`${engine} ${lang}: a group member goes Standard speed, Fast, Ultrafast`, async (t) => {
+    test(`${engine} ${lang}: a group member's speed menu offers Ultrafast where an account does`, async (t) => {
       const browser = await launch(engine);
       t.after(() => browser.close());
       const page = await (await browser.newContext({ viewport: { width: 1100, height: 1400 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, [], posts));
@@ -151,13 +161,30 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const fast = (name) => ed.locator(".fbrow", { has: page.locator(".n", { hasText: name }) }).locator("button.rt-fast");
       await fast("gpt-6.1-sol").waitFor();
       assert.equal(await fast("gpt-6.1-sol").textContent(), L["Fast"]);
-      await fast("gpt-6.1-sol").click();
+      const option = (text) => page.locator("#pop:not([hidden]) #list li:not(.group)", { has: page.locator(".v", { hasText: new RegExp("^" + text + "$") }) });
+      const speed = async (name, pick) => {
+        await fast(name).click();
+        await option(L["Standard speed"]).waitFor();
+        const offered = await page.locator("#pop:not([hidden]) #list li:not(.group) .v").allTextContents();
+        await option(pick).click();
+        await page.waitForFunction(() => document.querySelector("#pop").hidden);
+        return offered;
+      };
+      assert.deepEqual(await speed("gpt-6.1-sol", L["Ultrafast"]), [L["Standard speed"], L["Fast"], L["Ultrafast"]]);
       assert.equal(await fast("gpt-6.1-sol").textContent(), L["Ultrafast"]);
-      assert.equal(await fast("gpt-6.1-sol").getAttribute("aria-pressed"), "true");
-      // a member whose account has no Ultrafast goes Fast -> Standard
+      assert.equal(await fast("gpt-6.1-sol").getAttribute("class"), "rt-cond rt-fixed rt-fast on");
+      // a member whose account has no Ultrafast is offered Fast, and its
+      // Ultrafast row is dimmed, not to pick (an X report read the reason
+      // on Fast's row as Fast turned away)
       await fast("gpt-6.1-mini").click();
+      await option(L["Standard speed"]).waitFor();
+      assert.equal(await option(L["Ultrafast"]).getAttribute("aria-disabled"), "true");
+      assert.equal(await option(L["Fast"]).getAttribute("aria-disabled"), null);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector("#pop").hidden);
+      assert.deepEqual(await speed("gpt-6.1-mini", L["Standard speed"]), [L["Standard speed"], L["Fast"], L["Ultrafast"]]);
       assert.equal(await fast("gpt-6.1-mini").textContent(), L["Standard speed"]);
-      await fast("gpt-6.1-mini").click();
+      await speed("gpt-6.1-mini", L["Fast"]);
       assert.equal(await fast("gpt-6.1-mini").textContent(), L["Fast"]);
       const b = ed.locator("button.primary", { hasText: L["Save"] });
       for (let i = 0; i < 10 && (await b.boundingBox()).y > 1400 - 160; i++) { await page.mouse.wheel(0, 300); await page.waitForTimeout(150); }

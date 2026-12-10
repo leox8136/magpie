@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // ChatPagePath is DeepSeek's open-source web chat page (deepseek-ai/
@@ -43,6 +44,17 @@ var chatDemoZip []byte
 //go:embed chatpage/magpie.js
 var chatPageJS []byte
 
+// chatPageScript is the path chatPageJS is served at, beside index.html.
+// It was magpie.js until EasyPrivacy's generic /magpie.js rule (for
+// another vendor's tracker of that name) had uBlock Origin block it, and
+// the page lost its model picker and the model under each reply
+// (toastiety on Discord). The name says nothing of magpie, ads or
+// tracking, so such a rule doesn't hit it; TestChatPageNamesNoMagpie
+// holds every path the page is served at to that. index.html is served
+// no-cache with no service worker, so no browser still asks for the old
+// name.
+const chatPageScript = "page.js"
+
 // chatDemoSHA256 is the release asset's digest, as GitHub lists it for
 // chat-demo-v0.1.1.zip.
 const chatDemoSHA256 = "a7881be425c5c6ba63bc4909fb4c5cc8af4350ec7a9bd50486908f264d370b17"
@@ -56,13 +68,61 @@ const (
 	chatOrigin     = `let m=new URL(".",location.href).href.replace(/\/$/,"")`
 )
 
+// chatPageName is what the page is called where the release calls itself
+// "API 使用 demo" (its tab's title, and appName in its sidebar's head, in
+// both of its languages): the page is magpie's chat here, not a demo of
+// DeepSeek's API (@yanghonghang on X). Its MIT LICENSE is still served
+// beside it.
+const chatPageName = "magpie chat"
+
+// chatPageEdits are the release's bytes served otherwise, by file, each
+// found exactly once: the API it calls, its name, and what a file it
+// can't send says. chatFileUpload takes an image, a PDF or text, and
+// answers anything else 415; the page said "upload failed" for that, and
+// its own check of a file's name listed DOC, XLSX and PPT as taken
+// (#8544). A 415 now says what the format check says, and that says
+// what is taken and what to save a document as.
+var chatPageEdits = []struct{ file, from, to string }{
+	{chatDemoMain, chatDemoOrigin, chatOrigin},
+	{chatDemoMain, `appName:"API 使用 demo"`, `appName:"` + chatPageName + `"`},
+	{chatDemoMain, `appName:"API usage demo"`, `appName:"` + chatPageName + `"`},
+	{chatDemoMain, `S=e=>"serverBusy"`, `S=e=>415===e?.status?{key:"uploadUnsupportedFormat"}:"serverBusy"`},
+	{chatDemoMain, `uploadUnsupportedFormat:"上传的文件包含暂未支持的文件格式，请转换文件格式后重试。支持 PDF、DOC、XLSX、PPT、图片、文本、代码等。"`, `uploadUnsupportedFormat:"` + chatUnsupportedZh + `"`},
+	{chatDemoMain, `uploadUnsupportedFormat:"The selected files include unsupported formats. Please convert them and try again. Supported: PDF, DOC, XLSX, PPT, images, text, code, and more."`, `uploadUnsupportedFormat:"` + chatUnsupportedEn + `"`},
+	{"index.html", `<title>API 使用 demo</title>`, `<title>` + chatPageName + `</title>`},
+	{chatDemoMain, chatStartFrom, chatStartTo},
+	{chatDemoMain, chatByFrom, chatByTo},
+}
+
+// A reply says which model wrote it (toastiety on Discord: "how do I
+// know what model it's using?"). The page keeps a model on each reply
+// but never shows it, and always as its own deepseek-flash; magpie's
+// message_start names the model that answers (chatModel). chatStartTo
+// keeps that model on the reply, saved with it, and chatByTo puts it at
+// the end of the reply's actions, where magpie.js writes its name. A
+// reply from before still holds deepseek-flash and shows none, since
+// which model wrote it isn't known.
+const (
+	chatStartFrom = `case"message_start":return{...i,usage:t.message.usage??i.usage}`
+	chatStartTo   = `case"message_start":return{...i,model:t.message.model||i.model,usage:t.message.usage??i.usage}`
+	chatByFrom    = `(t,n.id)}})]}),r&&en(n)?(0,a.jsx)(nF,`
+	chatByTo      = `(t,n.id)}}),n.model&&"deepseek-flash"!==n.model?(0,a.jsx)("span",{className:"magpie-by","data-model":n.model,title:n.model}):null]}),r&&en(n)?(0,a.jsx)(nF,`
+)
+
+// chatUnsupportedEn and chatUnsupportedZh are the page's words, in its
+// two languages, for a file chatFileUpload doesn't take (#8544).
+const (
+	chatUnsupportedEn = "Use an image, PDF, or text file. Save Word or PowerPoint documents as PDF, and spreadsheets as CSV, first."
+	chatUnsupportedZh = "请上传图片、PDF 或文本文件。Word 和 PowerPoint 文件请先另存为 PDF，表格请另存为 CSV。"
+)
+
 // chatPageKeyAgent is the key the page is given on this computer, so its
 // calls are counted under a name of their own (TokenFor).
 const chatPageKeyAgent = "deepseek-chat"
 
 // chatPageFiles are the release's files by path, the main script and
-// index.html as served; an error when the embedded zip isn't the
-// release's.
+// index.html as served (chatPageEdits, magpie.js); an error when the
+// embedded zip isn't the release's.
 var chatPageFiles = sync.OnceValues(func() (map[string][]byte, error) {
 	zr, err := zip.NewReader(bytes.NewReader(chatDemoZip), int64(len(chatDemoZip)))
 	if err != nil {
@@ -84,18 +144,22 @@ var chatPageFiles = sync.OnceValues(func() (map[string][]byte, error) {
 		}
 		files[path.Clean(f.Name)] = b
 	}
-	main := files[chatDemoMain]
-	if n := bytes.Count(main, []byte(chatDemoOrigin)); n != 1 {
-		return nil, fmt.Errorf("the page's script names its API origin %d times, not once", n)
+	for _, e := range chatPageEdits {
+		if n := bytes.Count(files[e.file], []byte(e.from)); n != 1 {
+			return nil, fmt.Errorf("the page's %s has %s %d times, not once", e.file, e.from, n)
+		}
+		files[e.file] = bytes.Replace(files[e.file], []byte(e.from), []byte(e.to), 1)
 	}
-	files[chatDemoMain] = bytes.Replace(main, []byte(chatDemoOrigin), []byte(chatOrigin), 1)
 	index := files["index.html"]
 	at := bytes.Index(index, []byte(`<script defer src="`+chatDemoMain))
 	if at < 0 {
 		return nil, errors.New("the page's index.html loads no " + chatDemoMain)
 	}
-	files["index.html"] = slices.Concat(index[:at], []byte(`<script defer src="magpie.js"></script>`), index[at:])
-	files["magpie.js"] = chatPageJS
+	files["index.html"] = slices.Concat(index[:at], []byte(`<script defer src="`+chatPageScript+`"></script>`), index[at:])
+	if _, ok := files[chatPageScript]; ok {
+		return nil, errors.New("the page's release has a " + chatPageScript + " of its own")
+	}
+	files[chatPageScript] = chatPageJS
 	return files, nil
 })
 
@@ -200,15 +264,22 @@ const chatModelCookie = "magpie_chat_model"
 
 // chatPageModels lists the models the caller may chat with, for the
 // page's picker, and checks the key the page was given (the page's own
-// GET /models).
+// GET /models). images says the models are given generate_image
+// (chatDraws); without it the picker says where an image model is set.
 func (s *Server) chatPageModels(w http.ResponseWriter, r *http.Request) {
 	shown := catalogFor(r)
 	data := make([]map[string]any, 0, len(shown))
+	set := settings.Shared() // Model IDs as names, as magpie's window names models (#8645)
 	for _, e := range shown {
-		data = append(data, map[string]any{"id": e.ID, "object": "model", "display_name": e.PlainName()})
+		name := e.PlainName()
+		if set.IDNames {
+			name = e.Shown(set)
+		}
+		data = append(data, map[string]any{"id": e.ID, "object": "model", "display_name": name})
 	}
+	_, draws := chatDraws(r)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "default": chatDefaultModel(shown)})
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "default": chatDefaultModel(shown), "images": draws})
 }
 
 var chatFlash = lazyre.New(`(?i)deepseek.*flash`)
@@ -384,12 +455,13 @@ func chatFileBlock(f *chatUpload) map[string]any {
 // ---- speech -----------------------------------------------------------------
 
 // chatASR is the page's voice input (POST /v1/tools/asr, a form with the
-// recording as "file"): the first speech-to-text model a provider that is
-// on serves (FirstServing), answering {"text"} as the page reads it.
+// recording as "file"): the speech-to-text model Settings › Models ›
+// Speech picks, else the first one a provider that is on serves
+// (audioModel), answering {"text"} as the page reads it.
 func (s *Server) chatASR(w http.ResponseWriter, r *http.Request) {
-	model := FirstServing(catalog.ServesTranscription)
+	model := AudioModel(catalog.ServesTranscription)
 	if model == "" {
-		chatError(w, http.StatusNotImplemented, "voice input needs a speech-to-text model (whisper, gpt-4o-transcribe…): add a provider that serves one in magpie")
+		chatError(w, http.StatusNotImplemented, audioUnset(catalog.ServesTranscription, "voice input needs a speech-to-text model (whisper, gpt-4o-transcribe…): add a provider that serves one in magpie"))
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 30<<20)
@@ -419,13 +491,14 @@ func (s *Server) chatASR(w http.ResponseWriter, r *http.Request) {
 // chatVoices are the page's two voices as OpenAI's.
 var chatVoices = map[string]string{"stella": "nova", "tide": "onyx"}
 
-// chatTTS is the page's read-aloud (POST /v1/tools/tts): the first
-// text-to-speech model a provider that is on serves, asked for raw PCM
-// (24 kHz, 16-bit, mono on OpenAI's API, which is what the page plays).
+// chatTTS is the page's read-aloud (POST /v1/tools/tts): the
+// text-to-speech model Settings › Models › Speech picks, else the first
+// one a provider that is on serves (audioModel), asked for raw PCM (24
+// kHz, 16-bit, mono on OpenAI's API, which is what the page plays).
 func (s *Server) chatTTS(w http.ResponseWriter, r *http.Request) {
-	model := FirstServing(catalog.ServesSpeech)
+	model := AudioModel(catalog.ServesSpeech)
 	if model == "" {
-		chatError(w, http.StatusNotImplemented, "reading aloud needs a text-to-speech model (tts-1, gpt-4o-mini-tts…): add a provider that serves one in magpie")
+		chatError(w, http.StatusNotImplemented, audioUnset(catalog.ServesSpeech, "reading aloud needs a text-to-speech model (tts-1, gpt-4o-mini-tts…): add a provider that serves one in magpie"))
 		return
 	}
 	var in struct {
