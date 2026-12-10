@@ -34,6 +34,8 @@ import (
 	"sync"
 	"time"
 
+	toml "github.com/pelletier/go-toml/v2"
+
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/proc"
@@ -199,7 +201,7 @@ func readCodexStoreSetting(home string) (codexStoreSetting, error) {
 			Store    string         `toml:"cli_auth_credentials_store"`
 			Features map[string]any `toml:"features"`
 		}
-		if err := edit.UnmarshalTOML(edit.TOMLWithout(b, "projects"), &c); err != nil {
+		if err := toml.Unmarshal(edit.TOMLWithout(b, "projects"), &c); err != nil {
 			return codexStoreSetting{}, fmt.Errorf("%s doesn't read as TOML", path)
 		}
 		s := codexStoreSetting{Mode: c.Store, Secrets: secretAuthStorageDefault}
@@ -298,9 +300,9 @@ type codexKeychainRead struct {
 }
 
 // codexKeychainAsk is a read of the secret in flight; b and err are set
-// before done ends.
+// before done closes.
 type codexKeychainAsk struct {
-	done  *inFlight
+	done  chan struct{}
 	start time.Time
 	b     []byte
 	err   error
@@ -386,25 +388,24 @@ func askCodexKeychain(account string) ([]byte, error) {
 	codexKeychainMu.Lock()
 	a := codexKeychainAsks[account]
 	if a == nil {
-		a = &codexKeychainAsk{done: newInFlight(), start: time.Now()}
+		a = &codexKeychainAsk{done: make(chan struct{}), start: time.Now()}
 		codexKeychainAsks[account] = a
 		go a.run(account, codexKeychain, codexKeychainGen)
 	}
 	codexKeychainMu.Unlock()
 	hold := time.NewTimer(max(0, keychainHold-time.Since(a.start)))
 	defer hold.Stop()
-	done, stop := a.done.ended()
-	defer stop()
 	select {
-	case <-done:
+	case <-a.done:
 		return a.b, a.err
 	case <-hold.C:
 	}
-	// ended just now: done may not be closed yet, so ask the flight
-	if a.done.isOver() {
+	select {
+	case <-a.done:
 		return a.b, a.err
+	default:
+		return nil, errKeychainWaiting
 	}
-	return nil, errKeychainWaiting
 }
 
 func (a *codexKeychainAsk) run(account string, k keychain, gen uint64) {
@@ -434,7 +435,7 @@ func (a *codexKeychainAsk) run(account string, k keychain, gen uint64) {
 	}
 	a.b, a.err = b, err
 	codexKeychainMu.Unlock()
-	a.done.end()
+	close(a.done)
 }
 
 // keepCodexKeychain keeps what magpie itself just wrote to the item for

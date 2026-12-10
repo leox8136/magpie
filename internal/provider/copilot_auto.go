@@ -312,7 +312,7 @@ func copilotAutoRoute(ctx context.Context, app copilotApp, s copilotSession, bas
 	// the pick's endpoints, which the account's list may not give
 	copilotSeenMu.Lock()
 	if _, ok := copilotSeen[v.Selected.ID]; !ok || len(v.Selected.Endpoints) > 0 {
-		copilotSee(v.Selected.ID, v.Selected.Endpoints)
+		copilotSeen[v.Selected.ID] = copilotAPIs(v.Selected.Endpoints)
 	}
 	copilotSeenMu.Unlock()
 	exp := time.Now().Add(copilotAutoReuse).Unix()
@@ -438,16 +438,7 @@ func copilotAutoHeld(token string, a *copilotAutoSession) bool {
 var (
 	copilotSeenMu sync.Mutex
 	copilotSeen   = map[string][]string{}
-	// copilotSeenWS: the models served over the Responses WebSocket
-	copilotSeenWS = map[string]bool{}
 )
-
-// copilotSee keeps what Copilot said model is served on; under
-// copilotSeenMu.
-func copilotSee(model string, endpoints []string) {
-	copilotSeen[model] = copilotAPIs(endpoints)
-	copilotSeenWS[model] = slices.Contains(endpoints, "ws:/responses")
-}
 
 func copilotSeenAPIs(model string) []Protocol {
 	copilotSeenMu.Lock()
@@ -461,10 +452,8 @@ func copilotSeenAPIs(model string) []Protocol {
 
 // ForgetCopilotForTest drops what magpie keeps of each Copilot account for
 // the process's life — its session (and the API endpoint it named), Auto's
-// session, the models it was refused, may pick or saw, and the GitHub
-// tokens whose trade was refused — so a test run again (-count), or after
-// another that refused the same token, asks the fake GitHub it serves
-// rather than the last run's.
+// session, the models it was refused, may pick or saw — so a test run
+// again (-count) asks the fake GitHub it serves rather than the last run's.
 func ForgetCopilotForTest() {
 	copilotMu.Lock()
 	copilotSessions = map[string]copilotSession{}
@@ -476,12 +465,9 @@ func ForgetCopilotForTest() {
 	copilotTerms, copilotPicks = map[string]map[string]bool{}, map[string][]string{}
 	copilotTermsMu.Unlock()
 	copilotSeenMu.Lock()
-	copilotSeen, copilotSeenWS = map[string][]string{}, map[string]bool{}
+	copilotSeen = map[string][]string{}
 	copilotSeenMu.Unlock()
 	copilotRefusedMu.Lock()
 	copilotRefusedAt = map[string]map[string]time.Time{}
 	copilotRefusedMu.Unlock()
-	copilotRefusals.Lock()
-	copilotRefusals.at, copilotRefusals.status, copilotRefusals.said = map[string]time.Time{}, map[string]int{}, map[string]error{}
-	copilotRefusals.Unlock()
 }

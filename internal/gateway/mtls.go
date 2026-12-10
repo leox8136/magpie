@@ -110,7 +110,7 @@ func refuseWithoutClientCert(w http.ResponseWriter, r *http.Request) bool {
 	if why == "" {
 		return false
 	}
-	log.Printf("refused %s %s from %s: no good client certificate", r.Method, r.URL.Path, PeerText(r))
+	log.Printf("refused %s %s from %s: no good client certificate", r.Method, r.URL.Path, r.RemoteAddr)
 	http.Error(w, why, http.StatusForbidden)
 	return true
 }
@@ -150,9 +150,9 @@ func (t *tlsServer) config(strict bool) *tls.Config {
 		NextProtos: []string{"http/1.1"},
 	}
 	if t.files != nil {
-		cfg.GetCertificate = localFirst(t.files.get)
+		cfg.GetCertificate = t.files.get
 	} else {
-		cfg.GetCertificate = localFirst(settingsCert)
+		cfg.GetCertificate = settingsCert
 	}
 	if !on {
 		return cfg
@@ -228,9 +228,11 @@ func ownServerCert(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	slices.Sort(names)
 	names = slices.Compact(names)
 	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
-	for _, a := range ownAddrs() {
-		if !a.IsLoopback() {
-			ips = append(ips, net.IP(a.AsSlice()))
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() {
+				ips = append(ips, n.IP)
+			}
 		}
 	}
 	var key strings.Builder

@@ -63,7 +63,7 @@ for (const [name, engine] of [["webkit", webkit], ["chromium", chromium]]) {
         assert.ok(got.offered.includes("ja:日本語"));
         if (want === "ja") {
           assert.equal(got.lang, "ja-JP");
-          assert.deepEqual(got.nav, ["エージェント", "セッション", "ライブラリ", "Artifacts", "プロバイダ"]);
+          assert.deepEqual(got.nav, ["エージェント", "セッション", "ライブラリ", "プロバイダ", "ルーティング"]);
         }
         await page.close();
       }

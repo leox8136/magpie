@@ -67,9 +67,6 @@ type remoteKeyAnswer struct {
 	Key     string           `json:"key"`
 	Limit   *remoteKeyLimit  `json:"limit"`
 	Limits  []remoteKeyLimit `json:"limits"`
-	// Full: the key may use all of that magpie, as its owner does (the
-	// gateway's fullCaller); false from a magpie too old to say.
-	Full bool `json:"full"`
 }
 
 type remoteKeyLimit struct {
@@ -89,12 +86,6 @@ type remoteKeyLimit struct {
 	Spent      bool      `json:"spent"`
 	// Models are the models a limit counts, none for the whole key
 	Models []string `json:"models"`
-	// UsedPct is an "account" limit's stop at a share of the account's
-	// window there, AccountUsed that share as last read there, and
-	// AccountUsedUnknown says the remote has no reading of it
-	UsedPct            int     `json:"usedPct"`
-	AccountUsed        float64 `json:"accountUsed"`
-	AccountUsedUnknown bool    `json:"accountUsedUnknown"`
 }
 
 type remoteKeyRead struct {
@@ -119,8 +110,10 @@ func remoteKeys(p Provider) (names []string, keys []string) {
 		seen[k.Name]++
 	}
 	for _, k := range on {
-		n := KeyShown(k.Name, k.Key)
-		if k.Name != "" && seen[n] > 1 {
+		n := k.Name
+		if n == "" {
+			n = Mask(k.Key)
+		} else if seen[n] > 1 {
 			n += " · " + Mask(k.Key)
 		}
 		names, keys = append(names, n), append(keys, k.Key)
@@ -154,7 +147,7 @@ func remoteKeyCardOf(ctx context.Context, p Provider, name, key string, fresh bo
 	c.Lock()
 	r, ok := c.m[id]
 	c.Unlock()
-	if !ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx) {
+	if !ok || fresh || time.Since(r.at) >= remoteCardsFor {
 		got, err := askRemoteKeyLimit(ctx, p, key)
 		r.at = time.Now()
 		if err != nil {
@@ -224,15 +217,6 @@ func keyLimitCard(a *remoteKeyAnswer) (*GatewayKeyLimit, []QuotaWindow) {
 			ws = append(ws, QuotaWindow{Name: keyWindowName("Spend", x.Period), Used: share(x.Cost, x.CostLimit), ResetsAt: resets,
 				Amount: math.Round(x.Cost*100) / 100, Limit: x.CostLimit, Unit: "USD"})
 		}
-		if x.UsedPct > 0 {
-			// how near the account's window is to the key's stop; one the
-			// remote can't read holds the key, as a stop reached does
-			used := 100.0
-			if !x.AccountUsedUnknown {
-				used = share(x.AccountUsed, float64(x.UsedPct))
-			}
-			ws = append(ws, QuotaWindow{Name: keyWindowName("Account use", x.Period), Used: used, ResetsAt: resets})
-		}
 	}
 	if l.TokenLimit > 0 {
 		left := l.TokensLeft
@@ -282,7 +266,7 @@ func askRemoteKeyLimit(ctx context.Context, p Provider, key string) (*remoteKeyA
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	switch {
 	case res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed:
-		return nil, remoteMissing(ctx, p, res, errRemoteNoKeyLimit)
+		return nil, errors.New(errRemoteNoKeyLimit)
 	case res.StatusCode == http.StatusForbidden:
 		return nil, remoteRefused(p, res, b)
 	case res.StatusCode == http.StatusUnauthorized:
@@ -305,27 +289,4 @@ func askRemoteKeyLimit(ctx context.Context, p Provider, key string) (*remoteKeyA
 		return nil, fmt.Errorf("%s answered its key's limit in a form magpie doesn't read", remoteName(p))
 	}
 	return &a, nil
-}
-
-// RemoteKeyFull is whether every key p uses may use all of the magpie it
-// reaches, as that magpie's owner does (the gateway's fullCaller): no
-// budget, models, accounts or MCP servers it is held to, not read-only,
-// issued or expiring. A Remote magpie added with such keys is the user's
-// own hub, and takes its MCP servers, skills and prompts at once
-// (library.AddedRemote; starballl on X). A magpie that can't say, or
-// can't be reached, is not: unknown is not full.
-func RemoteKeyFull(ctx context.Context, p Provider) bool {
-	if !p.IsRemoteMagpie() || p.Account != nil || p.Anthropic == "" {
-		return false
-	}
-	_, keys := remoteKeys(p)
-	if len(keys) == 0 {
-		return false
-	}
-	for _, k := range keys {
-		if a, err := askRemoteKeyLimit(ctx, p, k); err != nil || !a.Full {
-			return false
-		}
-	}
-	return true
 }

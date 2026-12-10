@@ -220,17 +220,13 @@ func clientHeaders(client string, h http.Header) {
 }
 
 // asClient is a test body asked as client asks: streamed, as both agents
-// ask every request, unless the gateway asks the provider whole
-// (AsksWhole, Routing's Streaming switch off), and on Responses not kept,
-// as Codex asks.
-func asClient(client string, proto Protocol, body string, whole bool) string {
+// ask every request, and on Responses not kept, as Codex asks.
+func asClient(client string, proto Protocol, body string) string {
 	var m map[string]any
 	if json.Unmarshal([]byte(body), &m) != nil {
 		return body
 	}
-	if !whole {
-		m["stream"] = true
-	}
+	m["stream"] = true
 	if client == ClientCodex && proto == Responses {
 		m["store"] = false
 	}

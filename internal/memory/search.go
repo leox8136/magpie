@@ -4,8 +4,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 	"unicode"
 )
 
@@ -56,27 +54,16 @@ const rrfK = 20
 // same in other words too, the two rankings fused. With no text, it lists
 // them by kind and newest change. The hits are noted as used.
 func Search(q Query) ([]Hit, error) {
-	f, err := viewShared()
+	hits, err := Rank(q)
 	if err != nil {
 		return nil, err
 	}
-	hits := searchWithIndex(f.Memories, q, f.wordIdx)
+	ids := make([]string, len(hits))
+	for i, h := range hits {
+		ids[i] = h.ID
+	}
 	if strings.TrimSpace(q.Text) != "" {
-		t := now()
-		var staleIDs []string
-		for _, h := range hits {
-			if t.Sub(h.Used) > time.Minute {
-				staleIDs = append(staleIDs, h.ID)
-			}
-		}
-		if len(staleIDs) > 0 {
-			touchAt(staleIDs, t)
-		}
-		d := &Day{Searches: 1, Recalled: len(hits)}
-		if len(hits) > 0 {
-			d.Found = 1
-		}
-		count(d)
+		touch(ids)
 	}
 	return hits, nil
 }
@@ -84,18 +71,14 @@ func Search(q Query) ([]Hit, error) {
 // Rank is Search without noting the hits as used: for the Memory tab's
 // search box, which the user types into.
 func Rank(q Query) ([]Hit, error) {
-	f, err := viewShared()
+	f, err := view()
 	if err != nil {
 		return nil, err
 	}
-	return searchWithIndex(f.Memories, q, f.wordIdx), nil
+	return search(f.Memories, q), nil
 }
 
 func search(all []*Memory, q Query) []Hit {
-	return searchWithIndex(all, q, nil)
-}
-
-func searchWithIndex(all []*Memory, q Query, ix *wordIndex) []Hit {
 	status := q.Status
 	if status == "" {
 		status = Active
@@ -135,17 +118,7 @@ func searchWithIndex(all []*Memory, q Query, ix *wordIndex) []Hit {
 		}
 		return out
 	}
-	var out []Hit
-	if ix != nil {
-		words := Words(text)
-		if len(words) == 0 {
-			out = []Hit{}
-		} else {
-			out = wordHitsWithIndex(all, pool, text, words, ix)
-		}
-	} else {
-		out = wordHits(pool, text)
-	}
+	out := wordHits(pool, text)
 	var sims map[string]float64
 	if Semantic != nil {
 		sims = Semantic(text, pool)
@@ -156,203 +129,40 @@ func searchWithIndex(all []*Memory, q Query, ix *wordIndex) []Hit {
 	return out[:min(limit, len(out))]
 }
 
-type wordIndex struct {
-	once     sync.Once
-	postings map[string][]int // word -> sorted unique indices into snapshot Memories
-	normText []string         // cached norm(m.Text) per index
-}
-
-func (ix *wordIndex) ensure(all []*Memory) {
-	ix.once.Do(func() {
-		post := make(map[string][]int, len(all)*4)
-		norms := make([]string, len(all))
-		var buf strings.Builder
-		seen := make(map[string]int, 32)
-		for i, m := range all {
-			norms[i] = norm(m.Text)
-			buf.Reset()
-			buf.WriteString(m.Text)
-			if m.Why != "" {
-				buf.WriteByte(' ')
-				buf.WriteString(m.Why)
-			}
-			for _, tg := range m.Tags {
-				buf.WriteByte(' ')
-				buf.WriteString(tg)
-			}
-			if m.Kind != "" {
-				buf.WriteByte(' ')
-				buf.WriteString(m.Kind)
-			}
-			for _, w := range Words(buf.String()) {
-				if prev, ok := seen[w]; ok && prev == i {
-					continue
-				}
-				seen[w] = i
-				post[w] = append(post[w], i)
-			}
-		}
-		ix.postings = post
-		ix.normText = norms
-	})
-}
-
-func sortWordHits(out []Hit) {
-	slices.SortStableFunc(out, func(a, b Hit) int {
-		if a.Score != b.Score {
-			if a.Score > b.Score {
-				return -1
-			}
-			return 1
-		}
-		return b.Updated.Compare(a.Updated)
-	})
-}
-
 // wordHits are pool's memories holding words of text, best first.
 func wordHits(pool []*Memory, text string) []Hit {
 	words := Words(text)
 	if len(words) == 0 {
 		return []Hit{}
 	}
-	return wordHitsWithIndex(pool, pool, text, words, nil)
-}
-
-func wordHitsWithIndex(all, pool []*Memory, text string, words []string, ix *wordIndex) []Hit {
-	termIdx := make(map[string]int, len(words))
-	uniq := make([]string, 0, len(words))
-	mult := make([]int, 0, len(words))
-	for _, w := range words {
-		if j, ok := termIdx[w]; ok {
-			mult[j]++
-		} else {
-			termIdx[w] = len(uniq)
-			uniq = append(uniq, w)
-			mult = append(mult, 1)
-		}
-	}
-	k := len(uniq)
-	nPool := len(pool)
-	whole := norm(text)
-	df := make([]int, k)
-
-	if ix != nil && len(all) > 0 && k <= 64 {
-		ix.ensure(all)
-		sameAll := nPool == len(all)
-		var inPool []bool
-		if !sameAll {
-			inPool = make([]bool, len(all))
-			pi := 0
-			for i, m := range all {
-				if pi < nPool && pool[pi] == m {
-					inPool[i] = true
-					pi++
-				}
-			}
-		}
-		masks := make([]uint64, len(all))
-		var hitOrder []int
-		for ti, w := range uniq {
-			bit := uint64(1) << uint(ti)
-			for _, docIdx := range ix.postings[w] {
-				if !sameAll && !inPool[docIdx] {
-					continue
-				}
-				df[ti]++
-				if masks[docIdx] == 0 {
-					hitOrder = append(hitOrder, docIdx)
-				}
-				masks[docIdx] |= bit
-			}
-		}
-		if len(hitOrder) == 0 {
-			return []Hit{}
-		}
-		slices.Sort(hitOrder)
-		idf := make([]float64, k)
-		logNum := float64(nPool + 1)
-		for ti := range k {
-			if df[ti] > 0 {
-				idf[ti] = 1 + math.Log(logNum/float64(df[ti]+1))
-			}
-		}
-		out := make([]Hit, 0, len(hitOrder))
-		invLen := float64(len(words))
-		for _, docIdx := range hitOrder {
-			mask := masks[docIdx]
-			score, matched := 0.0, 0
-			for ti := range k {
-				if mask&(uint64(1)<<uint(ti)) != 0 {
-					c := mult[ti]
-					matched += c
-					score += float64(c) * idf[ti]
-				}
-			}
-			m := all[docIdx]
-			// most of the words, not one common one, make a match
-			score *= float64(matched) / invLen
-			if strings.Contains(ix.normText[docIdx], whole) {
-				score += 2
-			}
-			if m.Pinned {
-				score *= 1.2
-			}
-			if m.Scope != Global {
-				score *= 1.1
-			}
-			out = append(out, Hit{Memory: m, Score: math.Round(score*100) / 100})
-		}
-		sortWordHits(out)
-		return out
-	}
-
-	hitsByDoc := make([][]int, nPool)
-	var buf strings.Builder
-	seenStamp := make([]int, k)
+	docs := make([][]string, len(pool))
+	df := map[string]int{}
 	for i, m := range pool {
-		buf.Reset()
-		buf.WriteString(m.Text)
-		if m.Why != "" {
-			buf.WriteByte(' ')
-			buf.WriteString(m.Why)
-		}
-		for _, tg := range m.Tags {
-			buf.WriteByte(' ')
-			buf.WriteString(tg)
-		}
-		if m.Kind != "" {
-			buf.WriteByte(' ')
-			buf.WriteString(m.Kind)
-		}
-		stamp := i + 1
-		var matchedTerms []int
-		for _, w := range Words(buf.String()) {
-			if ti, ok := termIdx[w]; ok && seenStamp[ti] != stamp {
-				seenStamp[ti] = stamp
-				df[ti]++
-				matchedTerms = append(matchedTerms, ti)
+		docs[i] = Words(m.Text + " " + m.Why + " " + strings.Join(m.Tags, " ") + " " + m.Kind)
+		seen := map[string]bool{}
+		for _, w := range docs[i] {
+			if !seen[w] {
+				seen[w] = true
+				df[w]++
 			}
 		}
-		hitsByDoc[i] = matchedTerms
 	}
-	idf := make([]float64, k)
-	logNum := float64(nPool + 1)
-	for ti := range k {
-		if df[ti] > 0 {
-			idf[ti] = 1 + math.Log(logNum/float64(df[ti]+1))
-		}
-	}
+	whole := norm(text)
 	out := []Hit{}
 	for i, m := range pool {
-		mt := hitsByDoc[i]
-		if len(mt) == 0 {
-			continue
+		has := map[string]bool{}
+		for _, w := range docs[i] {
+			has[w] = true
 		}
 		score, matched := 0.0, 0
-		for _, ti := range mt {
-			c := mult[ti]
-			matched += c
-			score += float64(c) * idf[ti]
+		for _, w := range words {
+			if has[w] {
+				matched++
+				score += 1 + math.Log(float64(len(pool)+1)/float64(df[w]+1))
+			}
+		}
+		if matched == 0 {
+			continue
 		}
 		// most of the words, not one common one, make a match
 		score *= float64(matched) / float64(len(words))
@@ -367,7 +177,15 @@ func wordHitsWithIndex(all, pool []*Memory, text string, words []string, ix *wor
 		}
 		out = append(out, Hit{Memory: m, Score: math.Round(score*100) / 100})
 	}
-	sortWordHits(out)
+	slices.SortStableFunc(out, func(a, b Hit) int {
+		if a.Score != b.Score {
+			if a.Score > b.Score {
+				return -1
+			}
+			return 1
+		}
+		return b.Updated.Compare(a.Updated)
+	})
 	return out
 }
 

@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -371,7 +373,10 @@ func TestSearchKeyNeverInFull(t *testing.T) {
 	forgetSearchKeys()
 	searchQuotas.Clear()
 	t.Cleanup(func() { forgetSearchKeys(); searchQuotas.Clear() })
-	logged := keepLog(t)
+	var logged bytes.Buffer
+	was := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(was) })
 	k1, k2 := "tvly-dev-SECRETone00000000aaaa", "tvly-dev-SECRETtwo00000000bbbb"
 	f := newKeyedTavily(t, map[string]int{k1: 401, k2: 401})
 	a := setTavily(t, f.URL, k1+","+k2, "")

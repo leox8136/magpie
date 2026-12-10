@@ -88,7 +88,6 @@ func ImageToolProps(images string) map[string]any {
 		"quality":          map[string]any{"type": "string", "description": "low, medium, high, xhigh, max or auto, for models that take it (xhigh and max: GPT Image 2.5 and later)."},
 		"complexity":       map[string]any{"type": "string", "description": "low, medium or high: how much detail GPT Image 2.6 and later put in (default high)."},
 		"background":       map[string]any{"type": "string", "description": "transparent, opaque or auto, for models that take it."},
-		"resolution":       map[string]any{"type": "string", "enum": []string{"1K", "2K", "4K", "auto"}, "description": "How large to draw: 1K, 2K or 4K on the long side, with size's aspect ratio, for models that take it; auto for the model's own. Default: the user's setting."},
 	}
 }
 
@@ -117,9 +116,8 @@ func ResultToolProps() map[string]any {
 // answerWithin: agents give a tool call as little as 30 s (#575).
 var imageMCPWithin = 20 * time.Second
 
-// imageMCPPoll is how often a call asks after its video: as often as
-// WorkBuddy's own CLI does, and no more.
-var imageMCPPoll = videoBusyFirst
+// imageMCPPoll is how often a call asks after its video.
+var imageMCPPoll = 3 * time.Second
 
 const (
 	// imageMCPKeep is how long an image's file, and a job, is kept.
@@ -287,20 +285,8 @@ func imageGenOff() (map[string]any, bool) {
 // imageMCPDraw starts generate_image's drawing and answers with what it
 // made, or, while it is still drawing after imageMCPWithin, with its id.
 func (s *Server) imageMCPDraw(r *http.Request, raw json.RawMessage) map[string]any {
-	j, refused := s.imageDraw(r, raw, imageMCPBase(r))
-	if refused != nil {
-		return refused
-	}
-	return s.imageMCPAwait(r, j)
-}
-
-// imageDraw starts drawing what raw, generate_image's arguments, asks
-// for, as r's caller: the job, whose result names each image at its URL
-// under base, or the tool error it is refused with. The chat page draws
-// through it too (chatTurn.draw).
-func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*imageJob, map[string]any) {
 	if off, ok := imageGenOff(); ok {
-		return nil, off
+		return off
 	}
 	var a struct {
 		Prompt     string   `json:"prompt"`
@@ -311,17 +297,12 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 		Quality    string   `json:"quality"`
 		Complexity string   `json:"complexity"`
 		Background string   `json:"background"`
-		Resolution string   `json:"resolution"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, toolResult("invalid arguments: "+err.Error(), true)
+		return toolResult("invalid arguments: "+err.Error(), true)
 	}
 	if strings.TrimSpace(a.Prompt) == "" {
-		return nil, toolResult(GenerateImageTool+" needs a prompt", true)
-	}
-	tier, err := ImageTier(a.Resolution, a.Size)
-	if err != nil {
-		return nil, toolResult(err.Error(), true)
+		return toolResult(GenerateImageTool+" needs a prompt", true)
 	}
 	req := map[string]any{"prompt": a.Prompt, "n": max(1, min(a.N, maxDrawings)), "response_format": "b64_json"}
 	// a model named goes to the images API named, so a gateway key's
@@ -329,11 +310,11 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 	if strings.TrimSpace(a.Model) != "" {
 		ref, err := mediaModelFor(r, GenerateImageTool, a.Model)
 		if err != nil {
-			return nil, toolResult(err.Error(), true)
+			return toolResult(err.Error(), true)
 		}
 		req["model"] = ref
 	}
-	for k, v := range map[string]string{"size": a.Size, "quality": a.Quality, "complexity": a.Complexity, "background": a.Background, "resolution": tier} {
+	for k, v := range map[string]string{"size": a.Size, "quality": a.Quality, "complexity": a.Complexity, "background": a.Background} {
 		if v != "" {
 			req[k] = v
 		}
@@ -345,7 +326,7 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 		for _, ref := range a.References {
 			src, err := mcpImageSrc(r, strings.TrimSpace(ref), GenerateImageTool)
 			if err != nil {
-				return nil, toolResult(err.Error(), true)
+				return toolResult(err.Error(), true)
 			}
 			size += len(src)
 			images = append(images, map[string]string{"image_url": src})
@@ -355,13 +336,14 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 	who := access.Caller(r.Context())
 	release, err := reserveFor(who, int64(size), "", limitClock())
 	if err != nil {
-		return nil, toolResult(err.Error(), true)
+		return toolResult(err.Error(), true)
 	}
 	body, _ := json.Marshal(req)
 	path := "/v1/images/generations"
 	if edit {
 		path = "/v1/images/edits"
 	}
+	base := imageMCPBase(r)
 	// the drawing goes on when the call has answered: a job of its own,
 	// with the call's caller (its key, its agent) but not its end
 	in := inProcess(r, context.WithoutCancel(r.Context()), http.MethodPost, path, body)
@@ -371,14 +353,14 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 		defer cancel()
 		rec := &replyRecorder{header: http.Header{}}
 		s.images(edit)(rec, in.WithContext(ctx))
-		return s.imageMCPDrawn(rec, who.KeyID, base, AskedTier(tier, a.Size))
+		return s.imageMCPDrawn(rec, who.KeyID, base)
 	})
-	return j, nil
+	return s.imageMCPAwait(r, j)
 }
 
 // imageMCPDrawn is the tool result of the images API's answer: each image
 // in it and at its URL.
-func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[string]any {
+func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base string) map[string]any {
 	var out struct {
 		Model string `json:"model"`
 		Data  []struct {
@@ -400,7 +382,7 @@ func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[s
 		return toolResult("no image came back", true)
 	}
 	var content []any
-	var urls, lost, revised, pixels []string
+	var urls, lost, revised []string
 	var files []MadeFile
 	for i, d := range out.Data {
 		var img []byte
@@ -431,7 +413,6 @@ func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[s
 		if !strings.HasPrefix(mt, "image/") {
 			mt = "image/png"
 		}
-		pixels = append(pixels, PixelsOf(img))
 		urls = append(urls, base+ImageMCPFiles+s.imageMCPKeepFile(img, mt, key))
 		inline := len(img) <= imageMCPInline
 		if inline {
@@ -454,7 +435,6 @@ func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[s
 	for _, u := range urls {
 		fmt.Fprintf(&b, "- %s\n", u)
 	}
-	b.WriteString(PixelsSaid(pixels, tier))
 	if len(content) < len(urls) {
 		fmt.Fprintf(&b, "Images over %d MB are only at their URL.\n", imageMCPInline>>20)
 	}
@@ -570,21 +550,6 @@ func (s *Server) imageMCPVideo(r *http.Request, id string) map[string]any {
 		in.SetPathValue("id", id)
 		rec := &replyRecorder{header: http.Header{}}
 		s.videosGet(rec, in)
-		next := imageMCPPoll
-		if rec.code() == http.StatusTooManyRequests {
-			// the vendor asked to wait (WorkBuddy's 429): the video goes on
-			next = max(next, retryAfter(rec.header, time.Now()))
-			if !time.Now().Add(next).Before(deadline) {
-				return withMeta(toolResult(fmt.Sprintf("The video is still being made (%d s so far), but its vendor asked to wait before it is asked after again (%s). It goes on without this call. "+
-					"Don't ask for it again: in %d s, call %s with id %q to wait for it and get where to download it.\n", int(time.Since(started)/time.Second), imageMCPSaid(rec.body.Bytes()), waitSeconds(next), GenerationResultTool, id), false), PendingMeta, id)
-			}
-			select {
-			case <-r.Context().Done():
-				return toolResult("the call ended before the video was made: call "+GenerationResultTool+" with id "+strconv.Quote(id), true)
-			case <-time.After(next):
-			}
-			continue
-		}
 		if rec.code() != http.StatusOK {
 			return toolResult(fmt.Sprintf("asking after the video (%s): %s", id, imageMCPSaid(rec.body.Bytes())), true)
 		}

@@ -26,8 +26,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/yetone/magpie/internal/filelock"
 )
 
 // SignInAlert is a sign-in to tell the user of. Kind is "lapsed" for an
@@ -150,63 +148,23 @@ func signInStates() []signInState {
 	return out
 }
 
-// signInSettles is how long an account told of as signed out reads
-// usable before it is taken to work again, and a sign-out after that is a
-// new one to tell of. One usable reading is not enough: an account's
-// sign-out reads differently as it is the one Codex uses or not (only a
-// revoked sign-in counts for the one in use), and a refresh or a served
-// request can clear its mark a while, so one sign-out read gone, usable
-// and gone again a few minutes apart was told of each time (shannnnnks
-// on X: "同一个 Codex 账号登出的消息会连续发送 2 次").
-const signInSettles = 30 * time.Minute
-
 // dueSignIns is what the accounts ss call for, the marks in marks brought
-// up to date: an account that has to be signed in again, once until it
-// has read usable for signInSettles; a sign-in ending within
-// claudeEndsWithin, once for that end. An account listed twice in one
-// look (its sign-in read twice) is one account, gone if either reading
-// says so. An account not listed now (its plugin not started yet) keeps
-// its marks a while, so it isn't told of again when it is.
+// up to date: an account that has to be signed in again, once until it is
+// usable again; a sign-in ending within claudeEndsWithin, once for that
+// end. An account not listed now (its plugin not started yet) keeps its
+// marks a while, so it isn't told of again when it is.
 func dueSignIns(ss []signInState, marks map[string]alertMark, now time.Time) []SignInAlert {
-	// one account, one state: gone if a reading says so, and the end
-	// told is the soonest read
-	var accts []signInState
-	at := map[string]int{}
-	for _, s := range ss {
-		k := signInMarkKey(s)
-		i, ok := at[k]
-		if !ok {
-			at[k] = len(accts)
-			accts = append(accts, s)
-			continue
-		}
-		a := &accts[i]
-		if s.Gone && !a.Gone {
-			a.Gone, a.Name, a.User = true, s.Name, s.User
-		}
-		if s.EndsAt != nil && (a.EndsAt == nil || s.EndsAt.Before(*a.EndsAt)) {
-			a.EndsAt = s.EndsAt
-		}
-	}
 	var out []SignInAlert
 	seen := map[string]bool{}
-	for _, s := range accts {
-		pre := signInMarkKey(s)
+	for _, s := range ss {
+		pre := s.Provider + "|" + strings.ToLower(s.User) + "|"
 		gone, ends := pre+"gone", pre+"ends"
 		seen[gone], seen[ends] = true, true
-		m, told := marks[gone]
-		switch {
-		case s.Gone && !told:
+		if !s.Gone {
+			delete(marks, gone)
+		} else if _, ok := marks[gone]; !ok {
 			marks[gone] = alertMark{At: now}
 			out = append(out, SignInAlert{Provider: s.Provider, Name: s.Name, User: s.User, Kind: "lapsed"})
-		case s.Gone && m.Usable != nil:
-			m.Usable = nil // gone again before it settled: the same sign-out
-			marks[gone] = m
-		case !s.Gone && told && m.Usable == nil:
-			m.Usable = &now
-			marks[gone] = m
-		case !s.Gone && told && now.Sub(*m.Usable) >= signInSettles:
-			delete(marks, gone)
 		}
 		if s.EndsAt == nil || !s.EndsAt.After(now) || s.EndsAt.Sub(now) > claudeEndsWithin {
 			if s.EndsAt == nil || s.EndsAt.Sub(now) > claudeEndsWithin {
@@ -217,9 +175,9 @@ func dueSignIns(ss []signInState, marks map[string]alertMark, now time.Time) []S
 		if m, ok := marks[ends]; ok && sameRun(m.Until, s.EndsAt) {
 			continue
 		}
-		end := *s.EndsAt
-		marks[ends] = alertMark{At: now, Until: &end}
-		out = append(out, SignInAlert{Provider: s.Provider, Name: s.Name, User: s.User, Kind: "ending", EndsAt: &end})
+		at := *s.EndsAt
+		marks[ends] = alertMark{At: now, Until: &at}
+		out = append(out, SignInAlert{Provider: s.Provider, Name: s.Name, User: s.User, Kind: "ending", EndsAt: &at})
 	}
 	for k, m := range marks {
 		if !seen[k] && now.Sub(m.At) > alertKeep {
@@ -229,28 +187,16 @@ func dueSignIns(ss []signInState, marks map[string]alertMark, now time.Time) []S
 	return out
 }
 
-// signInMarkKey is the start of an account's marks: its provider and its
-// label. Two Team seats of one email go by two labels (codexName), so
-// each is told of by itself.
-func signInMarkKey(s signInState) string {
-	return s.Provider + "|" + strings.ToLower(s.User) + "|"
-}
-
 func signInAlertPath() string { return filepath.Join(filepath.Dir(Path()), "signin-alerts.json") }
 
 // signInAlertMu keeps the file to one writer in this magpie.
 var signInAlertMu sync.Mutex
 
 // checkSignIns says what the accounts ss call for, keeping the marks in
-// path. The read, the change and the write are one at a time across
-// magpies too (path's .lock): two that read the marks before either wrote
-// would each tell of one sign-out, as a magpie handing the gateway to
-// another (an update) could.
+// path.
 func checkSignIns(path string, ss []signInState, now time.Time) []SignInAlert {
 	signInAlertMu.Lock()
 	defer signInAlertMu.Unlock()
-	unlock, _ := filelock.Lock(path+".lock", filelock.Wait)
-	defer unlock()
 	marks := map[string]alertMark{}
 	if b, err := os.ReadFile(path); err == nil {
 		if json.Unmarshal(b, &marks) != nil {

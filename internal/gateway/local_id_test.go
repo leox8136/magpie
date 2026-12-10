@@ -31,9 +31,13 @@ func listing(t *testing.T, a *asked, ids ...string) *httptest.Server {
 			json.NewEncoder(w).Encode(l)
 			return
 		}
-		model := a.record(r, t.Name())
+		var b struct {
+			Model string `json:"model"`
+		}
+		json.NewDecoder(r.Body).Decode(&b)
+		a.add(b.Model)
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"id":"x","model":`+strconv.Quote(model)+
+		io.WriteString(w, `data: {"id":"x","model":`+strconv.Quote(b.Model)+
 			`,"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],`+
 			`"usage":{"prompt_tokens":5,"completion_tokens":3}}`+"\n\n")
 		io.WriteString(w, "data: [DONE]\n\n")
@@ -61,7 +65,7 @@ func TestLocalModelIDOnEveryRoute(t *testing.T) {
 		{"relay-a", a.URL, []string{"deepseek-v4.1-flash-1017", "grok-4.6", "grok-4.6@500k"}},
 		{"relay-b", b.URL, []string{"deepseek-v4.1-flash"}},
 	} {
-		if err := provider.Save(provider.Provider{ID: r.id, Name: r.id, Key: t.Name(), Chat: r.url}); err != nil {
+		if err := provider.Save(provider.Provider{ID: r.id, Name: r.id, Key: "k", Chat: r.url}); err != nil {
 			t.Fatal(err)
 		}
 		var ms []catalog.Model

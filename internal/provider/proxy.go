@@ -14,9 +14,7 @@ import (
 )
 
 // Via is ctx for requests made on the provider's behalf: they go through
-// its own proxy (ProxyChoice), or the global one when it has none, and a
-// request for a model ctx says (WithModel) through that model's own when
-// the user picked one (ProxyChoiceFor, modelproxy.go). A
+// its own proxy (ProxyChoice), or the global one when it has none. A
 // provider the user added and asked not to have its certificate checked
 // (InsecureTLS) has its own hosts' taken as they are, no other host's,
 // and one whose server certificate the user trusted (ServerPin) has them
@@ -27,22 +25,15 @@ import (
 // one whose turns go over the Responses WebSocket (Socket) has them go
 // there, at its Responses URL alone (SocketTurn).
 func (p Provider) Via(ctx context.Context) context.Context {
-	ctx = netproxy.With(ctx, p.ProxyChoiceFor(p.modelOf(ctx)))
+	ctx = netproxy.With(ctx, p.ProxyChoice())
 	if p.InsecureTLS && p.TakesInsecureTLS() {
 		ctx = netproxy.WithUncheckedTLS(ctx, p.UncheckedHosts()...)
 	}
-	if p.HTTP1 && p.TakesHTTP1() {
+	if p.HTTP1 && p.TakesInsecureTLS() {
 		ctx = netproxy.WithHTTP1(ctx, p.UncheckedHosts()...)
 	}
 	if len(p.Resolve) > 0 && p.TakesResolve() {
 		ctx = netproxy.WithResolve(ctx, p.Resolve)
-	}
-	if roots := p.failoverRoots(); len(roots) > 1 {
-		ctx = netproxy.WithFailover(ctx, roots...)
-		if p.IsRemoteMagpie() {
-			// a provider of the user's own is sent to the addresses they gave it
-			ctx = netproxy.WithVouch(ctx, p.vouch())
-		}
 	}
 	cert, key, ca := p.ClientCert, p.ClientKey, p.ServerCA
 	if !p.TakesClientCert() {
@@ -104,20 +95,6 @@ func ProxyOfLogin(id, user string) string {
 		return v
 	}
 	return s.Proxy
-}
-
-// ClaudeProxies are the distinct proxy choices the Claude subscription's
-// accounts send their requests through (ProxyOfLogin): what
-// internal/egress looks the way out up through. No account, none: a user
-// without one is never looked up for.
-func ClaudeProxies() []string {
-	var out []string
-	for _, l := range Logins("claude") {
-		if c := strings.TrimSpace(ProxyOfLogin("claude", l.User)); !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 // Via is ctx for requests made on behalf of the provider or signed-in
@@ -248,15 +225,11 @@ func checkAccountProxies(m map[string]string) error {
 	return nil
 }
 
-// ProxyUse is a place a saved proxy is chosen: a provider (Account and
-// Model empty), an account or key of one, or one of its models.
+// ProxyUse is a place a saved proxy is chosen: a provider (Account empty),
+// or an account or key of one.
 type ProxyUse struct {
 	Provider string `json:"provider"`
 	Account  string `json:"account,omitempty"`
-	// Shown is Account as it is shown: by the name the user gave it
-	// (AccountShown), "" when that is Account itself.
-	Shown string `json:"shown,omitempty"`
-	Model string `json:"model,omitempty"`
 }
 
 // ProxyUses lists where the saved proxy id is chosen among the providers, so
@@ -281,16 +254,7 @@ func ProxyUses(id string) []ProxyUse {
 		}
 		slices.Sort(accts)
 		for _, a := range accts {
-			u := ProxyUse{Provider: name, Account: a}
-			if n := AccountShownOf(p.ID, a); n != a {
-				u.Shown = n
-			}
-			out = append(out, u)
-		}
-		models := modelProxyUses(p.ID, ref)
-		slices.Sort(models)
-		for _, m := range models {
-			out = append(out, ProxyUse{Provider: name, Model: m})
+			out = append(out, ProxyUse{Provider: name, Account: a})
 		}
 	}
 	return out
@@ -317,14 +281,6 @@ func ProxyGone(p Provider) string {
 	for _, k := range keys {
 		if n := gone(p.AccountProxies[k]); n != "" {
 			return n
-		}
-	}
-	own := settings.Shared().ModelProxies
-	for _, k := range slices.Sorted(maps.Keys(own)) {
-		if strings.HasPrefix(k, p.ID+"/") {
-			if n := gone(own[k]); n != "" {
-				return n
-			}
 		}
 	}
 	return ""

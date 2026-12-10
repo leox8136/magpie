@@ -149,18 +149,6 @@ func decodedBody(r *http.Request) (io.ReadCloser, error) {
 			return nil, err
 		}
 		rd = &pooledZstd{d}
-	case "dcz":
-		// against a body another magpie sent before (remote_dict.go),
-		// only one keptBodyRequests found for this request
-		dict := dictOf(r.Context())
-		if dict == nil {
-			return nil, fmt.Errorf("%w: magpie can't read a %q body; send it as identity, gzip or zstd", errBodyEncoding, enc)
-		}
-		d, err := dczReader(r.Body, dict)
-		if err != nil {
-			return nil, err
-		}
-		rd = d
 	case "gzip", "x-gzip":
 		g, err := gzip.NewReader(r.Body)
 		if err != nil {
@@ -302,18 +290,7 @@ func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limits reque
 	}
 	defer rd.Close()
 	// Limit decoded bytes as well.
-	var body []byte
-	if b, ok := original.(socketPostBody); ok && declared >= 0 {
-		if int64(b.Len()) > limits.body {
-			return reject(http.StatusRequestEntityTooLarge, overLimit(limits.body))
-		}
-		err = bodyRoom.grow(bodyRoomContext(r.Context()), int64(b.Len()))
-		if err == nil {
-			body = b.Next(b.Len())
-		}
-	} else {
-		body, err = readSizedRoom(io.LimitReader(rd, limits.body+1), declared, limits.body+1, func(n int64) error { return bodyRoom.grow(bodyRoomContext(r.Context()), n) })
-	}
+	body, err := readSizedRoom(io.LimitReader(rd, limits.body+1), declared, limits.body+1, func(n int64) error { return bodyRoom.grow(bodyRoomContext(r.Context()), n) })
 	if int64(len(body)) > limits.body {
 		return reject(http.StatusRequestEntityTooLarge, overLimit(limits.body))
 	}
@@ -328,11 +305,7 @@ func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limits reque
 	if err != nil {
 		return reject(status, err)
 	}
-	reader := bytes.NewReader(body)
-	if _, socket := original.(socketPostBody); socket {
-		reader = bytes.NewReader(nil)
-	}
-	r.Body = &decodedRequestBody{Reader: reader, data: body, original: original}
+	r.Body = &decodedRequestBody{Reader: bytes.NewReader(body), data: body, original: original}
 	r.ContentLength = int64(len(body))
 	return body, 0, nil
 }
@@ -342,89 +315,18 @@ func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limits reque
 // this, or twice what it sent.
 const sizedReadFirst = 1 << 20
 
-// bodyChunkSize is the piece a body without a length it can be held to is
-// read in; bodyChunksKept of them a read goes back to bodyChunks, so a
-// rare huge body doesn't keep its size pooled.
-const (
-	bodyChunkSize  = 64 << 10
-	bodyChunksKept = 64
-)
-
-var bodyChunks = sync.Pool{New: func() any { b := make([]byte, bodyChunkSize); return &b }}
-
-// readChunked reads r to its end into pooled chunks, then copies them once
-// into a slice of what came.
-func readChunked(r io.Reader) ([]byte, error) {
-	return readChunkedRoom(r, 0, nil)
-}
-
-// readChunkedRoom keeps upstream's pooled reading and admits every chunk
-// before allocation. Room counts decoded capacity, with bodyRoomSize leaving
-// headroom for the final contiguous copy and downstream transformations.
-func readChunkedRoom(r io.Reader, most int64, reserve func(int64) error) ([]byte, error) {
-	var first [32]*[]byte
-	chunks := first[:0]
-	defer func() {
-		for i, c := range chunks {
-			if i < bodyChunksKept {
-				bodyChunks.Put(c)
-			}
-		}
-	}()
-	total := 0
-	var err error
-	var probe [1]byte
-	for err == nil && (most <= 0 || int64(total) < most) {
-		// Probe before admission so a body ending on a chunk boundary does
-		// not need another chunk merely to discover EOF.
-		var n int
-		n, err = r.Read(probe[:])
-		if n == 0 {
-			continue
-		}
-		capacity := int64(len(chunks)+1) * bodyChunkSize
-		if reserve != nil {
-			if e := reserve(capacity); e != nil {
-				return nil, e
-			}
-		}
-		c := bodyChunks.Get().(*[]byte)
-		chunks = append(chunks, c)
-		(*c)[0] = probe[0]
-		total++
-		end := bodyChunkSize
-		if most > 0 {
-			end = min(end, 1+int(most-int64(total)))
-		}
-		for at := 1; at < end && err == nil; {
-			n, err = r.Read((*c)[at:end])
-			at += n
-			total += n
-		}
-	}
-	out := make([]byte, total)
-	at := 0
-	for _, c := range chunks {
-		at += copy(out[at:], *c)
-	}
-	if err == io.EOF {
-		err = nil
-	}
-	return out, err
-}
-
-// readSized reads r to its end into a slice of the body's own size: an
-// agent sends its whole conversation, ~1 MB or more, on every turn
-// (yg6888 on X: ~1 GB). A body declared at sizedReadFirst or less is read
-// into a slice the size it declared. Any other (larger, or with no length
-// it can be held to: Codex sends its turns zstd-encoded) is read into
-// pooled chunks, which go back to the pool, and copied once into a slice
-// of what came: io.ReadAll grew one slice and copied it at each step,
-// ~3 times a 2 MB body allocated, and a doubling up to a large declared
-// length 1.5 to 2.6 times. Content-Length is not trusted for the
-// allocation: a body shorter than it said is held at what it sent, and
-// one longer reads on, as io.ReadAll would. The error is io.ReadAll's:
-// nil at io.EOF.
+// readSized reads r to its end into a slice the size the client declared,
+// when it declared one (declared > 0): io.ReadAll reads into chunks and
+// copies them into a slice of their sum, two copies of every body, and an
+// agent sends its whole conversation, ~1 MB, on every turn (yg6888 on X:
+// ~1 GB). Content-Length is not trusted for the allocation: room grows by
+// doubling, from sizedReadFirst, up to what was declared, and straight to
+// it once that is within a quarter, so an honest body of 1 MB or less is
+// read into one slice of its own size, and a larger one into a final slice
+// of its own size, with at most 2.6 times the body allocated in all (a
+// doubling that fell just short of it made that 3). A body shorter than it
+// said is held in at most two and a half times what it sent. A body longer
+// than it said reads on, as io.ReadAll would. The error is io.ReadAll's: nil at io.EOF.
 func readSized(r io.Reader, declared int64) ([]byte, error) {
 	return readSizedRoom(r, declared, 0, nil)
 }
@@ -433,8 +335,8 @@ func readSized(r io.Reader, declared int64) ([]byte, error) {
 // decoded size grows in steps; it never waits while holding a partial body,
 // since several such readers could otherwise wait for each other forever.
 func readSizedRoom(r io.Reader, declared, most int64, room func(int64) error) ([]byte, error) {
-	if declared <= 0 || declared > sizedReadFirst {
-		return readChunkedRoom(r, most, room)
+	if room == nil && declared <= 0 {
+		return io.ReadAll(r)
 	}
 	initial := int64(32 << 10)
 	if declared > 0 {

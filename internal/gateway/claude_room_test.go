@@ -42,9 +42,6 @@ func freshRoom(t *testing.T, most int) {
 		memRuns.Unlock()
 		setRunsMost(t, was)
 	})
-	// a run let go as the test ends reads claudeRoom: its readings end
-	// before the room is put back
-	t.Cleanup(readingsOwned(t))
 	setRunsMost(t, most)
 }
 

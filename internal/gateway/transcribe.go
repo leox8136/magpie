@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -37,15 +36,9 @@ func (s *Server) transcribe(path, operation string) http.HandlerFunc {
 			writeError(w, provider.Chat, 400, err.Error())
 			return
 		}
-		a.op = operation
 		if a.model == "" {
-			// a form that names no model is served by Settings › Models
-			// › Speech's pick, as an image request's is by Images'
-			if a.model = AudioModel(catalog.ServesTranscription); a.model == "" {
-				writeError(w, provider.Chat, 400, audioUnset(catalog.ServesTranscription, "name the model: the form's \"model\" is a magpie model id, provider/model (openai/whisper-1, groq/whisper-large-v3)"))
-				return
-			}
-			a.unnamed = true
+			writeError(w, provider.Chat, 400, "name the model: the form's \"model\" is a magpie model id, provider/model (openai/whisper-1, groq/whisper-large-v3)")
+			return
 		}
 		s.serveRetrieval(w, r, path, operation, start, a.model, a)
 	}
@@ -59,14 +52,6 @@ type audioForm struct {
 	boundary string
 	model    string
 	prompt   string
-	// unnamed: the form named no model, so the one Settings picks
-	// (audioModel) is written into it
-	unnamed bool
-	// op is the API asked: transcriptions or translations
-	op string
-	// language and format are the form's language and response_format,
-	// for a vendor asked in its own shape (DashScope's, speech_dashscope.go)
-	language, format string
 	// masked is the prompt as it goes to a vendor, when masking changed it
 	masked *string
 }
@@ -89,7 +74,7 @@ func readAudioForm(ctype string, body []byte) (*audioForm, error) {
 			return nil, errors.New("the multipart form doesn't parse: " + err.Error())
 		}
 		switch p.FormName() {
-		case "model", "prompt", "language", "response_format":
+		case "model", "prompt":
 			if p.FileName() != "" {
 				continue
 			}
@@ -97,43 +82,14 @@ func readAudioForm(ctype string, body []byte) (*audioForm, error) {
 			if err != nil {
 				return nil, errors.New("the multipart form doesn't parse: " + err.Error())
 			}
-			switch p.FormName() {
-			case "model":
+			if p.FormName() == "model" {
 				a.model = strings.TrimSpace(string(v))
-			case "prompt":
+			} else {
 				a.prompt = string(v)
-			case "language":
-				a.language = strings.TrimSpace(string(v))
-			default:
-				a.format = strings.TrimSpace(string(v))
 			}
 		}
 	}
 	return a, nil
-}
-
-// file is the form's first file part: its bytes, name and type. It is read
-// only for a vendor that takes the audio in a shape of its own, so a form
-// passed on as sent is never copied.
-func (a *audioForm) file() (audio []byte, name, ctype string, err error) {
-	mr := multipart.NewReader(bytes.NewReader(a.raw), a.boundary)
-	for {
-		p, err := mr.NextRawPart()
-		if err == io.EOF {
-			return nil, "", "", nil
-		}
-		if err != nil {
-			return nil, "", "", errors.New("the multipart form doesn't parse: " + err.Error())
-		}
-		if p.FormName() != "file" {
-			continue
-		}
-		v, err := io.ReadAll(p)
-		if err != nil {
-			return nil, "", "", errors.New("the multipart form doesn't parse: " + err.Error())
-		}
-		return v, p.FileName(), p.Header.Get("Content-Type"), nil
-	}
 }
 
 // mask masks the prompt, the form's only text a vendor is sent; the
@@ -153,10 +109,9 @@ func (a *audioForm) mask(ctx context.Context, w http.ResponseWriter) (http.Respo
 // written again part by part, under the same boundary, with the model the
 // provider's own id and the prompt masked.
 func (a *audioForm) forModel(model string) ([]byte, string, error) {
-	if model == a.model && a.masked == nil && !a.unnamed {
+	if model == a.model && a.masked == nil {
 		return a.raw, a.ctype, nil
 	}
-	named := false
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	if err := mw.SetBoundary(a.boundary); err != nil {
@@ -177,7 +132,6 @@ func (a *audioForm) forModel(model string) ([]byte, string, error) {
 		}
 		switch {
 		case p.FormName() == "model" && p.FileName() == "":
-			named = true
 			io.WriteString(pw, model)
 		case p.FormName() == "prompt" && p.FileName() == "" && a.masked != nil:
 			io.WriteString(pw, *a.masked)
@@ -185,11 +139,6 @@ func (a *audioForm) forModel(model string) ([]byte, string, error) {
 			if _, err := io.Copy(pw, p); err != nil {
 				return nil, "", err
 			}
-		}
-	}
-	if !named {
-		if err := mw.WriteField("model", model); err != nil {
-			return nil, "", err
 		}
 	}
 	if err := mw.Close(); err != nil {

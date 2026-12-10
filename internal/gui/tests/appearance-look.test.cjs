@@ -6,7 +6,7 @@
 // - the Accent color row offers magpie's own, six presets and a colour of
 //   the reader's own; picking one saves it as accent and the page takes
 //   the server's stylesheet for it (/api/appearance/css) with no reload;
-// - a colour from magpie's own picker (not the system's) is saved, and shown as the chosen
+// - a colour from the system's picker is saved, and shown as the chosen
 //   swatch;
 // - Background image: Choose… sends the picture as base64 JSON, a thumbnail
 //   with Change and Remove shows, and Remove sends {remove: true};
@@ -94,42 +94,9 @@ async function open(browser, st, width, query = "view=settings", wait = "#accent
 }
 
 const accentNow = (page) => page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
-// a colour of the reader's own, typed in the own swatch's picker
-async function ownColor(page, hex) {
-  await page.locator("#accentPick .swatch.own").click();
-  const field = page.locator(".pop.color-pop .cp-hex input");
-  await field.fill(hex);
-  await field.press("Enter");
-  await page.locator(".pop.color-pop").waitFor({ state: "detached" });
-}
 const chosen = (page) => page.evaluate(() => [...document.querySelectorAll("#accentPick .swatch.on")].map((b) => b.dataset.accent ?? "own:" + b.style.getPropertyValue("--sw")));
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
-  test(`${engine}: the latest appearance read wins when an older reply arrives last`, async (t) => {
-    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
-    t.after(() => browser.close());
-    for (const lang of (process.env.LANGS || "en,zh,zh-TW,ja,de").split(",")) for (const width of [1000, 420]) {
-      await t.test(`${lang} ${width}px`, async () => {
-        const { page, errors } = await open(browser, { lang }, width);
-        try {
-          const waiting = [];
-          let arrived;
-          const both = new Promise((resolve) => arrived = resolve);
-          await page.route("**/api/appearance/css", (r) => { waiting.push(r); if (waiting.length === 2) arrived(); });
-          await page.evaluate(() => { window.appearanceReads = [lookPaint(), lookPaint()]; });
-          await both;
-          const latest = "#0d9488", older = "#db2777";
-          await waiting[1].fulfill({ json: { css: accentCSS(latest), key: latest + "," } });
-          await page.waitForFunction((wanted) => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === wanted, varOf(latest, "--accent"));
-          await waiting[0].fulfill({ json: { css: accentCSS(older), key: older + "," } });
-          await page.evaluate(() => Promise.all(window.appearanceReads));
-          assert.equal(await accentNow(page), varOf(latest, "--accent"), "an obsolete response must not replace the latest appearance");
-          assert.deepEqual(errors, []);
-        } finally { await page.context().close(); }
-      });
-    }
-  });
-
   test(`${engine}: an accent colour of the reader's own`, async (t) => {
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
@@ -146,8 +113,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(log.find(([k]) => k === "settings")[1].accent, "#0d9488");
     await page.waitForFunction(() => document.querySelector("#accentPick .swatch.on")?.dataset.accent === "#0d9488");
 
-    // magpie's own picker (mirror960896 on X): a hex typed in its field
-    await ownColor(page, "#7c3aed");
+    // the system's picker: its input reports the colour when it closes
+    await page.locator("#accentPick .swatch.own input").evaluate((i) => { i.value = "#7c3aed"; i.dispatchEvent(new Event("change", { bubbles: true })); });
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === "#7c3aed");
     assert.equal(log.filter(([k]) => k === "settings").at(-1)[1].accent, "#7c3aed");
     await page.waitForFunction(() => document.querySelector("#accentPick .swatch.own.on"));
@@ -195,13 +162,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const before = await settled(page, sel);
       same(before, before.fg, "magpie's own look: what is chosen is in the text's ink");
       // 「主题深色依然还是灰色」: the chosen option's thumb is tinted too,
-      // and with no accent is the raised grey the header switch's is
-      // (--seg-thumb: the card's white in light, lighter than its track in
-      // dark, where the card's grey read as the side not chosen; big_yooooo)
+      // and is its own grey, exactly as before, with no accent
       const thumbs = ["#themeSegs .segs > .thumb", "#birdSegs .segs > .thumb", "#reduceMotionSegs .segs > .thumb"];
       const grounds = () => page.evaluate((sel) => sel.map((s) => { const e = document.querySelector(s); return e ? getComputedStyle(e).backgroundColor : "missing " + s; }), thumbs);
-      const card = await page.evaluate(() => { const p = document.createElement("i"); p.style.background = "var(--seg-thumb)"; document.body.append(p); const c = getComputedStyle(p).backgroundColor; p.remove(); return c; });
-      assert.deepEqual(await grounds(), thumbs.map(() => card), "magpie's own look: the thumb is its raised grey");
+      const card = await page.evaluate(() => { const p = document.createElement("i"); p.style.background = "var(--card)"; document.body.append(p); const c = getComputedStyle(p).backgroundColor; p.remove(); return c; });
+      assert.deepEqual(await grounds(), thumbs.map(() => card), "magpie's own look: the thumb is the card's grey");
       const rgbOf = (h) => `rgb(${parseInt(h.slice(1, 3), 16)}, ${parseInt(h.slice(3, 5), 16)}, ${parseInt(h.slice(5, 7), 16)})`;
       for (const v of ["#0d9488", "#db2777"]) {
         await page.locator(`#accentPick .swatch[data-accent="${v}"]`).click();
@@ -306,7 +271,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator('#accentPick .swatch[data-accent="#52525b"]').click();
       await page.waitForFunction((w) => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === w, want("#52525b"));
       const graphite = await look();
-      await ownColor(page, "#000000");
+      await page.locator("#accentPick .swatch.own input").evaluate((i) => { i.value = "#000000"; i.dispatchEvent(new Event("change", { bubbles: true })); });
       await page.waitForFunction((w) => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === w, want("#000000"));
       const blk = await look();
       assert.deepEqual(new Set([own.accent, graphite.accent, blk.accent]).size, 3, `three inks: ${own.accent} ${graphite.accent} ${blk.accent}`);
@@ -328,7 +293,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(await chosen(page), ["own:#000000"]);
       // the darkest navy of the system's picker draws a near-black navy
       // page, not Graphite's grey (「感觉是有浅灰存在，所以导致深变浅」)
-      await ownColor(page, "#191047");
+      await page.locator("#accentPick .swatch.own input").evaluate((i) => { i.value = "#191047"; i.dispatchEvent(new Event("change", { bubbles: true })); });
       await page.waitForFunction((w) => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === w, want("#191047"));
       const navy = await look();
       if (dark) {
@@ -367,10 +332,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const sent = log.find(([k]) => k === "wallpaper")[1];
     assert.equal(sent.data, PNG.toString("base64"));
     assert.deepEqual(await row.locator("button").allTextContents(), ["Change", "Remove"]);
-    const wallpaperURL = new URL(await row.locator(".wall-thumb").evaluate((img) => img.src));
-    assert.equal(wallpaperURL.origin, new URL(page.url()).origin);
-    assert.equal(wallpaperURL.pathname, "/api/appearance/wallpaper");
-    assert.match(wallpaperURL.search, /^\?v=\d+$/);
+    assert.match(await row.locator(".wall-thumb").getAttribute("src"), /^\/api\/appearance\/wallpaper\?v=\d+$/);
     // the look changed: the page takes the server's stylesheet again
     await page.waitForFunction(() => document.getElementById("lookCSS"));
     assert.ok(log.some(([k]) => k === "css"));
@@ -390,14 +352,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const log = [];
     let release;
     const held = new Promise((r) => (release = r));
-    t.after(() => release());
     await page.route("**/*", serve({ wallpaper: 1700000000000 }, log));
     // appearance.js is held back, so the page shows the rows before their controls
     await page.route("**/appearance.js", async (r) => { await held; await r.fallback(); });
-    // not "load": appearance.js asked for while the page still loads (an
-    // import from applyPrefs or the Settings page) holds the load event
-    // until it is let go, below, after goto (#9022)
-    await page.goto("http://magpie.test/?view=settings", { waitUntil: "domcontentloaded" });
+    await page.goto("http://magpie.test/?view=settings");
     await page.locator("#colorblindRow").waitFor();
     const ids = ["accentRow", "wallpaperRow", "colorblindRow", "reduceMotionRow", "birdRow"];
     const heights = () => page.evaluate((ids) => ids.map((id) => [id, Math.round(document.getElementById(id)?.getBoundingClientRect().height)]), ids);

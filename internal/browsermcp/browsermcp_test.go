@@ -3,7 +3,6 @@ package browsermcp
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +13,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gateway"
 )
 
@@ -69,48 +67,6 @@ func TestBridgePassesLinesWithItsSession(t *testing.T) {
 		t.Fatalf("gateway gone: %q", out.String())
 	}
 }
-
-// A bridge pointed at the gateway's LAN address must use the sharing key,
-// just as an agent wired to that address does. The built-in magpie token is
-// accepted only for loopback requests.
-func TestBridgeUsesLANKeyForNonLoopbackGateway(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("MAGPIE_ADDR", "192.0.2.1:3425") // the gateway pinned to that address
-	if err := access.ConfigureLAN(true, false); err != nil {
-		t.Fatal(err)
-	}
-	want := access.LANSecret()
-	if want == "" {
-		t.Fatal("LAN key was not created")
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); got != "Bearer "+want {
-			http.Error(w, "wrong authorization: "+got, http.StatusUnauthorized)
-			return
-		}
-		b, _ := io.ReadAll(r.Body)
-		var m struct{ ID json.RawMessage }
-		json.Unmarshal(b, &m)
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
-	}))
-	defer srv.Close()
-	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		r.URL.Scheme, r.URL.Host = strings.SplitN(srv.URL, "://", 2)[0], strings.SplitN(srv.URL, "://", 2)[1]
-		return http.DefaultTransport.RoundTrip(r)
-	})}
-	var out bytes.Buffer
-	b := &bridge{base: "http://192.0.2.1:3425", path: gateway.SearchMCPPath, title: "Magpie Web Search", client: client, out: &out}
-	if err := relay(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`+"\n"), b); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), `"id":1`) || strings.Contains(out.String(), "401") {
-		t.Fatalf("bridge output: %q", out.String())
-	}
-}
-
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // `magpie mcp search` passes each line to the gateway's web search server,
 // with no browser session, and a gateway that can't be reached names
@@ -204,7 +160,7 @@ func TestVisionBridgePassesLines(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_image","arguments":{"image":"shots/a.png","prompt":"what"}}}` + "\n")
 	var out bytes.Buffer
-	if err := serveVision(in, &out, srv.URL, nil); err != nil {
+	if err := serveVision(in, &out, srv.URL); err != nil {
 		t.Fatal(err)
 	}
 	if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 2 || !strings.Contains(out.String(), `"id":2`) {
@@ -219,7 +175,7 @@ func TestVisionBridgePassesLines(t *testing.T) {
 
 	out.Reset()
 	srv.Close()
-	if err := serveVision(strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`+"\n"), &out, srv.URL, nil); err != nil {
+	if err := serveVision(strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`+"\n"), &out, srv.URL); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `"id":7`) || !strings.Contains(out.String(), "Magpie Image Recognition can't be reached") {
@@ -230,95 +186,11 @@ func TestVisionBridgePassesLines(t *testing.T) {
 	}
 }
 
-func TestVisionBridgeReadsWSLPaths(t *testing.T) {
-	wd := t.TempDir()
-	t.Chdir(wd)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var call struct {
-			ID     int
-			Params struct {
-				Arguments struct{ Image string }
-			}
-		}
-		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
-			t.Errorf("decode request: %v", err)
-			return
-		}
-		if r.URL.Path != gateway.VisionMCPPath {
-			t.Errorf("request path = %q", r.URL.Path)
-		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0", "id": call.ID, "result": call.Params.Arguments.Image,
-		})
-	}))
-	defer srv.Close()
-	t.Setenv("MAGPIE_GATEWAY", srv.URL)
-
-	const share = `\\wsl$\Magpie-7929-Test`
-	cases := []struct {
-		image, want string
-	}{
-		{"/home/me/image.png", share + `\home\me\image.png`},
-		{"file:///home/me/image%20one.png", share + `\home\me\image one.png`},
-		{"/win/c/shots/image.png", `C:\shots\image.png`},
-		{"~/image.png", share + `\home\me\image.png`},
-		{"./image.png", filepath.Join(wd, "image.png")},
-		{`C:\shots\image.png`, `C:\shots\image.png`},
-		{"https://example.com/image.png", "https://example.com/image.png"},
-		{"data:image/png;base64,aGVsbG8=", "data:image/png;base64,aGVsbG8="},
-	}
-	in, err := os.CreateTemp(wd, "stdin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer in.Close()
-	for id, tc := range cases {
-		image, _ := json.Marshal(tc.image)
-		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"analyze_image","arguments":{"image":%s}}}`+"\n", id+1, image); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	out, err := os.CreateTemp(wd, "stdout")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	stdin, stdout := os.Stdin, os.Stdout
-	os.Stdin, os.Stdout = in, out
-	defer func() { os.Stdin, os.Stdout = stdin, stdout }()
-	if err := RunVision([]string{"--wsl", "Magpie-7929-Test", "--mount", "/win", "--home", "/home/me"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	results := map[int]string{}
-	decoder := json.NewDecoder(out)
-	for decoder.More() {
-		var response struct {
-			ID     int
-			Result string
-		}
-		if err := decoder.Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		results[response.ID] = response.Result
-	}
-	for id, tc := range cases {
-		if got := results[id+1]; got != tc.want {
-			t.Errorf("image %q: gateway saw %q, want %q", tc.image, got, tc.want)
-		}
-	}
-}
-
 // Only analyze_image's relative path is made the folder's: an absolute
 // path, the home's, a URL, a drive, another tool and another method go as
 // written, byte for byte.
 func TestImageFromLeavesTheRest(t *testing.T) {
-	wd := t.TempDir()
+	wd := filepath.Join(string(filepath.Separator)+"work", "proj")
 	call := func(name, image string) string {
 		return `{"jsonrpc":"2.0","id":"x-1","method":"tools/call","params":{"name":"` + name + `","arguments":{"image":"` + image + `"}}}`
 	}
@@ -335,11 +207,11 @@ func TestImageFromLeavesTheRest(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"image":"a.png"}}`,
 		`not json`,
 	} {
-		if got := string(imageFrom([]byte(line), wd, nil)); got != line {
+		if got := string(imageFrom([]byte(line), wd)); got != line {
 			t.Errorf("%s\n became %s", line, got)
 		}
 	}
-	got := imageFrom([]byte(call("analyze_image", "a.png")), wd, nil)
+	got := imageFrom([]byte(call("analyze_image", "a.png")), wd)
 	var m struct {
 		ID     string
 		Params struct {
@@ -482,156 +354,5 @@ func TestMemoryBridgeContextAndProject(t *testing.T) {
 	}
 	if !strings.Contains(byID["2"], "Project: github.com/someone/organizer") || !strings.Contains(byID["4"], "Builds run on mote") {
 		t.Fatalf("answers: %v", byID)
-	}
-}
-
-// magpie mcp memory names the project its folder is in, as found on the
-// agent's computer: a gateway on another computer can't look in that
-// folder, and keeps project memories under it (#8880).
-func TestMemoryBridgeNamesItsProject(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/app.git\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	var got []http.Header
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		got = append(got, r.Header.Clone())
-		mu.Unlock()
-		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
-	}))
-	defer srv.Close()
-	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex","version":"1"}}}` + "\n")
-	if err := serveMemory(in, io.Discard, srv.URL, dir); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("asked %d times", len(got))
-	}
-	h := got[0]
-	if h.Get(gateway.MemoryProjectKeyHeader) != "github.com/acme/app" || h.Get(gateway.MemoryProjectNameHeader) != "app" || h.Get(gateway.MemoryProjectRootHeader) != dir {
-		t.Fatalf("project headers: %v", h)
-	}
-	if h.Get(gateway.MemoryCwdHeader) != dir || h.Get(gateway.MemoryClientHeader) != "codex" {
-		t.Fatalf("folder and client: %v", h)
-	}
-}
-
-// A bridge pointed (MAGPIE_GATEWAY) at another computer's gateway never
-// hands it this magpie's sharing key, with which whoever runs that address
-// could spend every subscription this magpie shares: it sends the loopback
-// token, which spends nothing.
-func TestBridgeKeepsTheSharingKeyFromAnotherComputer(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("MAGPIE_ADDR", "192.0.2.1:3425")
-	if err := access.ConfigureLAN(true, false); err != nil {
-		t.Fatal(err)
-	}
-	key := access.LANSecret()
-	if key == "" {
-		t.Fatal("LAN key was not created")
-	}
-	var got string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Get("Authorization")
-		b, _ := io.ReadAll(r.Body)
-		var m struct{ ID json.RawMessage }
-		json.Unmarshal(b, &m)
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}})
-	}))
-	defer srv.Close()
-	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		r.URL.Scheme, r.URL.Host = strings.SplitN(srv.URL, "://", 2)[0], strings.SplitN(srv.URL, "://", 2)[1]
-		return http.DefaultTransport.RoundTrip(r)
-	})}
-	for _, base := range []string{"http://198.51.100.7:3425", "http://friend.example:3425", "https://magpie.example.com"} {
-		got = ""
-		var out bytes.Buffer
-		b := &bridge{base: base, path: gateway.MemoryMCPPath, title: "Magpie Memory", client: client, out: &out}
-		if err := relay(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`+"\n"), b); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(got, key) || got != "Bearer "+gateway.Token {
-			t.Errorf("%s was sent %q, want the loopback token, never the sharing key", base, got)
-		}
-	}
-}
-
-func TestArtifactsBridgeReadsWSLPathsFromAWindowsFolder(t *testing.T) {
-	t.Chdir(t.TempDir())
-	type publishArgs struct {
-		FilePath string                     `json:"file_path"`
-		Files    map[string]json.RawMessage `json:"files"`
-	}
-	received := make(chan publishArgs, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var call struct {
-			Params struct {
-				Arguments json.RawMessage
-			}
-		}
-		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
-			t.Errorf("decode request: %v", err)
-			return
-		}
-		var args publishArgs
-		if err := json.Unmarshal(call.Params.Arguments, &args); err != nil {
-			t.Errorf("decode arguments: %v", err)
-			return
-		}
-		received <- args
-		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
-	}))
-	defer srv.Close()
-	t.Setenv("MAGPIE_GATEWAY", srv.URL)
-
-	in, err := os.CreateTemp(t.TempDir(), "stdin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer in.Close()
-	_, err = in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"publish_artifact","arguments":{"file_path":"file:///home/me/demo%20page.html","files":{"style.css":{"from":"/home/me/style.css"},"app.js":"/win/c/work/app.js","relative.css":"./relative.css","native.js":"C:\\work\\native.js","inline.txt":{"text":"/home/me/literal"},"retired.txt":null}}}}` + "\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	out, err := os.CreateTemp(t.TempDir(), "stdout")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	stdin, stdout := os.Stdin, os.Stdout
-	os.Stdin, os.Stdout = in, out
-	defer func() { os.Stdin, os.Stdout = stdin, stdout }()
-	if err := RunArtifacts([]string{"--wsl", "Magpie-7929-Test", "--mount", "/win"}); err != nil {
-		t.Fatal(err)
-	}
-	var args publishArgs
-	select {
-	case args = <-received:
-	default:
-		t.Fatal("gateway did not receive a publish")
-	}
-	const share = `\\wsl$\Magpie-7929-Test`
-	if want := share + `\home\me\demo page.html`; args.FilePath != want {
-		t.Errorf("page = %q, want %q", args.FilePath, want)
-	}
-	for name, want := range map[string]string{
-		"style.css":    `{"from":"\\\\wsl$\\Magpie-7929-Test\\home\\me\\style.css"}`,
-		"app.js":       `"C:\\work\\app.js"`,
-		"relative.css": `"./relative.css"`,
-		"native.js":    `"C:\\work\\native.js"`,
-		"inline.txt":   `{"text":"/home/me/literal"}`,
-		"retired.txt":  `null`,
-	} {
-		if got := string(args.Files[name]); got != want {
-			t.Errorf("%s = %s, want %s", name, got, want)
-		}
 	}
 }

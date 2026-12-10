@@ -49,11 +49,10 @@ func endpointOf(r *http.Request, from, to provider.Protocol, p provider.Provider
 		case provider.Anthropic:
 			ep += " → /v1/messages"
 		default:
-			sent := model
 			if p.IsVertex() { // its path names the model as Vertex AI was asked for it
-				sent = provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model)
+				model = provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model)
 			}
-			ep += " → " + upstreamPath(p, to, model, sent)
+			ep += " → " + upstreamPath(p, to, model)
 		}
 	}
 	return ep

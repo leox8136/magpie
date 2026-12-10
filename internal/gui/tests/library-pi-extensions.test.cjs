@@ -11,7 +11,6 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { openLibTab } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "C:\\Users\\leo";
@@ -102,7 +101,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();
         const v = page.locator("#view-library");
-        await openLibTab(page, w.tab);
+        await v.locator(".lib-tabs").getByText(w.tab, { exact: true }).click();
         const lists = v.locator(".lib-list.lib-pi");
         await lists.first().waitFor();
         assert.equal(await lists.count(), 3);

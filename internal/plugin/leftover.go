@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
@@ -86,15 +88,12 @@ func pkgDeps() (map[string]string, error) {
 // false when plugins.json is there and can't be read: every dependency
 // may be a plugin's then, and none is taken for a leftover.
 func needed(deps map[string]string, also ...string) (need map[string]bool, ok bool) {
-	// one read: a second, failing where the first didn't, gave every
-	// dependency as a leftover
-	l, err := readList()
-	if err != nil {
+	if _, err := lastgood.Read(listPath(), lastgood.JSON); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, false
 	}
 	specs := slices.Clone(also)
 	pi := false
-	for _, e := range l.Plugins {
+	for _, e := range Load().Plugins {
 		if IsPath(e.Spec) {
 			pi = pi || IsPi(Target(e.Spec))
 			continue
@@ -112,7 +111,7 @@ func needed(deps map[string]string, also ...string) (need map[string]bool, ok bo
 			continue
 		}
 		for n, v := range deps {
-			if sameSpec(v, s) {
+			if v == s {
 				need[n] = true
 			}
 		}
@@ -305,29 +304,26 @@ func (e *bunRunError) Unwrap() error { return e.err }
 // dist branch).
 func failedOf(err error) []string {
 	var names []string
-	walkBunRuns(err, func(re *bunRunError) {
-		for _, n := range bunFailed(re.out) {
-			if !slices.Contains(names, n) {
-				names = append(names, n)
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *bunRunError:
+			for _, n := range bunFailed(e.out) {
+				if !slices.Contains(names, n) {
+					names = append(names, n)
+				}
 			}
+		case interface{ Unwrap() []error }:
+			for _, w := range e.Unwrap() {
+				walk(w)
+			}
+		case interface{ Unwrap() error }:
+			walk(e.Unwrap())
 		}
-	})
-	return names
-}
-
-// walkBunRuns calls f with each bun run's failure in err's tree.
-func walkBunRuns(err error, f func(*bunRunError)) {
-	switch e := err.(type) {
-	case nil:
-	case *bunRunError:
-		f(e)
-	case interface{ Unwrap() []error }:
-		for _, w := range e.Unwrap() {
-			walkBunRuns(w, f)
-		}
-	case interface{ Unwrap() error }:
-		walkBunRuns(e.Unwrap(), f)
 	}
+	walk(err)
+	return names
 }
 
 // depsState is plugins/package.json's dependencies and bun.lock before

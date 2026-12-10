@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"testing"
@@ -88,8 +86,6 @@ func TestStateWrittenAsEncoded(t *testing.T) {
 	}
 }
 
-const stateWriteAllocEnv = "MAGPIE_TEST_STATE_WRITE_ALLOC"
-
 // Each poll of the Agents page encoded the state whole twice, to send it
 // and for keepState's sum, growing a buffer to its size each time: 68 MB
 // of what twenty polls allocated. Each agent is encoded once now, alone.
@@ -97,19 +93,6 @@ func TestStateWriteGrowsNoBufferItsSize(t *testing.T) {
 	if raceOn {
 		t.Skip("-race: sync.Pool drops what it holds, so allocations are not what a build allocates")
 	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), self, "-test.run=^$", "-test.count=1")
-	cmd.Env = append(os.Environ(), stateWriteAllocEnv+"=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("allocating the state in its own process: %v\n%s", err, out)
-	}
-}
-
-// Measure before the package's fixtures and background tasks start.
-func stateWriteAllocChild() int {
 	s := bigState()
 	w := &sinkWriter{}
 	writeStateJSON(w, s) // json's encoders, warmed
@@ -129,10 +112,8 @@ func stateWriteAllocChild() int {
 	}
 	per := int(all) / runs
 	if per > size/2 {
-		fmt.Fprintf(os.Stderr, "writing a %d-byte state allocated %d bytes, want under half its size\n", size, per)
-		return 1
+		t.Fatalf("writing a %d-byte state allocated %d bytes, want under half its size", size, per)
 	}
-	return 0
 }
 
 // Each field's option list goes once: the fields offering one list alike

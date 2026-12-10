@@ -15,17 +15,13 @@ import (
 // the group's patience doesn't keep asking it, and the one left isn't tried
 // again on the chance a moment mends it. The next member of a group is
 // asked, as its API may stream (#1418's patience is for what passes).
-// A client that asked for one body asks the member for one body too
-// (wholeAsAsked), and its whole reply is the answer.
 func TestStreamlessMemberIsAskedOnce(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		query string
-		code  int
-		says  string
 	}{
-		{"whole", ``, 200, "hello"},
-		{"stream", `"stream":true,`, 502, "did not stream"},
+		{"whole", ``},
+		{"stream", `"stream":true,`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fresh(t)
@@ -38,7 +34,7 @@ func TestStreamlessMemberIsAskedOnce(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"group/g","max_tokens":50,`+c.query+`"messages":[{"role":"user","content":"hi"}]}`))
 			s.Handler().ServeHTTP(rec, req)
-			if rec.Code != c.code || !strings.Contains(rec.Body.String(), c.says) {
+			if rec.Code != 502 || !strings.Contains(rec.Body.String(), "did not stream") {
 				t.Fatalf("%d %s", rec.Code, rec.Body.String())
 			}
 			if a.n != 1 {

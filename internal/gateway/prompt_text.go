@@ -7,11 +7,9 @@ package gateway
 // The routing history keeps a prompt's sizes and names only. The text is
 // read again from the request's body, which the trace holds for the last
 // few requests: in memory only, never written to disk or sent anywhere,
-// and masked (redacted), the same body the Recent calls keep: the
-// request as the agent sent it, before a try's own changes for its
-// provider (a model's system prompt, a translation, a plugin's fetch).
-// When magpie quits, or a request is older than the last promptBodies,
-// its text is gone.
+// and masked as the vendor got it (redacted), the same body the Recent
+// calls keep. When magpie quits, or a request is older than the last
+// promptBodies, its text is gone.
 
 import (
 	"bytes"
@@ -41,56 +39,29 @@ const (
 type keptBody struct {
 	id   int64
 	from provider.Protocol
-	// body is the whole body, as keptBodyOf gives it. The trace keeps it
-	// as segs, its pieces in order, of n bytes together: the first ones
-	// shared with a body kept before it (sharedSegs)
 	body []byte
-	segs [][]byte
-	n    int
 	// plain: body went unmasked, and is masked when its text is read
 	plain bool
-	// images are the kept pictures body names, held while it is kept
-	// (leanImages)
-	images []int64
 }
 
 // keepBody keeps a request's masked body for its prompt's text, dropping
 // the oldest past promptBodies or promptBodiesMax.
 func (t *trace) keepBody(id int64, from provider.Protocol, body []byte, plain bool) {
-	// Show request content off: none is kept (request_text.go)
-	if HidesRequestText() {
-		t.dropBodies()
-		return
-	}
 	// its pictures kept apart, so a conversation of pictures keeps its
 	// text (leanImages)
-	body, images := leanImages(body, true)
+	body = leanImages(body, true)
 	if len(body) == 0 || len(body) > promptBodyMax {
-		letGoImages(images)
 		return
 	}
-	// what is kept is looked at outside the lock: its pieces are never
-	// written, only let go of
-	t.mu.Lock()
-	kept := make([][][]byte, len(t.bodies))
-	for i, b := range t.bodies {
-		kept[i] = b.segs
-	}
-	t.mu.Unlock()
-	segs := sharedSegs(body, kept)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.bodies = append(t.bodies, keptBody{id: id, from: from, segs: segs, n: len(body), plain: plain, images: images})
-	// counted whole, as each was kept before its pieces were shared: the
-	// same bodies go, and what they take is at most this
+	t.bodies = append(t.bodies, keptBody{id: id, from: from, body: body, plain: plain})
 	total := 0
 	for _, b := range t.bodies {
-		total += b.n
+		total += len(b.body)
 	}
 	for len(t.bodies) > promptBodies || total > promptBodiesMax {
-		total -= t.bodies[0].n
-		// its pictures go with it, unless a body kept still names them
-		letGoImages(t.bodies[0].images)
+		total -= len(t.bodies[0].body)
 		t.bodies[0] = keptBody{}
 		t.bodies = t.bodies[1:]
 	}
@@ -102,113 +73,21 @@ func (t *trace) maskedBody(id int64, body []byte) {
 	defer t.mu.Unlock()
 	for i := range t.bodies {
 		if t.bodies[i].id == id && t.bodies[i].plain {
-			t.bodies[i].segs, t.bodies[i].n, t.bodies[i].plain = [][]byte{body}, len(body), false
+			t.bodies[i].body, t.bodies[i].plain = body, false
 		}
 	}
 }
 
-// keptBodyOf is a route's kept body, its pictures held for the reader
-// until done is called, should the body go meanwhile; false when it isn't
-// kept.
-func (t *trace) keptBodyOf(id int64) (kb keptBody, done func(), ok bool) {
+// keptBodyOf is a route's kept body; false when it isn't kept.
+func (t *trace) keptBodyOf(id int64) (keptBody, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, b := range t.bodies {
 		if b.id == id {
-			holdImages(b.images)
-			b.body = b.whole()
-			return b, func() { letGoImages(b.images) }, true
+			return b, true
 		}
 	}
-	return keptBody{}, func() {}, false
-}
-
-// whole is b's body in one piece: its own, kept whole, or its pieces
-// joined in a copy of its own.
-func (b keptBody) whole() []byte {
-	if len(b.segs) == 1 {
-		return b.segs[0]
-	}
-	out := make([]byte, 0, b.n)
-	for _, s := range b.segs {
-		out = append(out, s...)
-	}
-	return out
-}
-
-const (
-	// shareMin is the least a body shares with one kept before it for
-	// the two to share it; a smaller body is kept whole
-	shareMin = 32 << 10
-	// shareSegs is the most pieces a body is kept in: one that would take
-	// more is kept whole, and the bodies after it share its pieces
-	shareSegs = 32
-)
-
-// sharedSegs is how body is kept beside the bodies kept before it, each
-// given by its pieces: the part at its start that one of them has too
-// (the most of any), as that one's pieces, and the rest in a copy of its
-// own. A conversation's next request is the last one with a turn or two
-// more, so ten of a long conversation kept ten copies of its history
-// (a request of 2 MB took 20 MB): each now keeps only what it added. Kept
-// whole when none shares at least shareMin and half of it, and half of
-// the one shared with (a summarized conversation starts as the last one
-// did, and would hold all of it for its first lines), or when it would
-// take more than shareSegs pieces.
-func sharedSegs(body []byte, kept [][][]byte) [][]byte {
-	whole := [][]byte{body}
-	if len(body) < shareMin {
-		return whole
-	}
-	var best [][]byte
-	bestN := 0
-	// newest first: a conversation's last request is found before the
-	// shorter ones it grew from, which then can't share more and aren't
-	// compared, so a body is compared about once in all
-	for i := len(kept) - 1; i >= 0; i-- {
-		if segsLen(kept[i]) <= bestN {
-			continue
-		}
-		if n := segsPrefix(kept[i], body); n > bestN {
-			best, bestN = kept[i], n
-		}
-	}
-	if bestN < shareMin || bestN < len(body)/2 || bestN < segsLen(best)/2 {
-		return whole
-	}
-	var segs [][]byte
-	for n, s := bestN, 0; n > 0; s++ {
-		k := min(len(best[s]), n)
-		segs = append(segs, best[s][:k:k])
-		n -= k
-	}
-	if bestN < len(body) {
-		segs = append(segs, bytes.Clone(body[bestN:]))
-	}
-	if len(segs) > shareSegs {
-		return whole
-	}
-	return segs
-}
-
-func segsLen(segs [][]byte) (n int) {
-	for _, s := range segs {
-		n += len(s)
-	}
-	return n
-}
-
-// segsPrefix is how many bytes at b's start segs, joined, starts with.
-func segsPrefix(segs [][]byte, b []byte) int {
-	n := 0
-	for _, s := range segs {
-		m := commonPrefix(s, b[n:])
-		n += m
-		if m < len(s) {
-			break
-		}
-	}
-	return n
+	return keptBody{}, false
 }
 
 // PromptEntry is one item of a prompt's part with its text: the card's
@@ -244,12 +123,7 @@ const PromptKept = promptBodies
 // entry's text is there when withText; false when the request's body is no
 // longer kept, or its prompt can't be read.
 func (s *Server) PromptText(id int64, kind string, withText bool) (PromptText, bool) {
-	if HidesRequestText() {
-		s.forgetRequestText()
-		return PromptText{}, false
-	}
-	kb, done, ok := s.trace.keptBodyOf(id)
-	defer done()
+	kb, ok := s.trace.keptBodyOf(id)
 	if !ok || !slices.Contains(partOrder, kind) {
 		return PromptText{}, false
 	}
@@ -265,7 +139,7 @@ func (s *Server) PromptText(id int64, kind string, withText bool) (PromptText, b
 	s.trace.mu.Lock()
 	for _, r := range s.trace.routes {
 		if r.ID == id && r.Prompt != nil {
-			tokens = r.Prompt.Sent()
+			tokens = r.Prompt.Tokens
 		}
 	}
 	s.trace.mu.Unlock()
@@ -278,16 +152,14 @@ func (s *Server) PromptText(id int64, kind string, withText bool) (PromptText, b
 // archive keeps the body as the agent sent it, its secrets taken out; it
 // is masked here as the body in memory is, so the card shows no more from
 // the archive than from memory. tokens is the route's prompt as counted,
-// less what was added on its way (Prompt.Sent), to scale the sizes as the
-// card does. One masked body is kept, in memory, for the item clicked
-// next. False when the body can't be read: the
+// to scale the sizes as the card does. One masked body is kept, in memory,
+// for the item clicked next. False when the body can't be read: the
 // archive kept only its start, or masking failed.
 func ArchivedPromptText(from provider.Protocol, body []byte, id int64, kind string, withText bool, tokens int) (PromptText, bool) {
 	if !slices.Contains(partOrder, kind) {
 		return PromptText{}, false
 	}
-	body, done, ok := archivedMasked(id, body)
-	defer done()
+	body, ok := archivedMasked(id, body)
 	if !ok {
 		return PromptText{}, false
 	}
@@ -297,48 +169,37 @@ func ArchivedPromptText(from provider.Protocol, body []byte, id int64, kind stri
 }
 
 // lastArchived is the archived body last masked for the card, so opening
-// its items one by one masks it once; it holds the pictures it names
+// its items one by one masks it once
 var lastArchived struct {
 	sync.Mutex
-	id     int64
-	sum    [32]byte
-	body   []byte
-	images []int64
+	id   int64
+	sum  [32]byte
+	body []byte
 }
 
-// archivedMasked is body lean and masked, its pictures held for the
-// reader until done is called.
-func archivedMasked(id int64, body []byte) (masked []byte, done func(), ok bool) {
-	none := func() {}
+func archivedMasked(id int64, body []byte) ([]byte, bool) {
 	if len(body) == 0 {
-		return nil, none, false
+		return nil, false
 	}
 	sum := sha256.Sum256(body)
 	lastArchived.Lock()
 	if lastArchived.id == id && lastArchived.sum == sum {
-		b, images := lastArchived.body, lastArchived.images
-		holdImages(images)
+		b := lastArchived.body
 		lastArchived.Unlock()
-		return b, func() { letGoImages(images) }, true
+		return b, true
 	}
 	lastArchived.Unlock()
-	body, images := leanImages(body, true)
-	if len(body) > promptBodyMax {
-		letGoImages(images)
-		return nil, none, false
+	if body = leanImages(body, true); len(body) > promptBodyMax {
+		return nil, false
 	}
-	if masked = maskedCopy(context.Background(), body); masked == nil {
-		letGoImages(images)
-		return nil, none, false
+	masked := maskedCopy(context.Background(), body)
+	if masked == nil {
+		return nil, false
 	}
-	// held once for lastArchived (leanImages) and once for the reader
-	holdImages(images)
 	lastArchived.Lock()
-	old := lastArchived.images
-	lastArchived.id, lastArchived.sum, lastArchived.body, lastArchived.images = id, sum, masked, images
+	lastArchived.id, lastArchived.sum, lastArchived.body = id, sum, masked
 	lastArchived.Unlock()
-	letGoImages(old)
-	return masked, func() { letGoImages(images) }, true
+	return masked, true
 }
 
 // promptTextOf is the part kind of a prompt read from body, its sizes
@@ -366,7 +227,7 @@ func promptTextOf(from provider.Protocol, body []byte, id int64, kind string, wi
 			e.N = it.N
 		}
 		if withText {
-			for _, pc := range b.pieces[kind+"\x00"+itemKey(key.tag, key.name)] {
+			for _, pc := range b.pieces[kind+"\x00"+key] {
 				e.Pieces = append(e.Pieces, pc.read())
 			}
 		}

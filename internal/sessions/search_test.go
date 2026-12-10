@@ -84,14 +84,10 @@ func TestMayHoldSkipsAFileWithoutTheWords(t *testing.T) {
 		t.Fatal("a file without the words said yes")
 	}
 	// a needle the file may hold escaped reads it
-	for _, q := range []string{`a<b`, `C:\\x`, "café"} {
+	for _, q := range []string{`say "hi"`, "café"} {
 		if rawNeedle(NeedleOf(q)) != "" {
 			t.Fatalf("%q is matched as raw bytes", q)
 		}
-	}
-	// quotes only mark a phrase: its words are looked for as they are
-	if got := rawNeedle(NeedleOf(`say "hi"`)); got != "say" {
-		t.Fatalf(`raw of say "hi" = %q`, got)
 	}
 	// words a line break may part in the file are looked for by the longest
 	if got := rawNeedle(NeedleOf("the Login bug")); got != "login" {

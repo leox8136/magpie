@@ -73,7 +73,6 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 	}
 	began := time.Now()
 	defer noteRedacting(ctx)()
-	ctx, unread := masking.WithUnread(ctx)
 	o, err := gwmw.Safely(func() out {
 		if t, ok := m.(gwmw.ContextTeller); ok {
 			b, hits := t.JSONHitsContext(ctx, body)
@@ -86,7 +85,7 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 		b, n := m.JSON(body)
 		return out{b, maskHits{n: n}}
 	})
-	o.h.took, o.h.unread = time.Since(began), unread()
+	o.h.took = time.Since(began)
 	if err == nil {
 		err = blocked(o.h)
 	}
@@ -117,11 +116,7 @@ func toldBack(rw http.ResponseWriter, done func(), h *maskHits) func() {
 	h.key = key
 	return func() {
 		done()
-		missed := 0
-		if c, ok := rw.(interface{ Unresolved() int }); ok {
-			missed = c.Unresolved()
-		}
-		maskrec.Restored(*key, c.Put(), missed)
+		maskrec.Restored(*key, c.Put())
 	}
 }
 
@@ -169,7 +164,6 @@ func maskTextHits(ctx context.Context, s string) (gwmw.Masker, string, maskHits,
 	}
 	began := time.Now()
 	defer noteRedacting(ctx)()
-	ctx, unread := masking.WithUnread(ctx)
 	o, err := gwmw.Safely(func() out {
 		if t, ok := m.(gwmw.ContextTeller); ok {
 			got, hits := t.TextHitsContext(ctx, s)
@@ -182,7 +176,7 @@ func maskTextHits(ctx context.Context, s string) (gwmw.Masker, string, maskHits,
 		got, n := m.Text(s)
 		return out{got, maskHits{n: n}}
 	})
-	o.h.took, o.h.unread = time.Since(began), unread()
+	o.h.took = time.Since(began)
 	if err == nil {
 		err = blocked(o.h)
 	}
@@ -396,7 +390,6 @@ func maskedQuery(ctx context.Context, query string, p *provider.Provider) (strin
 			id = p.ID
 		}
 		noteMasked(nil, "search", h, masked, 0, id, "")
-		noteRulesAlone(nil, h)
 	}
 	return masked, err
 }
@@ -469,27 +462,16 @@ func unredactedRoute(p provider.Provider, model string, isGroup bool, ms []provi
 // it.
 func afterMembers(p provider.Provider, model string) []provider.Member {
 	ms := provider.FallbackModels(p)
-	eachGroupAfter(p, model, func(gms []provider.Member) { ms = append(ms, gms...) })
-	return ms
-}
-
-// eachGroupAfter calls each with the members of every group afterMembers
-// adds after p's fallbacks: each group found once, and p's fallbacks read
-// once for all of them.
-func eachGroupAfter(p provider.Provider, model string, each func([]provider.Member)) {
 	if model == "" {
-		return
+		return ms
 	}
-	var fallbacks []string
-	read := false
-	provider.EachGroupAfter(p.ID+"/"+model, func(gid string, gms []provider.Member) {
-		if !read {
-			fallbacks, read = provider.Fallbacks(p), true
+	for _, gid := range provider.GroupsAfter(p.ID + "/" + model) {
+		if !slices.Contains(p.Fallback, gid) {
+			_, gms, _ := provider.FallbackGroup(gid)
+			ms = append(ms, gms...)
 		}
-		if !slices.Contains(fallbacks, gid) {
-			each(gms)
-		}
-	})
+	}
+	return ms
 }
 
 // unmaskedMembers says every model in ms, the ones a picture, a video, a
@@ -508,42 +490,16 @@ func unmaskedMembers(ms []provider.Member) bool {
 // so a prefix a vendor cached isn't rewritten by what was found in it
 // since; another route masks it afresh.
 func maskedFor(ctx context.Context, p provider.Provider, model string, isGroup bool, ms []provider.Member) context.Context {
-	return masking.WithRoute(ctx, maskedRoute(p, model, isGroup, ms))
-}
-
-// maskedRoute is the route maskedFor names: the ids of the providers the
-// request may go to, sorted, each once.
-func maskedRoute(p provider.Provider, model string, isGroup bool, ms []provider.Member) string {
 	var ids []string
-	add := func(ms []provider.Member) {
-		for _, m := range ms {
-			ids = append(ids, m.Provider.ID)
-		}
-	}
 	if !isGroup {
-		// the providers afterMembers' members are on, without joining
-		// those members into one list first: a Member is large, and the
-		// list was copied as it grew, ~75 KB of every request
 		ids = append(ids, p.ID)
-		add(provider.FallbackModels(p))
-		if model != "" {
-			// eachGroupAfter's groups, their providers kept across
-			// requests rather than each member found again
-			var fallbacks []string
-			for i, g := range provider.GroupsAfterProviders(p.ID + "/" + model) {
-				if i == 0 {
-					fallbacks = provider.Fallbacks(p)
-				}
-				if !slices.Contains(fallbacks, g.ID) {
-					ids = append(ids, g.Providers...)
-				}
-			}
-		}
-	} else {
-		add(ms)
+		ms = afterMembers(p, model)
+	}
+	for _, m := range ms {
+		ids = append(ids, m.Provider.ID)
 	}
 	slices.Sort(ids)
-	return strings.Join(slices.Compact(ids), "\x00")
+	return masking.WithRoute(ctx, strings.Join(slices.Compact(ids), "\x00"))
 }
 
 // agentTurnKey marks a request an agent sent (serveAgent, count_tokens,
@@ -575,7 +531,7 @@ func MaskRoute(id string) bool {
 		return false
 	}
 	p, model, ok := provider.Resolve(id)
-	if !ok || p.OnlyDecides(model) {
+	if !ok || p.DecidesModel(model) {
 		return false
 	}
 	_, ms, isGroup := provider.FindGroup(id)

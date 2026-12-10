@@ -28,9 +28,10 @@ import (
 	"sync"
 	"time"
 
+	toml "github.com/pelletier/go-toml/v2"
+
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
-	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
@@ -402,8 +403,8 @@ var devinFamiliesCache struct {
 	// after devinFamiliesRetry, not on every call
 	failed time.Time
 	err    error
-	// asking is the ask in flight; nil with none
-	asking *inFlight
+	// asking is closed when the ask in flight ends; nil with none
+	asking chan struct{}
 }
 
 const (
@@ -450,10 +451,8 @@ func DevinFamilies(ctx context.Context) ([]DevinFamily, error) {
 	if ctx.Value(devinNoWaitKey{}) != nil {
 		return nil, errDevinAsking
 	}
-	ended, stop := done.ended()
-	defer stop()
 	select {
-	case <-ended:
+	case <-done:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -469,13 +468,13 @@ func DevinFamilies(ctx context.Context) ([]DevinFamily, error) {
 }
 
 // devinAskLocked starts reading the CLI's list, unless a read is under
-// way, and gives that read. devinFamiliesCache is held.
-func devinAskLocked() *inFlight {
+// way; the channel closes when it ends. devinFamiliesCache is held.
+func devinAskLocked() chan struct{} {
 	c := &devinFamiliesCache
 	if c.asking != nil {
 		return c.asking
 	}
-	done := newInFlight()
+	done := make(chan struct{})
 	c.asking = done
 	go func() {
 		families, err := askDevinFamilies(context.Background())
@@ -486,7 +485,7 @@ func devinAskLocked() *inFlight {
 			c.families, c.at, c.failed, c.err = families, time.Now(), time.Time{}, nil
 		}
 		c.asking = nil
-		done.end()
+		close(done)
 		c.Unlock()
 	}()
 	return done
@@ -656,7 +655,7 @@ func DevinAuthAt(home string) (key, server string, err error) {
 		Key    string `toml:"windsurf_api_key"`
 		Server string `toml:"api_server_url"`
 	}
-	if err := edit.UnmarshalTOML(b, &c); err != nil {
+	if err := toml.Unmarshal(b, &c); err != nil {
 		return "", "", fmt.Errorf("%s: %w", path, err)
 	}
 	if c.Key == "" {

@@ -240,8 +240,7 @@ func syncClaudeProxyEnvNow() {
 	}
 	user := ""
 	for _, l := range Logins("claude") {
-		if l.Active && user == "" || l.Uses {
-			// the setup-token it uses over its sign-in, if any
+		if l.Active {
 			user = l.User
 		}
 	}

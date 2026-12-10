@@ -20,7 +20,6 @@ import (
 	"html"
 	"io"
 	"io/fs"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +38,6 @@ import (
 	"github.com/yetone/magpie/internal/rosetta"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/source"
-	"github.com/yetone/magpie/internal/winarm"
 )
 
 // Site is magpie's home; its /api/latest is the update feed.
@@ -136,20 +134,19 @@ func Latest(ctx context.Context) (*Release, error) { return LatestIn(ctx, "") }
 // InLang): the app's language, which What's new follows. On Settings'
 // Stable channel it is Stable's release (see Stable).
 func LatestIn(ctx context.Context, lang string) (*Release, error) {
-	return latestAt(ctx, withChannel(withLang(Feed(), lang)), lang, Channel())
+	return latestAt(ctx, withChannel(withLang(Feed(), lang)), lang)
 }
 
 // LatestEvery is LatestIn on every version, whatever Settings' channel:
 // what Stable's "up to date" leaves out, the newest release out.
 func LatestEvery(ctx context.Context, lang string) (*Release, error) {
-	return latestAt(ctx, withLang(Feed(), lang), lang, "")
+	return latestAt(ctx, withLang(Feed(), lang), lang)
 }
 
 // LatestStable is the Stable channel's release, whatever Settings'
 // channel: what a fresh install compares itself with, to stay on Stable
-// when it is Stable's version (the site's Stable download). The site picks
-// it; GitHub keeps a copy of the pick (fallback.go), which GitHub only
-// reads and a failed feed goes on to.
+// when it is Stable's version (the site's Stable download). Only the site
+// knows it, so a failed feed is never answered from GitHub.
 func LatestStable(ctx context.Context) (*Release, error) {
 	u, err := url.Parse(Feed())
 	if err != nil {
@@ -158,14 +155,12 @@ func LatestStable(ctx context.Context) (*Release, error) {
 	q := u.Query()
 	q.Set("channel", settings.UpdateStable)
 	u.RawQuery = q.Encode()
-	return latestAt(ctx, u.String(), "", settings.UpdateStable)
+	return latestFrom(ctx, u.String(), "")
 }
 
-// latestAt is channel's release ("" every version) from feed, which asks
-// for it, or from GitHub as Settings' update source says (fallback.go).
-func latestAt(ctx context.Context, feed, lang, channel string) (*Release, error) {
+func latestAt(ctx context.Context, feed, lang string) (*Release, error) {
 	if githubOnly() {
-		return githubLatest(ctx, lang, channel)
+		return githubLatest(ctx, lang)
 	}
 	if !fallsBack(ctx) {
 		return latestFrom(ctx, feed, lang)
@@ -182,7 +177,7 @@ func latestAt(ctx context.Context, feed, lang, channel string) (*Release, error)
 	if ctx.Err() != nil {
 		return nil, err
 	}
-	rel, gerr := githubLatest(ctx, lang, channel)
+	rel, gerr := githubLatest(ctx, lang)
 	if gerr != nil {
 		return nil, fmt.Errorf("%w (and GitHub: %v)", err, gerr)
 	}
@@ -309,13 +304,11 @@ func parse(v string) *semver {
 // one.
 var GUI bool
 
-// goos and goarch are the system this magpie was built for, translated
-// says it runs under Rosetta, and emulated under Windows on Arm's x64
-// emulation; tests set them.
+// goos and goarch are the system this magpie was built for, and
+// translated says it runs under Rosetta; tests set them.
 var (
 	goos, goarch = runtime.GOOS, runtime.GOARCH
 	translated   = rosetta.Translated
-	emulated     = winarm.Emulated
 )
 
 // arch is the architecture an update installs: this build's, but Apple
@@ -325,14 +318,8 @@ var (
 // fetched the Intel build again. Installing Apple silicon's is the same
 // swap: the zip's magpie.app is renamed over the bundle, signed by the
 // same team (sameSigner), and the bare binary is renamed over itself.
-//
-// The same on Windows: an x64 magpie on an Arm64 computer, emulated,
-// updates to the arm64 exe (@EV_John_Liu on X, "magpie是转译的"). The swap
-// is the x64 one: canStart starts the download, which runs natively there,
-// the running exe is moved aside and the arm64 one renamed in under its
-// name, and magpie.com is written again from the new app's own launcher.
 func arch() string {
-	if goarch == "amd64" && (goos == "darwin" && translated() || goos == "windows" && emulated()) {
+	if goos == "darwin" && goarch == "amd64" && translated() {
 		return "arm64"
 	}
 	return goarch
@@ -376,24 +363,13 @@ func Homebrew(exe string) bool {
 	return strings.Contains(filepath.ToSlash(exe), "/Cellar/magpie/")
 }
 
-// Executable is the running binary, symlinks resolved. When they can't be
-// (Go's EvalSymlinks fails on the current junction Scoop runs an app from,
-// "The system cannot find the path specified"), it is the path the binary
-// was started from, which still names it.
+// Executable is the running binary, symlinks resolved.
 func Executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	return resolved(exe), nil
-}
-
-// resolved is path with its symlinks resolved, or path when that fails.
-func resolved(path string) string {
-	if p, err := filepath.EvalSymlinks(path); err == nil {
-		return p
-	}
-	return path
+	return filepath.EvalSymlinks(exe)
 }
 
 // Writable reports whether magpie may replace what lives in dir.
@@ -474,11 +450,14 @@ func team(ctx context.Context, app string) string {
 	return ""
 }
 
-// stagedName is what the new app is unpacked as in stageDir. Neither it
-// nor where Install moves the installed one (retiredPath) ends in .app, so
-// LaunchServices never registers either as a second magpie (#3965); the
-// renames don't need the name, and stay on one volume.
-const stagedName = "payload"
+// stagedName is what the new app is unpacked as in stageDir, and asideName
+// what the installed one is moved to while they are swapped. Neither ends
+// in .app, so LaunchServices never registers either as a second magpie
+// (#3965); the renames don't need the name, and stay on one volume.
+const (
+	stagedName = "payload"
+	asideName  = "old"
+)
 
 // stageDir is where an update is unpacked: beside what it replaces, so
 // installing it is a rename on one volume, or, where magpie may not write,
@@ -493,51 +472,17 @@ func stageDir(dir string) string {
 }
 
 // Install swaps the staged app in for bundle. The running copy keeps going
-// until it quits; the next launch is the new one. The copy it runs from is
-// moved aside, never deleted (retiredPath): on macOS 13 a process whose
-// program is gone can't start another, so the open of the new version and
-// the shell that relaunches it were ended before their first line, and
-// magpie quit and never came back (#2362, #4983). Where the folder is not
+// until it quits; the next launch is the new one. Where the folder is not
 // magpie's to change the error is a permission one (NeedsAdmin), and
 // InstallAsAdmin can do it instead.
-//
-// The two trade places in one step (swapFiles), so there is no moment
-// without an app at bundle: one moved aside and the new one moved in after
-// left none, for the login item to open, when magpie was ended between the
-// two, as a shutdown that won't wait does. Where the volume can't swap,
-// it is the two renames.
 func Install(staged, bundle string) error {
-	// the copies nothing runs from go first, so this one takes the
-	// lowest free place (retiredPath)
-	RemoveRetired(bundle)
-	old := retiredPath(bundle)
-	if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
+	old := filepath.Join(filepath.Dir(staged), asideName)
+	os.RemoveAll(old)
+	if err := os.Rename(bundle, old); err != nil {
 		return err
 	}
-	err := swapStep(staged, bundle)
-	if err == nil {
-		// the running copy is at staged now, and goes where it is kept
-		// while it runs; left there, the next Stage clears it, after
-		// this one has quit
-		if err := renameFile(staged, old); err != nil {
-			log.Println("update: the app replaced stays in", filepath.Dir(staged)+":", err)
-			os.Remove(filepath.Dir(old))
-			return nil
-		}
-		os.RemoveAll(filepath.Dir(staged)) // .magpie-update
-		return nil
-	}
-	if !errors.Is(err, errNoSwap) {
-		os.Remove(filepath.Dir(old)) // only when empty
-		return err
-	}
-	if err := renameFile(bundle, old); err != nil {
-		os.Remove(filepath.Dir(old)) // only when empty
-		return err
-	}
-	if err := renameFile(staged, bundle); err != nil {
-		renameFile(old, bundle) // put it back
-		os.Remove(filepath.Dir(old))
+	if err := os.Rename(staged, bundle); err != nil {
+		os.Rename(old, bundle) // put it back
 		return err
 	}
 	os.RemoveAll(filepath.Dir(staged)) // .magpie-update
@@ -545,21 +490,10 @@ func Install(staged, bundle string) error {
 }
 
 // InstallAsAdmin is Install with the administrator's password, asked for
-// by the system. The running copy is moved aside on its own volume, as
-// Install does: a move to the cache, on another volume, is a copy and a
-// delete. The old copies nothing runs from any more go in the same
-// script, since magpie can't remove what the administrator moved.
+// by the system.
 func InstallAsAdmin(staged, bundle string) error {
-	old := retiredPath(bundle)
-	script := swapScript(staged, bundle, old)
-	if stale := unusedRetired(bundle); len(stale) > 0 {
-		script = "{ " + script + "; } || exit 1; rm -rf"
-		for _, p := range stale {
-			script += " " + shellQuote(p)
-		}
-		script += " 2>/dev/null; exit 0"
-	}
-	err := asAdmin(script)
+	old := filepath.Join(filepath.Dir(staged), asideName)
+	err := asAdmin(swapScript(staged, bundle, old))
 	if err == nil {
 		os.RemoveAll(filepath.Dir(staged))
 	}
@@ -680,47 +614,11 @@ func retried(command string, waits []string) string {
 // 13 at least, the job LaunchServices runs an app in when it is opened from
 // the Dock or Finder, which magpie can't set that key on (#2362).
 func runAfterExit(pid int, command string) error {
-	return startShell(fmt.Sprintf(`while kill -0 %d 2>/dev/null; do sleep 0.2; done; %s`, pid, command))
-}
-
-// shellPath is the shell startShell runs; tests stand in for it.
-var shellPath = "/bin/sh"
-
-// shellReady is how long startShell waits for its shell to say it runs.
-var shellReady = 10 * time.Second
-
-// startShell starts the shell running script in a session of its own, and
-// returns once the shell has run its first command. A started process is
-// not one that runs: on macOS 13 a magpie whose app was deleted had every
-// process it started ended before its first instruction, and Start, which
-// sees only that exec didn't fail, said nil. The handover waited 60s for a
-// new version no one had opened, the relaunch shell never wrote a line to
-// relaunch.log, and magpie quit with nothing to bring it back (#4983).
-// Now that is an error, and the caller runs on and says so.
-func startShell(script string) error {
-	r, w, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	cmd := proc.Command(shellPath, "-c", "printf . >&3; exec 3>&-; "+script)
+	script := fmt.Sprintf(`while kill -0 %d 2>/dev/null; do sleep 0.2; done; %s`, pid, command)
+	cmd := proc.Command("/bin/sh", "-c", script)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	cmd.ExtraFiles = []*os.File{w} // its fd 3, to say it runs on
 	detach(cmd)
-	err = proc.StartReaped(cmd)
-	w.Close() // the shell's is the only end left: its end is EOF here
-	if err != nil {
-		return err
-	}
-	r.SetReadDeadline(time.Now().Add(shellReady))
-	var b [1]byte
-	if n, err := r.Read(b[:]); n == 1 {
-		return nil
-	} else if err == nil || err == io.EOF {
-		err = errors.New("it was ended before it ran")
-	}
-	cmd.Process.Kill()
-	return fmt.Errorf("the shell that opens the new version didn't run: %w", err)
+	return proc.StartReaped(cmd)
 }
 
 // relaunchOpen is the open command Relaunch runs for bundle. -n asks
@@ -750,11 +648,8 @@ func openCommand(bundle string, window, quiet bool) string {
 	if quiet || !window {
 		g = "-g "
 	}
-	// gui, not a plain open: one with Show window when magpie opens Off
-	// shows the tray icon alone (gui.PlainOpen), and a restart with the
-	// window up brings it back
 	if window {
-		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
+		return fmt.Sprintf("open -n %s%q", g, bundle)
 	}
 	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
 }
@@ -942,7 +837,6 @@ func InstallBinary(staged, exe string) error {
 // download removed.
 func InstallBinaryAside(staged, exe string) (string, error) {
 	var old string
-	var linked bool
 	if runtime.GOOS == "windows" {
 		// tried once per download: a restart clicked again after a failed
 		// one doesn't start it again, which would have an antivirus that
@@ -959,44 +853,24 @@ func InstallBinaryAside(staged, exe string) (string, error) {
 			}
 			trialled.note(staged)
 		}
-		// A running .exe cannot be overwritten, but it can be given a
-		// second name and then replaced (keepAside). What the last update
-		// kept aside may still be running too (a `magpie serve` started
-		// before it), and can't be removed or replaced then: this one goes
-		// beside it, under a name of its own. The download is kept, for
-		// another try.
+		// A running .exe cannot be overwritten, but it can be moved aside.
+		// What the last update moved aside may still be running too (a
+		// `magpie serve` started before it), and can't be removed or
+		// replaced then: this one goes beside it, under a name of its own.
+		// The download is kept, for another try.
 		RemoveOld(exe)
 		var err error
-		if old, linked, err = keepAside(exe); err != nil {
-			return "", err
-		}
-	}
-	err := moveIn(staged, exe)
-	if err != nil && linked && !heldOpen(err) {
-		// the download isn't held, so it is exe that Windows won't have
-		// replaced: another program has it open, or this Windows won't
-		// replace a running program even under a second name. It goes
-		// aside and the new version in after, as before keepAside, which
-		// waits out a hold on exe.
-		log.Printf("update: %s couldn't be replaced in place (%v); moving it aside", filepath.Base(exe), err)
-		removeFile(old)
-		linked = false
 		if old, err = moveAside(exe); err != nil {
 			return "", err
 		}
-		err = moveIn(staged, exe)
 	}
-	if err != nil {
+	if err := moveIn(staged, exe); err != nil {
 		if heldOpen(err) {
 			// the reason and what to do, shown as is in the version row
 			// and the Update pill's tooltip, without the paths
 			err = &saidError{fmt.Sprintf("couldn't put the new version in place of %s: another program still has the download open (often an antivirus checking it): let magpie through it and restart to update again, or download the new version and put it in place of this one", filepath.Base(exe)), err}
 		}
-		if linked {
-			// exe never left its place: only its second name goes (or,
-			// held, is cleared by the next start's RemoveOld)
-			removeFile(old)
-		} else if old != "" {
+		if old != "" {
 			if restoreErr := moveIn(old, exe); restoreErr != nil {
 				return "", errors.Join(err, fmt.Errorf("couldn't restore %s from %s: %w", filepath.Base(exe), old, restoreErr))
 			}
@@ -1020,19 +894,8 @@ type saidError struct {
 func (e *saidError) Error() string { return e.said }
 func (e *saidError) Unwrap() error { return e.err }
 
-// The steps of a swap, one call each, for tests to fail them or stop
-// between them as a power cut or a forced shutdown does: renameFile is
-// os.Rename, linkFile os.Link, replaceStep replaceFile (one rename over
-// what is there, on disk when it returns) and swapStep swapFiles.
-var (
-	renameFile  = os.Rename
-	linkFile    = os.Link
-	replaceStep = replaceFile
-	swapStep    = swapFiles
-)
-
-// errNoSwap is a volume that can't trade two names in one step.
-var errNoSwap = errors.New("this volume can't swap two files in one step")
+// renameFile is os.Rename; tests make it fail.
+var renameFile = os.Rename
 
 // asideWaits are the pauses between tries at moving the running exe aside:
 // an antivirus scanning it or a sync client (OneDrive) reading it holds it
@@ -1133,7 +996,7 @@ const (
 func moveIn(from, exe string) error {
 	start := time.Now()
 	for i := 0; ; i++ {
-		err := replaceStep(from, exe)
+		err := os.Rename(from, exe)
 		if err == nil || !waitHeld(i, err, start, heldOpen(err)) {
 			return err
 		}
@@ -1144,44 +1007,6 @@ func moveIn(from, exe string) error {
 // open.
 func heldOpen(err error) bool {
 	return errors.Is(err, errSharingViolation) || errors.Is(err, errLockViolation)
-}
-
-// keepAside keeps the running exe under a name of its own (oldName) for
-// RelaunchBinary to put back should the new version not start, and for
-// RemoveOld to clear once it has exited, with linked true when exe is
-// still in its place.
-//
-// It is a second name of the same file, a hard link, which Windows makes
-// for a running program, and moveIn then puts the new version over exe in
-// one rename that Windows allows once the running program has another
-// name. exe is never missing. It was moved aside (moveAside) and the new
-// one moved in after, and a magpie ended between the two, which Windows
-// does to what still runs at a shutdown, left no magpie.exe for the next
-// login to start: only magpie.exe.old and the download (xiaoyuZorro on X,
-// a work computer shut down every evening). moveIn waits up to heldFor
-// for an antivirus that holds the download, which it does right after
-// the trial start (#2272), so that gap was seconds long.
-//
-// A volume with no hard links (FAT, exFAT, some shares) moves it aside
-// as before.
-func keepAside(exe string) (string, bool, error) {
-	var err error
-	start := time.Now()
-	for i := 0; ; i++ {
-		old := oldName(exe)
-		if err = linkFile(exe, old); err == nil {
-			return old, true, nil
-		}
-		if !waitHeld(i, err, start, heldOpen(err)) {
-			break
-		}
-	}
-	if heldOpen(err) || errors.Is(err, fs.ErrNotExist) {
-		return "", false, asideError(exe, err)
-	}
-	log.Printf("update: no second name for %s (%v); moving it aside", filepath.Base(exe), err)
-	old, err := moveAside(exe)
-	return old, false, err
 }
 
 // moveAside moves the running exe out of the way of the new version, under
@@ -1204,11 +1029,6 @@ func moveAside(exe string) (string, error) {
 			break
 		}
 	}
-	return "", asideError(exe, err)
-}
-
-// asideError is why exe couldn't be kept aside, and what to do.
-func asideError(exe string, err error) error {
 	why := err.Error()
 	var le *os.LinkError
 	if errors.As(err, &le) {
@@ -1223,7 +1043,7 @@ func asideError(exe string, err error) error {
 	default:
 		hint = "download the new version and put it in place of this one"
 	}
-	return fmt.Errorf("couldn't move %s aside to put the new version in: %s; %s", filepath.Base(exe), strings.TrimRight(why, ". 。"), hint)
+	return "", fmt.Errorf("couldn't move %s aside to put the new version in: %s; %s", filepath.Base(exe), strings.TrimRight(why, ". 。"), hint)
 }
 
 // oldName is where a running exe is moved aside to: exe.old, or when
@@ -1239,11 +1059,9 @@ func oldName(exe string) string {
 }
 
 // RemoveOld removes what earlier updates moved aside of exe, those no
-// longer running, and a new version that didn't start (putBack's
-// exe.blocked).
+// longer running.
 func RemoveOld(exe string) {
 	os.Remove(exe + ".old")
-	os.Remove(exe + ".blocked")
 	olds, _ := filepath.Glob(exe + ".old-*")
 	for _, o := range olds {
 		os.Remove(o)
@@ -1299,22 +1117,12 @@ func fileHash(path string) string {
 }
 
 // InstallBinaryAsAdmin is InstallBinary with the administrator's password.
-// The download, in magpie's cache, is copied in beside exe first and then
-// renamed over it: a mv from another volume is a copy onto exe, which a
-// magpie ended part way left half there.
 func InstallBinaryAsAdmin(staged, exe string) error {
-	err := asAdmin(adminSwapScript(staged, exe))
-	if !errors.Is(err, ErrCanceled) {
+	err := asAdmin("mv -f " + shellQuote(staged) + " " + shellQuote(exe))
+	if err != nil && !errors.Is(err, ErrCanceled) {
 		os.Remove(staged)
 	}
 	return err
-}
-
-// adminSwapScript is InstallBinaryAsAdmin's shell script.
-func adminSwapScript(staged, exe string) string {
-	s, e := shellQuote(staged), shellQuote(exe)
-	t := shellQuote(filepath.Join(filepath.Dir(exe), "."+filepath.Base(exe)+".magpie-update"))
-	return "cp -f " + s + " " + t + " && chmod 755 " + t + " && sync && mv -f " + t + " " + e + " || { rm -f " + t + "; exit 1; }"
 }
 
 // RelaunchBinary starts exe again: with its window on view when window is
@@ -1708,12 +1516,6 @@ func fetch(ctx context.Context, a Asset, path string) error {
 		report(have, max(total, 0))
 	}
 	_, err = io.Copy(f, body)
-	if err == nil {
-		// on disk before it is checked and put in: a power cut just after
-		// the swap would otherwise find the name of a program whose bytes
-		// were never written
-		err = f.Sync()
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -1779,7 +1581,10 @@ func Alive(pid int) bool { return alive(pid) }
 // window, its window; else its menu bar icon only, as Relaunch, in the
 // background as Relaunch's when quiet or with no window.
 func OpenBeside(bundle string, window, quiet bool) error {
-	return startShell(retried(openBeside(bundle, window, quiet), openWaits))
+	cmd := proc.Command("/bin/sh", "-c", retried(openBeside(bundle, window, quiet), openWaits))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	detach(cmd)
+	return proc.StartReaped(cmd)
 }
 
 // openBeside is the open command OpenBeside runs for bundle.

@@ -36,11 +36,10 @@ const liteHeader = "X-OpenAI-Internal-Codex-Responses-Lite"
 
 // fromLite is a Responses request Codex sent as Responses Lite in the shape
 // it sends a model that isn't Lite: its additional_tools in its tools
-// (liftTools), including the tools its earlier searches found, no reasoning
-// context, and no Lite marker in client_metadata. A request that isn't Lite
-// is returned as it was.
+// (liftAdditionalTools), no reasoning context, and no Lite marker in
+// client_metadata. A request that isn't Lite is returned as it was.
 func fromLite(body []byte) []byte {
-	return withoutLiteMetadata(withoutReasoningContext(liftTools(body, true)))
+	return withoutLiteMetadata(withoutReasoningContext(liftAdditionalTools(body)))
 }
 
 // withoutLiteMetadata is body without the Lite marker a Codex websocket
@@ -139,14 +138,6 @@ const liteNamespace = "functions"
 // 4 MB conversation, held at once by each request in flight, so a few
 // subagents at once took the app toward 2 GB (XiaoYin_OK on X).
 func liftAdditionalTools(body []byte) []byte {
-	return liftTools(body, false)
-}
-
-// liftTools also offers the tools a Lite request's searches found when
-// withFound is set: its current additional_tools need not offer tool_search
-// (#6639). A translated request already tracks those tools and where they
-// loaded in readResponsesFor, so only fromLite asks for them here.
-func liftTools(body []byte, withFound bool) []byte {
 	if !bodyHas(body, `"additional_tools"`) {
 		return body
 	}
@@ -161,36 +152,6 @@ func liftTools(body []byte, withFound bool) []byte {
 		}
 	}
 	have := toolsByName(tools)
-	add := func(tm map[string]any, found bool) {
-		if tm["type"] == "namespace" && tm["name"] == liteNamespace {
-			nested, _ := tm["tools"].([]any)
-			for _, n := range nested {
-				if nm, _ := n.(map[string]any); nm != nil {
-					if old := have[toolKey(nm)]; found && old != nil {
-						delete(old, "defer_loading")
-					}
-					tools = addTool(tools, have, nm)
-				}
-			}
-			return
-		}
-		if old := have[toolKey(tm)]; found && old != nil {
-			// Keep the current definition, but load what the search found
-			// there too. A namespace's other tools stay deferred.
-			delete(old, "defer_loading")
-			if old["type"] == "namespace" && tm["type"] == "namespace" {
-				more, _ := tm["tools"].([]any)
-				names := toolsByName(more)
-				nested, _ := old["tools"].([]any)
-				for _, n := range nested {
-					if nm, _ := n.(map[string]any); nm != nil && names[toolKey(nm)] != nil {
-						delete(nm, "defer_loading")
-					}
-				}
-			}
-		}
-		tools = addTool(tools, have, tm)
-	}
 	var kept [][]byte
 	lifted, bad := false, false
 	eachElement(in, func(it []byte) bool {
@@ -215,30 +176,21 @@ func liftTools(body []byte, withFound bool) []byte {
 			if tm == nil {
 				continue
 			}
-			add(tm, false)
+			if tm["type"] == "namespace" && tm["name"] == liteNamespace {
+				nested, _ := tm["tools"].([]any)
+				for _, n := range nested {
+					if nm, _ := n.(map[string]any); nm != nil {
+						tools = addTool(tools, have, nm)
+					}
+				}
+				continue
+			}
+			tools = addTool(tools, have, tm)
 		}
 		return true
 	})
 	if !lifted || bad {
 		return body
-	}
-	// No current tools means no tools should be offered, as on a
-	// compaction. Otherwise a found tool remains callable even when Codex
-	// no longer offers the search itself. Decode its definitions only; the
-	// search result and every other input item keep their original bytes.
-	if withFound && len(tools) > 0 {
-		for _, it := range kept {
-			if ty, _ := stringBytes(memberOrNil(it, "type")); string(ty) != "tool_search_output" {
-				continue
-			}
-			more, _ := decodeAny(memberOrNil(it, "tools")).([]any)
-			for _, t := range more {
-				if tm, _ := t.(map[string]any); tm != nil {
-					undefer(tm)
-					add(tm, true)
-				}
-			}
-		}
 	}
 	var toolsJSON []byte
 	if len(tools) > 0 {

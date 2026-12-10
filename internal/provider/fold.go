@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"maps"
 	"os"
 	"reflect"
 	"slices"
@@ -153,9 +152,6 @@ func foldRefs(f file, s *settings.Settings) map[string][]string {
 		for _, m := range g.Ultra {
 			note(at+"ultra", m)
 		}
-		for _, m := range g.Standard {
-			note(at+"standard", m)
-		}
 		for _, m := range g.Off {
 			note(at+"off", m)
 		}
@@ -173,15 +169,8 @@ func foldRefs(f file, s *settings.Settings) map[string][]string {
 		if g.Pick != "" {
 			note(at+"pick", g.Pick)
 		}
-		if g.Review != "" {
-			note(at+"review", g.Review)
-		}
-		for i, c := range g.Classifiers() {
-			if i == 0 {
-				note(at+"classifier", c)
-			} else {
-				note(at+"classifier"+strconv.Itoa(i), c)
-			}
+		if g.Classifier != "" {
+			note(at+"classifier", g.Classifier)
 		}
 		for i := range g.Rules {
 			r := g.Rules[i]
@@ -365,15 +354,13 @@ func foldWhere(candidates func([]Provider) [][]int) (int, error) {
 		}
 		g.Fast = compact(mapEach(g.Fast, ref))
 		g.Ultra = compact(mapEach(g.Ultra, ref))
-		g.Standard = compact(mapEach(g.Standard, ref))
 		g.Placed = compact(mapEach(g.Placed, ref))
 		g.Seen = compact(mapEach(g.Seen, ref))
 		g.Off = compact(mapEach(g.Off, ref))
 		g.Weights = renamedWeights(g.Weights, ref)
 		g.EffortMaps = renamedEffortMaps(g.EffortMaps, ref)
-		g.MapClassifiers(ref)
+		g.Classifier = ref(g.Classifier)
 		g.Pick = ref(g.Pick)
-		g.Review = ref(g.Review)
 	}
 	if err := store(f); err != nil {
 		return 0, err
@@ -517,12 +504,6 @@ func foldSettings(s *settings.Settings, gone map[string]string, ref func(string)
 			lists[k] = compact(mapEach(ids, ref))
 		}
 	}
-	mapEffortDeciders(s, ref)
-	// and every other setting that picks or lists it by its id (#8934)
-	ids := slices.Sorted(maps.Keys(gone))
-	for _, id := range ids {
-		moveProviderRefs(s, id, gone[id])
-	}
 	for a, names := range s.Visible {
 		s.Visible[a] = compact(mapEach(names, func(n string) string {
 			if t, ok := gone[strings.ToLower(n)]; ok {
@@ -533,9 +514,6 @@ func foldSettings(s *settings.Settings, gone map[string]string, ref func(string)
 	}
 	if after, _ := json.Marshal(s); !bytes.Equal(before, after) {
 		_ = settings.Save(*s)
-	}
-	for _, id := range ids {
-		_ = renamedElsewhere(id, gone[id])
 	}
 }
 
@@ -555,7 +533,7 @@ func foldHistories(folds [][]int, ps []Provider) {
 			q := ps[i]
 			name := cmpOr(q.KeyName, q.Name)
 			if q.ID == p.ID {
-				name = KeyShown(p.KeyName, p.Key)
+				name = cmpOr(p.KeyName, Mask(p.Key))
 			}
 			moves[q.ID] = quotaHistKey(p.ID, name)
 		}

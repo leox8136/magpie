@@ -15,10 +15,8 @@ func TestUsageReadAndReadAgain(t *testing.T) {
 	signIn(t)
 	resets := time.Now().Add(3 * time.Hour)
 	var meFails atomic.Bool
-	var used atomic.Int32
-	used.Store(40)
 	LoginUsageVia(func(context.Context, string) map[string]SubscriptionQuota {
-		me := SubscriptionQuota{Windows: []QuotaWindow{{Span: 5 * time.Hour, Used: float64(used.Load()), ResetsAt: &resets}}}
+		me := SubscriptionQuota{Windows: []QuotaWindow{{Span: 5 * time.Hour, Used: 40, ResetsAt: &resets}}}
 		if meFails.Load() {
 			me = SubscriptionQuota{Error: "usage endpoint said 503"}
 		}
@@ -61,17 +59,13 @@ func TestUsageReadAndReadAgain(t *testing.T) {
 		t.Fatalf("other: failed %v ok %v", failed, ok)
 	}
 
-	// The quota changes even when both reads complete in one clock tick.
+	// read again: a newer good reading
 	good := at
-	used.Store(55)
 	if !ReadUsageNow(ctx, "codex", "me@example.com") {
 		t.Fatal("no second reading")
 	}
-	if at, failed, ok := UsageRead("codex", "me@example.com"); !ok || failed || at.Before(good) {
+	if at, failed, _ := UsageRead("codex", "me@example.com"); failed || !at.After(good) {
 		t.Fatalf("read again: at %v, was %v, failed %v", at, good, failed)
-	}
-	if got := Allowances("codex")["me@example.com"]; len(got) != 1 || got[0].Used != 55 {
-		t.Fatalf("second reading: got %+v, want 55 percent used", got)
 	}
 	good, _, _ = UsageRead("codex", "me@example.com")
 

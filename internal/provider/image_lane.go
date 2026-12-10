@@ -13,13 +13,8 @@ import (
 // window's headers say when it renews (#6412), which the gateway keeps
 // (ImageHeard). A refusal, usage_limit_reached, rests the image model until
 // the time it names, or that window's renewal (ImageRest). So the row says
-// that time, never a share, as the share the headers tell stayed 0 on an
-// account that had drawn. Before either tells it (no drawing on the account
-// since magpie started) nothing can: Codex reads the same two, /wham/usage
-// and the replies' headers (codex-rs backend-client
-// rate_limit_snapshots_from_payload, codex-api parse_all_rate_limits). The
-// card then has no image row at all, as a row that always said "Unknown"
-// was noise (Yi_timeL on X).
+// that time, or "unknown": never a share, as the share the headers tell
+// stayed 0 on an account that had drawn.
 const ImageLane = "images"
 
 // ImageRest is, set by the gateway, when the image model of the ChatGPT
@@ -33,12 +28,11 @@ var ImageRest func(agent, user string, now time.Time) (time.Time, bool)
 var ImageHeard func(agent, user string, now time.Time) (CodexLimit, bool)
 
 // WithImageLane is qs with a row for the image allowance added to each
-// ChatGPT account's card that was read, once a refusal or a reply's headers
-// told it (ImageRest, ImageHeard): Text and Aside, so no share is told and
-// routing never reads it, with ResetsAt the time it comes back. With
-// nothing told the card has no image row. A card of another magpie is as
-// it came; qs and its windows, which the caches share, are left as they
-// were.
+// ChatGPT account's card that was read: Text and Aside, so no share is told
+// and routing never reads it, with ResetsAt when a refusal or a reply's
+// headers named the time it comes back and no time otherwise. A card of
+// another magpie is as it came; qs and its windows, which the caches share,
+// are left as they were.
 func WithImageLane(qs []SubscriptionQuota, now time.Time) []SubscriptionQuota {
 	out := make([]SubscriptionQuota, len(qs))
 	for i, q := range qs {
@@ -52,7 +46,7 @@ func WithImageLane(qs []SubscriptionQuota, now time.Time) []SubscriptionQuota {
 				ws = append(ws, w)
 			}
 		}
-		w := QuotaWindow{Name: "Image generation", Lane: ImageLane, Text: true, Aside: true}
+		w := QuotaWindow{Name: "Image generation", Lane: ImageLane, Text: true, Aside: true, Display: "Unknown"}
 		if ImageHeard != nil {
 			// the window the last drawing's reply told: its renewal, and
 			// used up when it said so; "Available" while it was not
@@ -69,10 +63,7 @@ func WithImageLane(qs []SubscriptionQuota, now time.Time) []SubscriptionQuota {
 				w.Display, w.ResetsAt, w.ResetSecs = "Used up", &until, int64(until.Sub(now)/time.Second)
 			}
 		}
-		if w.Display != "" {
-			ws = append(ws, w)
-		}
-		out[i].Windows = ws
+		out[i].Windows = append(ws, w)
 	}
 	return out
 }

@@ -39,12 +39,11 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 			n := asked
 			mu.Unlock()
 			if n == 1 {
-				// the first try: a passing 500, asked again after the
-				// pause, the second turn sent meanwhile (not an
-				// overload, which rests 30 pauses: restOverload)
+				// the first try: overloaded, asked again after the pause,
+				// the second turn sent meanwhile
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(500)
-				io.WriteString(w, `{"error":{"message":"An error occurred while processing your request.","type":"server_error"}}`)
+				w.WriteHeader(503)
+				io.WriteString(w, overloadedStatus)
 				return
 			}
 			io.WriteString(w, sse(

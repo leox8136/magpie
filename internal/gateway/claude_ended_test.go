@@ -1,13 +1,17 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // endedFixture is a run of the bridge's that parked on the client's
@@ -27,10 +31,7 @@ type endedFixture struct {
 
 func newEndedFixture(t *testing.T, b *subscriptionBridge, token string) *endedFixture {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "projects", "p")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	sid := "lead-" + token
 	lines := []string{
 		`{"type":"user","uuid":"u1","sessionId":"` + sid + `"}`,
@@ -44,7 +45,7 @@ func newEndedFixture(t *testing.T, b *subscriptionBridge, token string) *endedFi
 	user := Message{Role: "user", Parts: []Part{{Kind: Text, Text: "the conversation so far, told at length: " + token}}}
 	reply := Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "I will ask."}, {Kind: ToolCall, ID: "toolu_ask", Name: "AskUserQuestion", Args: json.RawMessage(`{}`)}}}
 	own := "claude\x00u"
-	run := &subscriptionRun{bridge: b, token: token, sessionID: sid, sessions: []string{dir}, tui: true, lineSeq: 1}
+	run := &subscriptionRun{bridge: b, token: token, sessionID: sid, sessions: []string{dir}, tui: true}
 	run.owner.Store(&own)
 	run.lines = map[string]callLine{"toolu_ask": {uuid: "a-call", seq: 1, told: historyKey([]Message{user})}}
 	b.mu.Lock()
@@ -133,8 +134,8 @@ func TestClaudeAnswerAfterTheRunEndedBranchesOffItsKeptSession(t *testing.T) {
 }
 
 // What is kept is bounded: each ended run's session goes after
-// endedLongest, and the oldest past endedMost. A gateway stop writes
-// the kept sessions to the shelf for the next gateway.
+// endedLongest, the oldest past endedMost, and every one as the gateway
+// stops; a request that comes after finds none.
 func TestClaudeEndedRunsSessionsAreBounded(t *testing.T) {
 	t.Run("time", func(t *testing.T) {
 		was := endedLongest
@@ -186,11 +187,8 @@ func TestClaudeEndedRunsSessionsAreBounded(t *testing.T) {
 		f.run.abortFor("it waited as long as it may")
 		live := newEndedFixture(t, b, "r2")
 		b.abortAll()
-		if !f.saved() {
-			t.Fatal("the ended run's session was not left for the next gateway")
-		}
-		if live.saved() {
-			t.Fatal("a live run that was not parked left its session on disk")
+		if f.saved() || live.saved() {
+			t.Fatalf("sessions left as the gateway stopped: ended %v, live %v", f.saved(), live.saved())
 		}
 	})
 	t.Run("unkept", func(t *testing.T) {
@@ -210,21 +208,6 @@ func TestClaudeEndedRunsSessionsAreBounded(t *testing.T) {
 	})
 }
 
-// The ended-run timer can fire between writing the shelf and stopping its
-// timers as the gateway exits. It must leave the session the shelf names.
-func TestClaudeEndedShelfSurvivesTimer(t *testing.T) {
-	cleanShelfForTest(t)
-	b := newSubscriptionBridge()
-	t.Cleanup(b.abortAll)
-	f := newEndedFixture(t, b, "r1")
-	f.run.abortFor("it waited as long as it may")
-	b.keepShelf()
-	b.dropEnded(f.run)
-	if !f.saved() {
-		t.Fatal("the ended run's timer removed the session its shelf names")
-	}
-}
-
 // recih (#6528, case 2): a tunnel dropped mid-reply, magpie heard the
 // client go away and ended its interactive run (letGo: the interactive
 // mode can't be taken back), and the client's own magpie retried the
@@ -241,10 +224,18 @@ func TestClaudeTurnSentAgainAfterItsRunEndedBranchesOffItsSession(t *testing.T) 
 	}
 	conv := `[` + rmsg("user", "the conversation so far, told at length. fix the bug") + `,` + rmsg("assistant", first) + `,` + rmsg("user", "and run the tests") + `]`
 
-	// The run holds mid-reply until it expires.
+	// the turn is sent, its run holds mid-reply, and the client goes away
 	firstTold := h.heard()
-	done := h.send(conv)
+	body := h.body(conv)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var u Usage
+		h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)).WithContext(ctx), provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &u)
+	}()
 	t.Cleanup(func() {
+		cancel()
 		h.s.subscription.abortAll()
 		<-done
 	})
@@ -255,19 +246,22 @@ func TestClaudeTurnSentAgainAfterItsRunEndedBranchesOffItsSession(t *testing.T) 
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Expire the run independently of the client. Its retry has only
-	// the ended run to branch from, even when cancellation can shelve H.
-	h.s.subscription.mu.Lock()
-	var busy *subscriptionRun
-	for _, run := range h.s.subscription.runs {
-		busy = run
-	}
-	h.s.subscription.mu.Unlock()
-	if busy == nil {
-		t.Fatal("no busy run to expire")
-	}
-	busy.abortFor("it waited as long as it may")
+	cancel()
 	<-done
+	// letGo ends the run once the request returned
+	for {
+		h.s.subscription.mu.Lock()
+		n := len(h.s.subscription.runs)
+		h.s.subscription.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the run given up on was never ended:\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// the client's magpie sends it again
 	if again := h.ask(conv); again == "" {
 		t.Fatal("the retry was answered nothing")

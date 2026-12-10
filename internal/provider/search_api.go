@@ -1,10 +1,10 @@
 package provider
 
 // Search APIs answer a model's web search when no provider can (#419):
-// Tavily, Brave Search, Exa, Firecrawl, You.com, DeepSeek, Ollama,
-// Volcengine's Doubao Search, Tencent Cloud's Yuanbao Search, TinyFish,
-// Jina, Context.dev, a SearXNG of the user's. They are kept in
-// providers.json beside the providers, their keys with theirs.
+// Tavily, Brave Search, Exa, Firecrawl, You.com, DeepSeek, Volcengine's
+// Doubao Search, Tencent Cloud's Yuanbao Search, TinyFish, a SearXNG of the
+// user's. They are kept in providers.json beside the providers, their keys
+// with theirs.
 
 import (
 	"crypto/sha256"
@@ -77,10 +77,6 @@ type SearchVendor struct {
 	// this id (plugin.SearchDef.Auth), taking no key: each search is one
 	// of that provider's accounts that are on (SearchSignIn)
 	Auth string
-	// Reads: a plugin's API that reads a page by its URL too (its read
-	// hook, plugin.SearchDef.Reads), which Settings' Read pages with can
-	// pick (settings.PageReader)
-	Reads bool
 }
 
 // WantsURL is whether the user must give its address (a SearXNG's, or a
@@ -100,9 +96,6 @@ var SearchVendors = []SearchVendor{
 	{ID: "firecrawl", Name: "Firecrawl", Base: "https://api.firecrawl.dev", KeysURL: "https://www.firecrawl.dev/app/api-keys", Paths: []string{"/v2/search"}},
 	{ID: "you", Name: "You.com", Base: "https://ydc-index.io", KeysURL: "https://you.com/platform", KeyOptional: true, Paths: []string{"/v1/search", "/v1/agents/search"}},
 	{ID: "deepseek", Name: "DeepSeek", Base: "https://api.deepseek.com", KeysURL: "https://platform.deepseek.com/api_keys", Paths: []string{"/v1/tools/search"}},
-	// Ollama's web search, with an ollama.com account key (the one
-	// ollama-cloud takes)
-	{ID: "ollama", Name: "Ollama", Base: "https://ollama.com", KeysURL: "https://ollama.com/settings/keys", Paths: []string{"/api/web_search"}},
 	// Volcengine's Doubao Search Custom (豆包搜索 Custom版, once 联网搜索 /
 	// 融合信息搜索), with an API key from its console (CyberCaius on Discord)
 	{ID: "volcengine", Name: "Doubao Search (Volcengine)", Base: "https://open.feedcoopapi.com", KeysURL: "https://console.volcengine.com/search-infinity/api-key", Paths: []string{"/search_api/web_search"}},
@@ -114,14 +107,6 @@ var SearchVendors = []SearchVendor{
 	// GET at its root (/), keys from agent.tinyfish.ai/api-keys (Niapyaya
 	// on X)
 	{ID: "tinyfish", Name: "TinyFish", Base: "https://api.search.tinyfish.ai", KeysURL: "https://agent.tinyfish.ai/api-keys", Paths: []string{"/"}},
-	// Jina Reader's s.jina.ai search (s.jinaai.cn in China, jina-ai/reader#1237)
-	{ID: "jina", Name: "Jina", Base: "https://s.jina.ai", KeysURL: "https://jina.ai/api-dashboard/key-manager", Paths: []string{"/"}},
-	// Context.dev's Web Search (docs.context.dev/api-reference/web-scraping/
-	// search, #9260): POST /v1/web/search, a key from its dashboard as
-	// Bearer (1,000 free credits a month, a credit for each 10 results),
-	// or none: a search with no key is rate limited and never billed
-	// (docs.context.dev/keyless)
-	{ID: "contextdev", Name: "Context.dev", Base: "https://api.context.dev", KeysURL: "https://www.context.dev/dashboard/api-keys", KeyOptional: true, Paths: []string{"/v1/web/search"}},
 	{ID: "searxng", Name: "SearXNG", KeyOptional: true, Paths: []string{"/search"}},
 }
 
@@ -133,7 +118,7 @@ func AllSearchVendors() []SearchVendor {
 	ps, _ := plugin.NotedSearches()
 	for _, p := range ps {
 		out = append(out, SearchVendor{ID: p.VendorID(), Name: p.Name, KeysURL: p.KeysURL, KeyOptional: p.KeyOptional,
-			Plugin: p.Spec, PluginID: p.ID, NeedURL: p.NeedURL, Auth: p.Auth, Reads: p.Reads})
+			Plugin: p.Spec, PluginID: p.ID, NeedURL: p.NeedURL, Auth: p.Auth})
 	}
 	return out
 }
@@ -309,10 +294,6 @@ func (a SearchAPI) Ready() bool {
 	return known && (a.Base() != "" || (v.Plugin != "" && !v.NeedURL)) && (a.Key != "" || v.KeyOptional || v.Auth != "")
 }
 
-// Problem says what keeps a saved search API from being asked (no key, no
-// address), or nil.
-func (a SearchAPI) Problem() error { return a.check() }
-
 // check says what is wrong with a search API the user gives.
 func (a SearchAPI) check() error {
 	v, ok := SearchVendorOf(a.Vendor)
@@ -415,7 +396,6 @@ func SetSearchAPI(a SearchAPI) error {
 	} else {
 		f.Searches = append(f.Searches, a)
 	}
-	f.QuietSearchesDropped = true // the user's list now, dropQuietSearches leaves it
 	return store(f)
 }
 
@@ -532,7 +512,7 @@ func RestoreSearchAPIs(as []SearchAPI) error {
 			out = append(out, a)
 		}
 	}
-	f.Searches, f.QuietSearchesDropped = out, true
+	f.Searches = out
 	return store(f)
 }
 
@@ -556,7 +536,7 @@ func MirrorSearchAPIs(as []SearchAPI) error {
 	if len(out) == 0 && len(f.Searches) == 0 {
 		return nil
 	}
-	f.Searches, f.QuietSearchesDropped = out, true
+	f.Searches = out
 	return store(f)
 }
 

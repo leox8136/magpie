@@ -30,7 +30,7 @@ func claudeMadeFirst(t *testing.T, bRefuses bool) {
 	}
 	noRests() // a rest an earlier test left must not hold this account (#6717)
 	t.Cleanup(noRests)
-	home := testenv.TempDir(t) // names what is left after the test (#9282)
+	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

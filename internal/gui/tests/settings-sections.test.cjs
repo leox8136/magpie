@@ -10,17 +10,15 @@
 // order, the arrows, Home and End move along them); a click or a key on one
 // never scrolls the page; a part's controls still post what they did. The
 // tabs fit — on a line more when they must — in the smallest window (560 x
-// 420) at 100, 110 and 125% text size; in magpie web on a phone they are one
-// menu at the top (phonetabs.js, efdc4c158; phone-sub-menu.test.cjs), whose
-// list has every part; nothing runs off to the side. English and Chinese;
-// no backend, the API is faked here. ARTIFACT_DIR gets a screenshot of each
-// size.
+// 420) at 100, 110 and 125% text size and in magpie web on a phone, nothing
+// running off to the side. English and Chinese; no backend, the API is
+// faked here. ARTIFACT_DIR gets a screenshot of each size.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { openPart, settled } = require("./reader.cjs");
+const { openPart } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -87,18 +85,16 @@ async function shown(page) {
   });
 }
 const top = (page) => page.locator("#view-settings").evaluate((v) => v.scrollTop);
-// what runs off to the side: the page, the view, a tab shown past the
-// view's edge, or the phone's menu that stands for the tabs
+// what runs off to the side: the page, the view, a tab past the view's edge
 const overflow = (page) => page.evaluate(() => {
   const out = [];
   const de = document.documentElement, v = document.querySelector("#view-settings");
   if (de.scrollWidth > de.clientWidth) out.push("page " + de.scrollWidth + ">" + de.clientWidth);
   if (v.scrollWidth > v.clientWidth) out.push("view " + v.scrollWidth + ">" + v.clientWidth);
   const r = v.getBoundingClientRect();
-  for (const b of document.querySelectorAll("#setTabs [role=tab], #view-settings .sub-menu")) {
+  for (const b of document.querySelectorAll("#setTabs [role=tab]")) {
     const br = b.getBoundingClientRect();
-    if (!br.width && !br.height) continue; // not shown: a phone's strip is the menu
-    if (br.left < r.left - 0.5 || br.right > r.right + 0.5) out.push((b.matches(".sub-menu") ? "menu " : "tab ") + b.textContent);
+    if (br.left < r.left - 0.5 || br.right > r.right + 0.5) out.push("tab " + b.textContent);
   }
   return out;
 });
@@ -227,38 +223,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
 
       await t.test(lang + ": the tabs fit the smallest window and a phone", async () => {
-        const fits = async (page, what, phone) => {
+        const fits = async (page, what) => {
           await page.locator("#prefs").click();
           await page.locator(MARK.general).first().waitFor();
           assert.deepEqual(await overflow(page), [], what + ": nothing runs off to the side");
-          if (phone) {
-            // a phone folds the eight tabs into one menu at the top, and the
-            // part starts under it
-            const menu = page.locator("#view-settings .sub-menu");
-            await menu.waitFor({ state: "visible" });
-            assert.equal(await page.locator("#setTabs [role=tab]:visible").count(), 0, what + ": the tabs are in the menu");
-            const under = await page.evaluate(() => document.querySelector("#setPage-general").getBoundingClientRect().top - document.querySelector("#view-settings .sub-menu").getBoundingClientRect().bottom);
-            assert(under >= 0, what + ": the part under the menu");
-            // its list has every part; the last, About, reached with one
-            // pick, from the keyboard as openPart does (#2150)
-            await menu.press("Enter");
-            const pop = page.locator(".sub-menu-pop");
-            await pop.waitFor({ state: "visible" });
-            assert.deepEqual(await pop.locator(".pm-item .pm-name").allInnerTexts(), L[lang], what + ": every part in the menu");
-            await pop.locator(".pm-item").last().press("Enter");
-            await page.locator("#setPage-about").waitFor({ state: "visible" });
-            await settled(page);
-          } else {
-            assert.equal(await page.locator("#setTabs [role=tab]:visible").count(), TABS.length, what + ": every tab shown");
-            // the tabs take a few lines at most, and the part starts under them
-            const h = await page.locator("#setTabs").evaluate((e) => e.getBoundingClientRect().height);
-            assert(h <= 3 * 26, what + `: the tabs ${h}px tall`);
-            const under = await page.evaluate(() => document.querySelector("#setPage-general").getBoundingClientRect().top - document.querySelector("#setTabs").getBoundingClientRect().bottom);
-            assert(under >= 0, what + ": the part under the tabs");
-            // the last tab, on the last line, reached with one click, moving nothing
-            await openPart(page, "about");
-            await page.waitForTimeout(150);
-          }
+          assert.equal(await page.locator("#setTabs [role=tab]:visible").count(), TABS.length, what + ": every tab shown");
+          // the tabs take a few lines at most, and the part starts under them
+          const h = await page.locator("#setTabs").evaluate((e) => e.getBoundingClientRect().height);
+          assert(h <= 3 * 26, what + `: the tabs ${h}px tall`);
+          const under = await page.evaluate(() => document.querySelector("#setPage-general").getBoundingClientRect().top - document.querySelector("#setTabs").getBoundingClientRect().bottom);
+          assert(under >= 0, what + ": the part under the tabs");
+          // the last tab, on the last line, reached with one click, moving nothing
+          await openPart(page, "about");
+          await page.waitForTimeout(150);
           assert.deepEqual((await shown(page)).parts, ["about"], what);
           assert.equal(await top(page), 0, what + ": the click must not scroll the page");
           assert.deepEqual(await overflow(page), [], what + ": About fits");
@@ -270,7 +247,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const zoom = size / 100;
           await fits(await open(lang, [], { width: Math.floor(560 / zoom), height: Math.floor(420 / zoom), zoom, size }), size + "%");
         }
-        await fits(await open(lang, [], { width: 375, height: 667, web: true }), "web on a phone", true);
+        await fits(await open(lang, [], { width: 375, height: 667, web: true }), "web on a phone");
       });
     }
   });

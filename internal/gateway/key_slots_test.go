@@ -30,36 +30,21 @@ var keySlotFree = []string{
 	"DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath, "POST " + provider.RemoteProvePath,
 	"POST " + RestartPath, "POST " + provider.RemoteUpdatePath, "POST /v1/messages/count_tokens",
 	"POST " + claudeMCPPath + "{token}", "/mcp/{name}", "/mcp/run/{name}", SearchMCPPath, VisionMCPPath,
-	ImageMCPPath, BrowserMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, ArtifactsMCPPath, ImageMCPFiles + "{name}",
-	// an artifact page's API: only a browser on this computer, at a loopback
-	// Host, reaches it, never with a gateway key (artifactAPIOpen)
-	"POST " + ArtifactPagePath + "{ref}/_api/db", "POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta", "POST " + ArtifactPagePath + "{ref}/_api/upload", "POST " + ArtifactPagePath + "{ref}/_api/assets", "POST " + ArtifactPagePath + "{ref}/_api/sample", "POST " + ArtifactPagePath + "{ref}/_api/files", "POST " + ArtifactPagePath + "{ref}/_api/mcp", "POST " + ArtifactPagePath + "{ref}/_api/dictation", "POST " + ArtifactPagePath + "{ref}/_api/tts", "POST " + ArtifactPagePath + "{ref}/_api/comments", "GET " + artifactBlobPath + "{id}", ToolsMCPPath, ToolsMCPOne + "{plugin}",
+	ImageMCPPath, BrowserMCPPath, MemoryMCPPath, SessionsMCPPath, ImageMCPFiles + "{name}", ToolsMCPPath, ToolsMCPOne + "{plugin}",
 	HubMCPPath + "{agent}", HubMCPAll, "/", "POST " + joinData, AdminPath,
-	// CLIProxyAPI's management API: answered from the quotas, sent on nowhere
-	mgmtAPICallPattern, mgmtPattern,
-	// an agent's files for another computer: made here, no model asked
-	"POST " + AgentConfigPath,
-	// Try now from a magpie window beside this one: a program on this
-	// computer alone, never with a gateway key (unrestAsked)
-	"POST " + UnrestPath,
 	// the chat page's files are kept in magpie, never sent to a model
 	"POST " + ChatPagePath + "/anthropic/v1/files", "DELETE " + ChatPagePath + "/anthropic/v1/files/{id}",
 }
 
-// keySlotGets are the GETs that spend as a chat does, so a key's
-// MaxConcurrency holds them: a realtime session's upgrade, its slot held
-// while the session lasts.
-var keySlotGets = []string{"GET /v1/realtime", "GET /realtime"}
-
 // Every route is judged for a key's MaxConcurrency: held (keySlotRoutes)
-// or not (keySlotFree, or a GET's other than keySlotGets), never both, and
-// keySlotRoutes names only routes the router has.
+// or not (keySlotFree, or a GET's), never both, and keySlotRoutes names
+// only routes the router has.
 func TestKeySlotEveryRoute(t *testing.T) {
 	fresh(t)
 	mux := New().routes()
 	for _, p := range mux.patterns {
 		_, held := keySlotRoutes[p]
-		free := slices.Contains(keySlotFree, p) || strings.HasPrefix(p, "GET ") && !slices.Contains(keySlotGets, p) || strings.HasPrefix(p, "OPTIONS ")
+		free := slices.Contains(keySlotFree, p) || strings.HasPrefix(p, "GET ") || strings.HasPrefix(p, "OPTIONS ")
 		if held == free {
 			t.Errorf("route %q is in neither keySlotRoutes nor keySlotFree, or in both: say whether a gateway key's MaxConcurrency holds it", p)
 		}

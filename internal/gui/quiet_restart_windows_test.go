@@ -322,7 +322,7 @@ func restartDrawOld(mode string, report func(string, ...any)) {
 				time.Sleep(time.Second)
 			}
 			if strings.HasPrefix(mode, "quiet") {
-				markOldQuietRestart(strings.Contains(mode, "-min"))
+				markQuietRestart(strings.Contains(mode, "-min"))
 			} else {
 				unmarkQuietRestart()
 			}

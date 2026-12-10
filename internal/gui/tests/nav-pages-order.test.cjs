@@ -16,7 +16,7 @@ const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
 const BASE = "http://magpie.test/";
-const HOME = ["agents", "sessions", "library", "artifacts", "providers", "routing", "groups", "gateway", "usage", "masking", "plugins"];
+const HOME = ["agents", "sessions", "library", "providers", "routing", "groups", "gateway", "usage", "masking", "plugins"];
 const RESET = { en: "Default order", zh: "恢复默认顺序", "zh-TW": "恢復預設順序", ja: "既定の順に戻す", de: "Standardreihenfolge" };
 
 function server(lang, web) {
@@ -47,7 +47,7 @@ async function open(browser, { lang = "en", web = false, phone = false } = {}) {
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
   page.errors = [];
-  page.on("pageerror", (e) => { if (/due to access control checks/.test(e.message)) return; page.errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+  page.on("pageerror", (e) => page.errors.push(e.message));
   await page.route("**/*", server(lang, web));
   return page;
 }
@@ -60,17 +60,6 @@ const menuOrder = (page) => page.$$eval(".nav-pages-menu .nav-pages-list .pm-ite
 // imported as the page starts
 const arranged = (page, want) => page.waitForFunction((w) => [...document.querySelectorAll("#nav > button[data-view]:not([data-plugin-page])")].map((b) => b.dataset.view).join() === w.join(), want);
 const kept = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("magpie.navOrder") || "null"));
-// drag v's row by its grip onto the row of onto, through send(type, x, y)
-async function dragBy(page, v, onto, send, down, moving, up, below = false) {
-  const g = await page.locator(`.nav-pages-menu [data-v="${v}"] .grip`).boundingBox();
-  const o = await page.locator(`.nav-pages-menu [data-v="${onto}"]`).boundingBox();
-  const x = g.x + g.width / 2, y0 = g.y + g.height / 2, y1 = below ? o.y + o.height - 2 : o.y + 2;
-  await send(down, x, y0);
-  for (let i = 1; i <= 15; i++) { await send(moving, x, y0 + (y1 - y0) * i / 15); await page.waitForTimeout(16); }
-  await page.waitForTimeout(80);
-  await send(up, x, y1);
-  await page.waitForTimeout(50);
-}
 const move = (list, v, to) => { const o = list.filter((x) => x !== v); o.splice(to, 0, v); return o; };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -93,7 +82,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await page.locator('.nav-pages-menu [data-v="providers"]').getAttribute("aria-checked"), "true");
       // Routing to the top from the keyboard
       await page.locator('.nav-pages-menu [data-v="routing"]').focus();
-      for (let i = 0; i < HOME.indexOf("routing"); i++) await page.keyboard.press("Alt+ArrowUp");
+      for (let i = 0; i < 4; i++) await page.keyboard.press("Alt+ArrowUp");
       let want = move(HOME, "routing", 0);
       assert.deepEqual(await menuOrder(page), want);
       assert.deepEqual(await order(page), want, "the sidebar follows at once");
@@ -131,9 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await phone.waitForSelector("#nav .nav-more");
       await arranged(phone, want);
       const bar = await phone.$$eval("#nav > button", (bs) => bs.filter((b) => getComputedStyle(b).display !== "none" && b.getBoundingClientRect().width > 0).map((b) => b.dataset.view || "more"));
-      // Groups and Artifacts have no tab of their own in the bar (app.css): Routing's and
-      // Library's heads lead to them
-      const shown = want.filter((v) => v !== "sessions" && v !== "groups" && v !== "artifacts");
+      const shown = want.filter((v) => v !== "sessions" && v !== "groups");
       assert.deepEqual(bar, [...shown.slice(0, 4), "more"], "the bar: " + JSON.stringify(bar));
       await phone.locator("#nav .nav-more").tap();
       const rest = await phone.$$eval(".nav-more-menu .pm-item", (rs) => rs.length);
@@ -145,21 +132,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await phone.locator(".nav-pages-pick").tap();
       await phone.waitForSelector(".nav-pages-menu .grip");
       assert.equal(await phone.locator('.nav-pages-menu [data-v="routing"] .grip').isVisible(), true, "a phone shows the grip");
-      // a finger drags a row by its grip (chet030714 on X: it wouldn't move
-      // at all). Playwright can only touch through Chromium's CDP; in WebKit
-      // the grip being there is what is checked.
-      if (engine === "chromium") {
-        const before = await menuOrder(phone);
-        const cdp = await phone.context().newCDPSession(phone);
-        const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
-        await dragBy(phone, "masking", before[1], touch, "touchStart", "touchMove", "touchEnd");
-        assert.deepEqual(await menuOrder(phone), move(before, "masking", 1), "a finger dragged Masking up");
-        // and a pen
-        const pen = (type, x, y) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1, pointerType: "pen" });
-        const now = await menuOrder(phone);
-        await dragBy(phone, "masking", now.at(-1), pen, "mousePressed", "mouseMoved", "mouseReleased", true);
-        assert.deepEqual(await menuOrder(phone), move(now, "masking", now.length - 1), "a pen dragged it to the foot");
-      }
       assert.deepEqual(phone.errors, []);
 
       // a page the kept order doesn't name (new in an update) goes after
@@ -167,7 +139,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.evaluate(() => localStorage.setItem("magpie.navOrder", JSON.stringify(["routing", "providers", "agents", "sessions", "library", "gateway", "usage", "masking", "plugins"])));
       await page.goto(BASE + "?view=settings");
       await page.waitForSelector(".nav-pages-pick");
-      await arranged(page, ["routing", "groups", "providers", "agents", "sessions", "library", "artifacts", "gateway", "usage", "masking", "plugins"]);
+      await arranged(page, ["routing", "groups", "providers", "agents", "sessions", "library", "gateway", "usage", "masking", "plugins"]);
 
       // Default order puts the pages and their groups back
       await page.locator(".nav-pages-pick").click();

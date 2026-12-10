@@ -52,14 +52,11 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /chat/completions":        keySlotLazy,
 	"POST /v1/responses":            keySlotLazy,
 	"POST /responses":               keySlotLazy,
-	"POST /v1/responses/compact":    keySlotLazy,
-	"POST /responses/compact":       keySlotLazy,
 	"POST /v1/messages":             keySlotLazy,
 	"POST /messages":                keySlotLazy,
 	"POST /api/chat":                keySlotLazy,
 	"POST /api/generate":            keySlotLazy,
 	"POST /v1beta/models/{call...}": keySlotLazy,
-	"POST " + interactionsPath:      keySlotLazy,
 	CodexPath + "/":                 keySlotLazy,
 	"POST /v1/systemone":            keySlotEager,
 	"POST /v1" + AlphaSearchPath:    keySlotEager,
@@ -80,8 +77,6 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /audio/translations":      keySlotEager,
 	"POST /v1/audio/speech":         keySlotEager,
 	"POST /audio/speech":            keySlotEager,
-	"GET /v1/realtime":              keySlotEager, // a session holds its slot while it lasts
-	"GET /realtime":                 keySlotEager,
 	"POST /v1/videos":               keySlotEager,
 	"POST /videos":                  keySlotEager,
 	// DeepSeek's chat page: a turn's rounds go through the Messages
@@ -150,7 +145,7 @@ func (s *Server) keySlots(mux *routeMux, next http.Handler) http.Handler {
 // keySlotFor keeps native route exemptions identical in early mixed admission
 // and the native-only middleware.
 func keySlotFor(mux *routeMux, r *http.Request) keySlotKind {
-	if r.Method == http.MethodGet && !realtimeUpgrade(r) || r.Method == http.MethodHead || r.Method == http.MethodOptions || strings.HasSuffix(r.URL.Path, ":countTokens") {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || strings.HasSuffix(r.URL.Path, ":countTokens") {
 		return 0
 	}
 	_, pattern := mux.Handler(r)

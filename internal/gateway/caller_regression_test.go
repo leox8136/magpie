@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -89,7 +91,10 @@ func TestMigrationFailureDoesNotStopGateway(t *testing.T) {
 	if err := settings.Save(settings.Load()); err == nil {
 		t.Skip("settings.json remains writable on this platform")
 	}
-	logs := keepLog(t)
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
 	s := New()
 	if err := s.Relisten(); err != nil {
 		t.Fatal("migration stopped Relisten", err)

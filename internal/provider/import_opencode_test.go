@@ -231,8 +231,6 @@ func TestImportOpenCodeVendorPresets(t *testing.T) {
 		"volcengine-coding-plan": "volcengine",
 		"alibaba-token-plan-cn":  "bailian-token-plan",
 		"tencent-token-plan":     "tencent-cloud",
-		"nebius":                 "nebius",
-		"aiand":                  "aiand",
 	}
 	entries := ""
 	for id := range want {

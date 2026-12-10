@@ -95,13 +95,7 @@ func (s *Server) statusline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := time.Now()
-	// the line shows no window's whole (KeptQuotaLines); the JSON's
-	// accounts are kept=1's whole shape
-	report := provider.KeptQuotaLines
-	if q.Get("format") == "json" {
-		report = provider.KeptQuotaReport
-	}
-	qs := scope.quotas(report(now))
+	qs := scope.quotas(provider.KeptQuotaReport(now))
 	line := provider.StatuslineText(model, qs, names, now)
 	w.Header().Set("Cache-Control", "no-store")
 	if q.Get("format") == "json" {

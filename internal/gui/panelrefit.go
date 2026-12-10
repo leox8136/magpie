@@ -14,7 +14,7 @@ import (
 func (h *host) sizeOpenPanel(w *application.WebviewWindow, width, height int) {
 	if runtime.GOOS != "windows" {
 		w.SetSize(width, height)
-		h.placeByIcon(w)
+		_ = h.tray.PositionWindow(w, 6)
 		return
 	}
 	b := w.Bounds()

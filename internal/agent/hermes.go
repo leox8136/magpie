@@ -154,7 +154,6 @@ func hermesIn(at place) *Agent {
 			// the entry of magpie's the model is under, at the address
 			// for its API
 			ep := getKey("model.provider")
-			ep = hermesProviderName(ep)
 			mode, _ := hermesModeIn(path, ep)
 			get := func(k string) (string, bool) {
 				v, ok := edit.GetYAML(path, "providers."+ep+"."+k)
@@ -249,7 +248,6 @@ func hermesIn(at place) *Agent {
 		}},
 	}
 	a.Fields = append(a.Fields, hermesProfileFields(at, dir)...)
-	a.Fields = append(a.Fields, hermesAuxFields(at, path)...)
 	a.through = func(prefix string) error { return hermesThrough(at, dir, path, prefix) }
 	return a
 }
@@ -291,11 +289,6 @@ func hermesPrefix(at place, path string) string {
 		mode, _ := hermesModeIn(path, name)
 		p, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(v), "/"), hermesBase(gw, mode))
 		if ok && p != "" && loopbackWithPath(strings.TrimSuffix(p, "/")) {
-			return p
-		}
-		// billion-context's prefix to the gateway where it was before its
-		// port moved: kept in front of where it is now (#7846)
-		if p := biliToMagpie(v); p != "" {
 			return p
 		}
 	}
@@ -778,13 +771,12 @@ func hermesBack(at place, dir, ref string) error {
 }
 
 type hermesProviderEntry struct {
-	Name           string            `yaml:"name"`
-	BaseURL        string            `yaml:"base_url"`
-	APIKey         string            `yaml:"api_key"`
-	APIMode        string            `yaml:"api_mode"`
-	Headers        map[string]string `yaml:"extra_headers"`
-	Models         []string          `yaml:"models"`
-	DiscoverModels *bool             `yaml:"discover_models,omitempty"`
+	Name    string            `yaml:"name"`
+	BaseURL string            `yaml:"base_url"`
+	APIKey  string            `yaml:"api_key"`
+	APIMode string            `yaml:"api_mode"`
+	Headers map[string]string `yaml:"extra_headers"`
+	Models  []string          `yaml:"models"`
 }
 
 // hermesAnthropicID is magpie's second entry under providers: the gateway
@@ -800,15 +792,8 @@ type hermesProviderEntry struct {
 // Anthropic-compatible gateway").
 const hermesAnthropicID = magpieID + "-anthropic"
 
-// hermesProviderName is the provider entry name Hermes reads after its
-// optional custom: prefix.
-func hermesProviderName(p string) string { return strings.TrimPrefix(p, "custom:") }
-
 // hermesOurs is whether a model.provider is one of magpie's entries
-func hermesOurs(p string) bool {
-	p = hermesProviderName(p)
-	return p == magpieID || p == hermesAnthropicID
-}
+func hermesOurs(p string) bool { return p == magpieID || p == hermesAnthropicID }
 
 // hermesMode is each entry's api_mode as magpie writes it
 var hermesMode = map[string]string{magpieID: "chat_completions", hermesAnthropicID: "anthropic_messages"}
@@ -875,7 +860,6 @@ func hermesProviderAt(gw string) hermesProviderEntry {
 	return hermesProviderEntry{
 		Name: magpieID, BaseURL: hermesBase(gw, "chat_completions"), APIKey: keyAt(gw), APIMode: "chat_completions",
 		Headers: map[string]string{"User-Agent": "hermes-agent"}, Models: ms,
-		DiscoverModels: new(bool),
 	}
 }
 
@@ -973,18 +957,16 @@ func hermesPut(at place, path string, add bool) error {
 // hermesReroute puts a model on one of magpie's entries in the config at
 // path under the one that serves it now: a Claude model magpie had put
 // under "magpie" goes under "magpie-anthropic" on the next sync, and back
-// when it is no longer served best on Messages. So does a side task's
-// (hermesAuxReroute).
+// when it is no longer served best on Messages.
 func hermesReroute(path string) error {
 	m := hermesModelOf(path)
-	if hermesOurs(m.Provider) && m.Default != "" {
-		if to := hermesRoute(path, m.Default); to != m.Provider {
-			if err := edit.SetYAML(path, edit.KV{Path: "model.provider", Value: to}); err != nil {
-				return err
-			}
-		}
+	if !hermesOurs(m.Provider) || m.Default == "" {
+		return nil
 	}
-	return hermesAuxReroute(path)
+	if to := hermesRoute(path, m.Default); to != m.Provider {
+		return edit.SetYAML(path, edit.KV{Path: "model.provider", Value: to})
+	}
+	return nil
 }
 
 // hermesUnwireEntries takes magpie's entries out of the config at path
@@ -1013,11 +995,6 @@ func hermesUnwireEntries(path string) error {
 // which e was given).
 func hermesKept(at place, path, name string, e hermesProviderEntry) any {
 	e.APIKey = hermesKeptKey(at, path, name, e.APIKey)
-	// Default a missing discovery setting only, keeping the user's value
-	// through yamlKept, including Hermes's string spellings
-	if _, ok := edit.GetYAMLText(path, "providers."+name+".discover_models"); ok {
-		e.DiscoverModels = nil
-	}
 	if n, ok := edit.GetYAML(path, "providers."+name+".name"); ok && strings.TrimSpace(n) != "" {
 		e.Name = n
 	}

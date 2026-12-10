@@ -25,9 +25,9 @@ func fakes(t *testing.T, list []*agent.Agent, isWired map[string]bool, failing m
 	wasAgents, wasWired, wasDisconnect := agents, wired, disconnectOne
 	wasFailover, wasLeftovers, wasPort, wasRestart := endFailover, endLeftovers, portRollouts, restartCodexApp
 	wasService, wasAutostart, wasShortcut, wasScheme, wasPII, wasExe := removeService, autostartOff, removeShortcut, removeScheme, endPII, executable
-	wasForget, wasTwin := forgetInstall, leaveTwin
+	wasForget := forgetInstall
 	t.Cleanup(func() {
-		forgetInstall, leaveTwin = wasForget, wasTwin
+		forgetInstall = wasForget
 		agents, wired, disconnectOne = wasAgents, wasWired, wasDisconnect
 		endFailover, endLeftovers, portRollouts, restartCodexApp = wasFailover, wasLeftovers, wasPort, wasRestart
 		removeService, autostartOff, removeShortcut, removeScheme, endPII, executable = wasService, wasAutostart, wasShortcut, wasScheme, wasPII, wasExe
@@ -44,7 +44,6 @@ func fakes(t *testing.T, list []*agent.Agent, isWired map[string]bool, failing m
 	}
 	endFailover = func() (bool, error) { did = append(did, "failover"); return true, nil }
 	endLeftovers = func() (bool, error) { did = append(did, "leftovers"); return false, nil }
-	leaveTwin = func() (bool, error) { did = append(did, "claude magpie"); return false, nil }
 	portRollouts = func(time.Duration) { did = append(did, "rollouts") }
 	restartCodexApp = func(context.Context, time.Duration) (int, bool, error) {
 		did = append(did, "codex app")
@@ -94,7 +93,7 @@ func TestRunOrder(t *testing.T) {
 
 	r := Run(context.Background())
 
-	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "install folder", "failover", "disconnect codex", "disconnect claude", "claude magpie", "leftovers", "rollouts", "codex app"}
+	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "install folder", "failover", "disconnect codex", "disconnect claude", "leftovers", "rollouts", "codex app"}
 	if !slices.Equal(*did, want) {
 		t.Fatalf("did %q, want %q", *did, want)
 	}
@@ -112,19 +111,6 @@ func TestRunOrder(t *testing.T) {
 	}
 }
 
-// Orca's Disconnect is refused while it runs the user's own Codex
-// (agent.FollowsError, eerttreeeert on X); uninstalling disconnects that
-// Codex too, which takes Orca off, so it is no failure.
-func TestRunPassesAnAgentThatFollows(t *testing.T) {
-	orca := &agent.Agent{ID: "orca", Name: "Orca"}
-	codex := &agent.Agent{ID: "codex", Name: "Codex"}
-	fakes(t, []*agent.Agent{orca, codex}, map[string]bool{"orca": true, "codex": true}, map[string]error{"orca": &agent.FollowsError{App: "Orca", Agents: []string{"Codex"}}})
-	r := KeepData(context.Background())
-	if r.Failed() || len(r.Agents) != 2 {
-		t.Fatalf("report: %+v", r)
-	}
-}
-
 // KeepData, for install.sh --uninstall, does Run's agents and system and
 // leaves magpie's files for a magpie installed again.
 func TestKeepData(t *testing.T) {
@@ -135,7 +121,7 @@ func TestKeepData(t *testing.T) {
 
 	r := KeepData(context.Background())
 
-	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "install folder", "failover", "disconnect codex", "claude magpie", "leftovers", "rollouts", "codex app"}
+	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "install folder", "failover", "disconnect codex", "leftovers", "rollouts", "codex app"}
 	if !slices.Equal(*did, want) {
 		t.Fatalf("did %q, want %q", *did, want)
 	}
@@ -208,38 +194,6 @@ func TestRunTakesCodexLeftovers(t *testing.T) {
 	})
 }
 
-// Claude Magpie.app goes with magpie, Claude Desktop connected or not
-// (Armitage on Discord: it stayed in Spotlight), and is said; one that
-// can't go is said too.
-func TestRunTakesClaudeMagpie(t *testing.T) {
-	t.Run("taken", func(t *testing.T) {
-		did := fakes(t, nil, map[string]bool{}, nil)
-		r := Run(context.Background())
-		if !slices.Contains(*did, "claude magpie") {
-			t.Fatalf("Claude Magpie not asked after: %q", *did)
-		}
-		if slices.ContainsFunc(r.System, func(d Done) bool { return d.What == "Claude Magpie" }) {
-			t.Fatalf("none there, yet said: %+v", r.System)
-		}
-		leaveTwin = func() (bool, error) { return true, nil }
-		r = Run(context.Background())
-		if !slices.Contains(r.Says(), "✓ removed Claude Magpie") {
-			t.Fatalf("says %q", r.Says())
-		}
-	})
-	t.Run("failed", func(t *testing.T) {
-		fakes(t, nil, map[string]bool{}, nil)
-		leaveTwin = func() (bool, error) { return true, errors.New("Claude Magpie is still running") }
-		r := Run(context.Background())
-		if !r.Failed() {
-			t.Fatal("not failed")
-		}
-		if says := strings.Join(r.Says(), "\n"); !strings.Contains(says, "! removed Claude Magpie: Claude Magpie is still running") {
-			t.Fatalf("says:\n%s", says)
-		}
-	})
-}
-
 // Skills and servers the user's agents use from the Library stay; the
 // rest of magpie's folder goes.
 func TestDataKeepsLibraryInUse(t *testing.T) {
@@ -262,14 +216,8 @@ func TestDataKeepsLibraryInUse(t *testing.T) {
 		t.Fatalf("kept %+v", r.Kept)
 	}
 
-	// an empty Library goes with the rest, a download or an install
-	// left in its hidden folders too: magpie's, not the user's
+	// an empty Library goes with the rest
 	os.RemoveAll(filepath.Join(library.Dir(), "skills", "docx"))
-	for _, d := range []string{".downloads/magpie-skill-1/skills/pdf", ".installing/pdf"} {
-		if err := os.MkdirAll(filepath.Join(library.Dir(), filepath.FromSlash(d)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
 	r = &Report{}
 	Data(r)
 	if !gone(t, appdir.Config()) || len(r.Kept) != 0 {

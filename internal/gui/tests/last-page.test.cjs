@@ -11,7 +11,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { recordNavigationErrors } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
@@ -66,7 +65,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [];
-      recordNavigationErrors(page, engine, errors);
+      page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", server());
 
       // first time: Agents, the first page
@@ -108,7 +107,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       gp.setDefaultTimeout(5000);
       gp.setDefaultNavigationTimeout(60000);
       const gerr = [];
-      recordNavigationErrors(gp, engine, gerr);
+      gp.on("pageerror", (e) => gerr.push(e.message));
       await gp.route("**/*", server({ web: true, gateway: true }));
       await open(gp, BASE, "providers", `${where} gateway: first open`);
       for (const v of ["agents"]) {

@@ -44,19 +44,10 @@ import (
 
 var (
 	// strategyLimit is how long a strategy may take, waiting for the
-	// module's runtime included, before its pool is tried in listed order.
-	// Wall-clock, like requestLimit, so far past what one takes: on
-	// Windows with every thread busy (64 busy processes, 32 threads), a
-	// strategy that sorts 8 seats in microseconds was held up to 762ms,
-	// and at 20ms 5 of 8000 orders were cut short, each sending the
-	// request to another account than the strategy chose, past the
-	// prompt cache it had there. A request would rather wait than go to
-	// an account whose cache it doesn't have, so it has room past that
-	// too (ZoeCats asked for more after 2s): a stuck strategy costs each
-	// request this long, which the Plugins page's failures show.
-	strategyLimit = 5 * time.Second
+	// module's runtime included, before its pool is tried in listed order
+	strategyLimit = 20 * time.Millisecond
 	// usageLimit is how long onUsage may take with one row
-	usageLimit = time.Second
+	usageLimit = 250 * time.Millisecond
 	// usageQueue is how many rows wait for onUsage before more are dropped
 	usageQueue = 1024
 )
@@ -415,7 +406,6 @@ func (o *observer) Serve() (stop func()) {
 	o.mu.Lock()
 	o.queue = q
 	o.mu.Unlock()
-	live.Store(o)
 	written := filememo.Written() // before the look, so a write made during it isn't missed
 	o.refresh()
 	wg.Add(2)
@@ -468,7 +458,6 @@ func (o *observer) Serve() (stop func()) {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			live.CompareAndSwap(o, nil)
 			close(done)
 			wg.Wait()
 			o.mu.Lock()
@@ -478,10 +467,6 @@ func (o *observer) Serve() (stop func()) {
 		})
 	}
 }
-
-// live is the observer serving now, which Routings brings up to date
-// before it answers.
-var live atomic.Pointer[observer]
 
 // refresh serves the set in force now, when it isn't served yet.
 func (o *observer) refresh() {
@@ -522,14 +507,8 @@ type Routing struct {
 
 // Routings are the strategies of the modules loaded that this process's
 // router serves now: none while plugins/middleware is off or the gateway
-// isn't served here. The set in force is served first: the observer
-// serves it once it hears the write, so a picker drawn just after a
-// plugin was installed or switched on left its routings out until the
-// page was read again (guhailin3 on X).
+// isn't served here.
 func Routings() []Routing {
-	if o := live.Load(); o != nil {
-		o.refresh()
-	}
 	out := []Routing{}
 	for _, m := range current().list {
 		for _, st := range m.strats {

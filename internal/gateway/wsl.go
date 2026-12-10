@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -146,8 +145,14 @@ func viaPeer(peer, local net.Addr) bool {
 // ownIP: this computer has ip on one of its interfaces now. A var for the
 // tests.
 var ownIP = func(ip net.IP) bool {
-	a, ok := netip.AddrFromSlice(ip)
-	return ok && slices.Contains(ownAddrs(), a.Unmap())
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
+		n, ok := a.(*net.IPNet)
+		return ok && n.IP.Equal(ip)
+	})
 }
 
 // wslKeyPrefix starts the WSL key. Neither sk-magpie- (a named gateway

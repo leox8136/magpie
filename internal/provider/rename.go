@@ -122,12 +122,9 @@ func Rename(from, to string) error {
 		}
 	}
 	if changed {
-		if err := settings.Save(s); err != nil {
-			return err
-		}
+		return settings.Save(s)
 	}
-	// and the gateway keys, the memory reader and the automatic picks
-	return renamedElsewhere(from, to)
+	return nil
 }
 
 // mapModelRefs gives every model ref the file keeps for routing — the
@@ -155,9 +152,6 @@ func mapModelRefs(f *file, to func(string) string) {
 		for k, m := range g.Ultra {
 			g.Ultra[k] = to(m)
 		}
-		for k, m := range g.Standard {
-			g.Standard[k] = to(m)
-		}
 		for k, m := range g.Placed {
 			g.Placed[k] = to(m)
 		}
@@ -169,9 +163,8 @@ func mapModelRefs(f *file, to func(string) string) {
 		}
 		g.Weights = renamedWeights(g.Weights, to)
 		g.EffortMaps = renamedEffortMaps(g.EffortMaps, to)
-		g.MapClassifiers(to)
+		g.Classifier = to(g.Classifier)
 		g.Pick = to(g.Pick)
-		g.Review = to(g.Review)
 	}
 }
 

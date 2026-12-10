@@ -170,13 +170,7 @@ func lookPath(name string) (string, error) {
 	if hung != nil && !strings.ContainsAny(name, `/\`) {
 		return lookIn(name, dirs)
 	}
-	p, err := execLookPath(name)
-	if err == nil && notTool(name, p) && !strings.ContainsAny(name, `/\`) {
-		// another app's program of the same name (Claude Desktop's
-		// claude.exe): the tool may be in a folder after it
-		return lookIn(name, dirs)
-	}
-	return p, err
+	return execLookPath(name)
 }
 
 // forgetListings drops the folders read.

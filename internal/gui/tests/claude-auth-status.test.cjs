@@ -29,9 +29,7 @@ const provider = {
     { user: expired.who, plan: "enterprise", on: true, lapsed: lapse },
   ] },
 };
-// Claude Code still signed in to the refused account: with another it can
-// be signed in to, its Remove signs Claude Code in to that one first, as
-// the healthy one's does (ForgetLogin's nextOnForget, canlee886 on X)
+// Claude Code still signed in to the refused account: it can't be removed
 const signedInRefused = { ...provider, account: { ...provider.account, user: expired.who, logins: [
   { user: expired.who, plan: "enterprise", active: true, on: true, lapsed: lapse },
   { user: healthy.who, plan: "max", on: true },
@@ -72,25 +70,12 @@ function serve(lang, providers = [provider]) {
   };
 }
 
-// openAt: a page of its own for each view the test looks at. A second
-// goto on one page cuts off the first one's reads (savings, passkeys,
-// update), which WebKit reports as page errors (#8955)
-async function openAt(browser, view, routes, errors) {
-  const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
-  page.on("pageerror", (e) => errors.push(e.message));
-  page.setDefaultTimeout(5000);
-  page.setDefaultNavigationTimeout(60000);
-  await page.route("**/*", routes);
-  await page.goto("http://magpie.test/?view=" + view);
-  return page;
-}
-
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
     test(`${engine} ${lang}: Claude auth failures require sign-in instead of a timed retry`, async (t) => {
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       t.after(() => browser.close());
-      let page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
+      const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.setDefaultTimeout(5000);
@@ -111,8 +96,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await steps.getByText(lang === "zh" ? /没有其他账号可以回答/ : /No other account could answer/).waitFor();
       assert((await steps.textContent()).includes(error));
 
-      await page.context().close();
-      page = await openAt(browser, "providers", serve(lang), errors);
+      await page.goto("http://magpie.test/?view=providers");
       await page.locator(".row.provider", { hasText: "Claude Code" }).first().click();
       const row = page.locator(`.editor .acc[data-account-id="${expired.who}"]`);
       await row.waitFor();
@@ -138,10 +122,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
-    test(`${engine} ${lang}: only Claude rows need a new sign-in, and the signed-in one beside another can be removed`, async (t) => {
+    test(`${engine} ${lang}: only Claude rows need a new sign-in, and the signed-in one can't be removed`, async (t) => {
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       t.after(() => browser.close());
-      let page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
+      const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.setDefaultTimeout(5000);
@@ -153,10 +137,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await own.waitFor();
       assert.equal(await own.locator(".dot").isDisabled(), true);
       await own.getByRole("button", { name: lang === "zh" ? "重新登录" : "Sign in again", exact: true }).waitFor();
-      assert.equal(await own.getByRole("button", { name: lang === "zh" ? "移除" : "Remove", exact: true }).count(), 1, "Claude Code's own account beside another has no Remove");
+      assert.equal(await own.getByRole("button", { name: lang === "zh" ? "移除" : "Remove", exact: true }).count(), 0, "Claude Code's own account can't be forgotten");
 
-      await page.context().close();
-      page = await openAt(browser, "providers", serve(lang, [signedInRefused, codex]), errors);
+      await page.goto("http://magpie.test/?view=providers");
       await page.locator(".row.provider", { hasText: "Codex" }).first().click();
       const other = page.locator('.editor .acc[data-account-id="b@example.com"]');
       await other.waitFor();

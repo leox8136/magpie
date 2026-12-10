@@ -45,11 +45,7 @@ function serve(lang, posts, st) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json(groups());
-    // only what the page sends counts: saved.js reads /api/groups/saved
-    // and the savings hint /api/groups/savings on their own clocks (#9029)
-    // the editor's dry plan of where requests would go: a read, not a save
-    if (url.pathname === "/api/groups/plan") return json({});
-    if (url.pathname.startsWith("/api/groups/") && r.request().method() !== "GET") {
+    if (url.pathname.startsWith("/api/groups/")) {
       const body = JSON.parse(r.request().postData() || "{}");
       posts.push({ path: url.pathname, body });
       if (url.pathname === "/api/groups/defaults") st.defaults = { sink: !!body.sink, firstToken: body.firstToken || 0, patience: body.patience || 0 };
@@ -137,32 +133,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }) && document.scrollingElement.scrollWidth <= document.scrollingElement.clientWidth;
       });
       assert.equal(await fits(), true, "the rows fit at " + width);
-
-      // resting on an option not picked, the row's card says what that one
-      // does, not the picked one's line (coldin04 on X); nothing is posted
-      const hint = page.locator(".set-hint.on"), sent = posts.length;
-      const says = async (row, name, want, not) => {
-        await row.locator(".opt", { hasText: new RegExp(`^${name}$`) }).hover();
-        await hint.waitFor();
-        let now = "";
-        for (const end = Date.now() + 3000; Date.now() < end; await page.waitForTimeout(25)) {
-          now = (await hint.textContent()).trim();
-          if (now.includes(want)) break;
-        }
-        assert.ok(now.includes(want), `pointing at ${name}: the card says ${JSON.stringify(now)}`);
-        assert.ok(!now.includes(not), `pointing at ${name}: the card says the picked one's ${JSON.stringify(not)} too`);
-      };
-      const toBack = await tr("One rate limited (429) while it still has quota goes to the back of the order, behind every one not rate limited since, and comes round again once those ahead of it are rate limited in turn — so the load goes round rather than back to the first each time. Out of quota, it rests as usual. Kept until magpie restarts.");
-      const keeps = await tr("One rate limited while it still has quota rests as long as the vendor asks, then takes its place in the order again.");
-      await says(sink, await tr("Keeps its place"), keeps, toBack);
-      await says(sink, await tr("Goes to the back"), toBack, keeps);
-      const waits = await tr("Every member is waited for, however long it takes to begin answering.");
-      await says(first, await tr("Wait"), waits, (await first.locator("small").textContent()).trim());
-      const gone = await tr("When every member has failed, the agent gets the last one's error at once.");
-      await says(pat, await tr("2 min"), await tr("2 min"), gone);
-      await page.mouse.move(2, 2);
-      await page.locator(".set-hint").waitFor({ state: "hidden" });
-      assert.equal(posts.length, sent, "pointing at an option posted it");
 
       // a group that sets none opens on Default, its hint saying what it follows
       await (await reach(card.locator("button", { hasText: await tr("Edit") }))).click();

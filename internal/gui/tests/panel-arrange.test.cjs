@@ -71,10 +71,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const cards = () => page.evaluate(() => [...document.querySelectorAll("#panelQuota .pq-card")].map((c) => c.dataset.card));
       const rows = () => page.evaluate(() => [...document.querySelectorAll("#panelQuota .pq-arow")].map((r) => r.dataset.key));
       const view = page.locator("#view-agents");
-      const arrange = (act) => Promise.all([
-        page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/arrange" && res.request().method() === "POST"),
-        act(),
-      ]);
       const noSideways = async () => assert(await page.evaluate(() => {
         const v = document.querySelector("#view-agents");
         return v.scrollWidth <= v.clientWidth && document.scrollingElement.scrollWidth <= innerWidth
@@ -115,9 +111,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // hide and show: the pill posts what's hidden, and doesn't scroll
       const top = await view.evaluate((v) => v.scrollTop);
-      await arrange(() => page.locator('#panelQuota .pq-arow[data-key="kimi"] .pq-show').click());
+      await page.locator('#panelQuota .pq-arow[data-key="kimi"] .pq-show').click();
       await page.waitForFunction(() => !document.querySelector('#panelQuota .pq-arow[data-key="kimi"]').classList.contains("put-away"));
-      await arrange(() => page.locator('#panelQuota .pq-arow[data-key="deepseek"] .pq-show').click());
+      await page.locator('#panelQuota .pq-arow[data-key="deepseek"] .pq-show').click();
       await page.waitForFunction(() => document.querySelector('#panelQuota .pq-arow[data-key="deepseek"]').classList.contains("put-away"));
       assert.deepEqual(posts.splice(0), [{ panelHidden: [] }, { panelHidden: ["deepseek"] }]);
       assert.equal(await view.evaluate((v) => v.scrollTop), top, "a pill's click doesn't move the page");
@@ -132,7 +128,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // Alt+arrow moves a row, the keyboard staying on its logo
       await page.locator('#panelQuota .pq-arow[data-key="claude"] .pq-ahandle').focus();
-      await arrange(() => page.keyboard.press("Alt+ArrowDown"));
+      await page.keyboard.press("Alt+ArrowDown");
       await page.waitForFunction(() => document.querySelector("#panelQuota .pq-arow")?.dataset.key === "codex");
       assert.deepEqual(await rows(), ["codex", "claude", "deepseek", "kimi"]);
       assert.deepEqual(posts.splice(0), [{ order: ["codex", "claude", "deepseek", "kimi"] }]);
@@ -144,7 +140,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
       await page.mouse.down();
       for (let i = 1; i <= 8; i++) await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2 + (to.y - from.y - 4) * i / 8);
-      await arrange(() => page.mouse.up());
+      await page.mouse.up();
       await page.waitForFunction(() => document.querySelector("#panelQuota .pq-arow")?.dataset.key === "deepseek");
       assert.deepEqual(posts.splice(0), [{ order: ["deepseek", "codex", "claude", "kimi"] }]);
 

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -9,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/testenv"
 )
 
 // TestProxyDownDoesNotRest (#381): a member whose proxy isn't listening
@@ -66,17 +66,23 @@ func TestProxyDownDoesNotRest(t *testing.T) {
 	}
 }
 
-// deadAddr is a loopback address a connect is refused at, for a proxy or
-// a provider that is down. A port just let go is handed out again at once
-// (Linux CI gave one to the next httptest server, so the "down" proxy
-// answered; #8515 another test's vendor), so it is testenv.DeadAddr, whose
-// port no listener can take while the test runs.
+// deadAddr is a loopback address nothing listens on, for a proxy that is
+// down. It is taken after the test's own servers are up and is never one of
+// theirs: a port just let go can be handed out again at once (Linux CI gave
+// the closed port to the next httptest server, so the "down" proxy answered).
 func deadAddr(t *testing.T, taken ...string) string {
 	t.Helper()
-	// a freed port isn't dead: the next listener is handed it (#8515)
-	a := testenv.DeadAddr(t)
-	if slices.Contains(taken, a) {
-		t.Fatalf("dead address %s is one of the test's servers", a)
+	for range 20 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := l.Addr().String()
+		l.Close()
+		if !slices.Contains(taken, a) {
+			return a
+		}
 	}
-	return a
+	t.Fatal("no free loopback port apart from the test's servers")
+	return ""
 }

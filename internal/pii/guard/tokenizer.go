@@ -1,14 +1,11 @@
 package guard
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
-	"math/bits"
 	"os"
 	"strings"
 	"unicode"
@@ -28,7 +25,7 @@ import (
 const vocabSize = 40003
 
 type tokenizer struct {
-	pieces  pieceIndex
+	pieces  map[string]int
 	scores  []float64
 	maxLen  int // the longest piece, in bytes
 	unk     int
@@ -91,35 +88,22 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 	if f.Model.Type != "Unigram" || len(f.Model.Vocab) != size {
 		return nil, fmt.Errorf("a %s model of %d pieces", f.Model.Type, len(f.Model.Vocab))
 	}
-	t := &tokenizer{scores: make([]float64, size), unk: f.Model.UnkID}
+	t := &tokenizer{pieces: make(map[string]int, size), scores: make([]float64, size), unk: f.Model.UnkID}
 	least := 0.0
-	room := 0
-	for _, v := range f.Model.Vocab {
-		room += max(len(v[0])-2, 0) // a JSON string's text is no longer than it
-	}
-	b = nil // f has copies of what is still needed of the file
-	var text strings.Builder
-	text.Grow(room)
-	starts := make([]uint32, 1, size+1)
 	for i, v := range f.Model.Vocab {
-		raw := v[0]
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && !bytes.ContainsAny(raw[1:len(raw)-1], "\\\"") && utf8.Valid(raw) {
-			text.Write(raw[1 : len(raw)-1])
-		} else {
-			var p string
-			if err := json.Unmarshal(raw, &p); err != nil {
-				return nil, err
-			}
-			text.WriteString(p)
+		var p string
+		if err := json.Unmarshal(v[0], &p); err != nil {
+			return nil, err
 		}
-		starts = append(starts, uint32(text.Len()))
 		if err := json.Unmarshal(v[1], &t.scores[i]); err != nil {
 			return nil, err
 		}
-		t.maxLen = max(t.maxLen, int(starts[i+1]-starts[i]))
+		if _, ok := t.pieces[p]; !ok {
+			t.pieces[p] = i
+		}
+		t.maxLen = max(t.maxLen, len(p))
 		least = min(least, t.scores[i])
 	}
-	t.pieces = newPieceIndex(text.String(), starts)
 	t.unkCost = least - 10
 	for _, a := range f.AddedTokens {
 		if a.Special {
@@ -358,69 +342,62 @@ func (t *tokenizer) transform(s string) (string, bool) {
 // tokenizers library finds it (on a tie the split found first), with a
 // run of characters no piece has as one <unk>.
 func (t *tokenizer) unigram(out []token, word []nchar) []token {
-	n := len(word)
-	if n == 0 {
-		return out
-	}
-	var atStack [64]int
-	at := atStack[:0]
-	if n+1 > len(atStack) {
-		at = make([]int, 0, n+1)
-	}
-	var bufStack [128]byte
-	buf := bufStack[:0]
+	var sb strings.Builder
+	at := make([]int, 0, len(word)+1) // byte offset of each character
 	for _, c := range word {
-		at = append(at, len(buf))
-		buf = utf8.AppendRune(buf, c.r)
+		at = append(at, sb.Len())
+		sb.WriteRune(c.r)
 	}
-	at = append(at, len(buf))
+	s := sb.String()
+	at = append(at, len(s))
+	charAt := make(map[int]int, len(at))
+	for i, b := range at {
+		charAt[b] = i
+	}
 	type node struct {
 		score float64
 		from  int
 		id    int
 		set   bool
 	}
-	var bestStack [64]node
-	var best []node
-	if n+1 <= len(bestStack) {
-		best = bestStack[:n+1]
-	} else {
-		best = make([]node, n+1)
-	}
+	best := make([]node, len(s)+1)
 	best[0].set = true
-	for ci := 0; ci < n; ci++ {
-		if !best[ci].set {
+	for ci := 0; ci < len(word); ci++ {
+		from := at[ci]
+		if !best[from].set {
 			continue
 		}
-		from := at[ci]
-		base := best[ci].score
+		base := best[from].score
 		single := false
-		for cj := ci + 1; cj <= n && at[cj]-from <= t.maxLen; cj++ {
-			id, ok := t.pieces.find(buf[from:at[cj]])
+		mb := at[ci+1] - from
+		for cj := ci + 1; cj <= len(word) && at[cj]-from <= t.maxLen; cj++ {
+			to := at[cj]
+			id, ok := t.pieces[s[from:to]]
 			if !ok {
 				continue
 			}
 			c := base + t.scores[id]
-			if nd := &best[cj]; !nd.set || c > nd.score {
-				*nd = node{c, ci, id, true}
+			if n := &best[to]; !n.set || c > n.score {
+				*n = node{c, from, id, true}
 			}
-			if cj == ci+1 {
+			if to-from == mb {
 				single = true
 			}
 		}
 		if !single {
+			to := from + mb
 			c := base + t.unkCost
-			if nd := &best[ci+1]; !nd.set || c > nd.score {
-				*nd = node{c, ci, t.unk, true}
+			if n := &best[to]; !n.set || c > n.score {
+				*n = node{c, from, t.unk, true}
 			}
 		}
 	}
-	var revStack [64]token
-	rev := revStack[:0]
-	for cj := n; cj > 0; {
-		nd := best[cj]
-		rev = append(rev, token{nd.id, word[nd.from].s, word[cj-1].e})
-		cj = nd.from
+	var rev []token
+	for to := len(s); to > 0; {
+		n := best[to]
+		a, b := charAt[n.from], charAt[to]
+		rev = append(rev, token{n.id, word[a].s, word[b-1].e})
+		to = n.from
 	}
 	for i := len(rev) - 1; i >= 0; i-- {
 		tk := rev[i]
@@ -431,58 +408,4 @@ func (t *tokenizer) unigram(out []token, word []nchar) []token {
 		out = append(out, tk)
 	}
 	return out
-}
-
-// pieceIndex is a tokenizer's pieces, each to its id: every piece's bytes
-// back to back in one string, where each starts, and an open-addressed
-// table of ids by a hash of the bytes. A piece that is there twice is the
-// first id, as the map it replaces kept. A map[string]int of the
-// embedder's 250,002 pieces held a string of its own for each and the
-// map's slots: the loaded tokenizer held 18.7 MB, and holds 7.7 MB with
-// this (BenchmarkTokenizerReal).
-type pieceIndex struct {
-	text   string
-	starts []uint32 // piece i is text[starts[i]:starts[i+1]]
-	slots  []uint32 // an id + 1; 0 is an empty slot
-	seed   maphash.Seed
-}
-
-func newPieceIndex(text string, starts []uint32) pieceIndex {
-	n := len(starts) - 1
-	x := pieceIndex{text: text, starts: starts, seed: maphash.MakeSeed()}
-	// at most three quarters full, so a miss ends after a few slots
-	x.slots = make([]uint32, 1<<bits.Len(uint(max(n+n/3, 1))))
-	mask := uint64(len(x.slots) - 1)
-	for id := range n {
-		p := text[starts[id]:starts[id+1]]
-		for i := maphash.String(x.seed, p) & mask; ; i = (i + 1) & mask {
-			if x.slots[i] == 0 {
-				x.slots[i] = uint32(id + 1)
-				break
-			}
-			if x.piece(int(x.slots[i]-1)) == p {
-				break // the first id stays
-			}
-		}
-	}
-	return x
-}
-
-func (x *pieceIndex) piece(id int) string { return x.text[x.starts[id]:x.starts[id+1]] }
-
-// find is the id of the piece whose bytes are b.
-func (x *pieceIndex) find(b []byte) (int, bool) {
-	if len(x.slots) == 0 {
-		return 0, false
-	}
-	mask := uint64(len(x.slots) - 1)
-	for i := maphash.Bytes(x.seed, b) & mask; ; i = (i + 1) & mask {
-		s := x.slots[i]
-		if s == 0 {
-			return 0, false
-		}
-		if x.piece(int(s-1)) == string(b) {
-			return int(s - 1), true
-		}
-	}
 }

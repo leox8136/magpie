@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -57,7 +59,9 @@ done
 	testenv.Program(t, filepath.Join(dir, "claude"), script)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	runsEndWithTest(t, dir)
-	logs := runLog(t)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	s := New()
 	t.Cleanup(s.subscription.abortAll)

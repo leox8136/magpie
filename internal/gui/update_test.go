@@ -16,9 +16,9 @@ import (
 )
 
 // A version downloaded and waiting for a restart gives way to a newer one
-// out since when a check is asked for (Settings' Check), and when a
-// restart asks (char1es_lu on X). With downloads on a click a restart
-// goes into the one waiting (TestRestartPutsInTheClickedDownload).
+// out since when a check is asked for (Settings' Check). A restart doesn't
+// ask, with downloads on a click too: it goes into the one waiting
+// (TestRestartPutsInTheClickedDownload).
 func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 	sandboxHome(t)
 	body := []byte("new magpie")
@@ -65,9 +65,10 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 		t.Fatalf("%+v", j)
 	}
 	t.Setenv("MAGPIE_UPDATE_FEED", srv.URL)
-	// 0.1.13 out: the restart's recheck leaves 0.1.11 with downloads on a
-	// click; with them automatic it takes 0.1.13, as a check asked for does
+	// 0.1.13 out: the restart's recheck leaves 0.1.11, with downloads on
+	// a click too; a check asked for, downloads automatic, takes 0.1.13
 	latest.Store("0.1.13")
+	u.recheck(true)
 	downloadsOnClick(t)
 	u.recheck(true)
 	if j := u.json(); j.State != "ready" || j.Latest != "0.1.11" || downloads.Load() != 1 || u.staged == "" {
@@ -78,7 +79,7 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
-	u.recheck(true)
+	u.check()
 	for u.json().State == "downloading" || u.json().State == "checking" {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -90,8 +91,9 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 // The clock's check, with a version downloaded and waiting, downloads a
 // newer one out since in its place: with downloads automatic, a version
 // magpie knows is out is downloaded at once, not when Update is clicked
-// (canlee886 on X). With downloads on a click the clock fetches nothing
-// more (iiiiiimone on X).
+// (canlee886 on X). The feed asked again before a restart leaves the one
+// waiting, which the restart goes into at once; with downloads on a click
+// the clock fetches nothing more (iiiiiimone on X).
 func TestUpdateClockFetchesNewerThanWaiting(t *testing.T) {
 	sandboxHome(t)
 	body := []byte("new magpie")
@@ -132,27 +134,21 @@ func TestUpdateClockFetchesNewerThanWaiting(t *testing.T) {
 	if j := u.json(); j.State != "ready" || j.Latest != "0.1.11" || downloads.Load() != 1 {
 		t.Fatalf("same version: %+v, %d downloads", j, downloads.Load())
 	}
-	// newer ones out, check after check: each is downloaded as it is
-	// found, once a day has passed since the last download (fetchOpen);
-	// within it the one waiting stays
-	later := holdUpdateClock(t)
-	was := "0.1.11"
+	// newer ones out, check after check: each is downloaded as it is found
 	for i, v := range []string{"0.1.12", "0.1.13"} {
 		latest.Store(v)
-		later(update.FetchEvery - time.Minute)
-		u.checkByClock()
-		if j := u.json(); j.State != "ready" || j.Latest != was || downloads.Load() != int32(i+1) || u.staged == "" {
-			t.Fatalf("%s out within a day: %+v, %d downloads", v, j, downloads.Load())
-		}
-		later(time.Minute)
 		u.checkByClock()
 		if j := u.json(); j.State != "ready" || j.Latest != v || downloads.Load() != int32(i+2) || u.staged == "" {
 			t.Fatalf("%s out: %+v, %d downloads", v, j, downloads.Load())
 		}
-		was = v
+	}
+	// the restart's recheck: the one waiting is what it goes into
+	latest.Store("0.1.14")
+	u.recheck(true)
+	if j := u.json(); j.State != "ready" || j.Latest != "0.1.13" || downloads.Load() != 3 {
+		t.Fatalf("recheck: %+v, %d downloads", j, downloads.Load())
 	}
 	// downloads on a click: the clock leaves the one waiting
-	latest.Store("0.1.14")
 	downloadsOnClick(t)
 	u.checkByClock()
 	if j := u.json(); j.State != "ready" || j.Latest != "0.1.13" || downloads.Load() != 3 || u.staged == "" {
@@ -183,17 +179,9 @@ func TestUpdateFetchDue(t *testing.T) {
 		{"downloads on a click", settings.Settings{NoAutoDownload: true}, "found", false, now, false},
 		{"never asks", settings.Settings{NoAutoUpdate: true}, "found", false, now, false},
 	} {
-		if got := fetchDue(c.s, c.state, c.retry, true, c.last, now); got != c.want {
+		if got := fetchDue(c.s, c.state, c.retry, c.last, now); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
-	}
-	// a day since the last download not out: found waits for it, and a
-	// failed download is tried again as before
-	if fetchDue(auto, "found", false, false, now, now) {
-		t.Error("found, within a day of the last download: fetched")
-	}
-	if !fetchDue(auto, "error", true, false, now.Add(-retryAfter), now) {
-		t.Error("failed half an hour ago, within a day of the last download: not tried again")
 	}
 }
 

@@ -90,15 +90,6 @@ func Tidy(p Plan) ([]Change, error) {
 			if len(fixed) > 1 {
 				continue
 			}
-			if len(fixed) == 0 && slices.ContainsFunc(ms, func(m *Memory) bool { return m.Status == Active }) {
-				// the text a merge says is the model's, and in use when a
-				// member was: a candidate's words don't get into use that
-				// way, past review and past confirmed. It waits as it is.
-				ms = slices.DeleteFunc(ms, func(m *Memory) bool { return m.Status == Candidate })
-				if len(ms) < 2 {
-					continue
-				}
-			}
 			var into *Memory
 			c := Change{Action: Merged}
 			if len(fixed) == 1 {
@@ -129,31 +120,28 @@ func Tidy(p Plan) ([]Change, error) {
 					if m.Created.Before(into.Created) {
 						into.Created = m.Created
 					}
-					passOn(into, m)
+					if m.Used.After(into.Used) {
+						into.Used = m.Used
+					}
+					into.Uses += m.Uses
 				}
 				slices.SortStableFunc(into.Sources, func(a, b Source) int { return a.At.Compare(b.At) })
 				into.Sources = keepSources(into.Sources)
 				f.Memories = append(f.Memories, into)
 				c.New = true
 			}
-			// the one kept stands for every member now: reinforced, with
-			// what a new one was given of theirs (passOn)
-			reinforce(into, t)
 			c.Into, c.Text = into.ID, into.Text
 			for _, m := range ms {
 				if m == into {
 					continue
 				}
 				c.IDs, c.Was = append(c.IDs, m.ID), append(c.Was, m.Status)
-				f.leaves(m, ByTidy)
 				m.Status, m.SupersededBy, m.Updated = Superseded, into.ID, t
 			}
-			f.tally().Updated++
 			out = append(out, c)
 		}
 		aside := func(m *Memory, why string) {
 			out = append(out, Change{Action: SetAside, IDs: []string{m.ID}, Was: []string{m.Status}, Text: m.Text, Why: why})
-			f.leaves(m, ByTidy)
 			m.Status, m.Updated = Archived, t
 		}
 		for _, s := range p.Stale {

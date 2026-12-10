@@ -164,7 +164,6 @@ func moveAccountSettings(id string, moves map[string]string) error {
 			from, to := accountKey(was), accountKey(now)
 			moved = moveKey(p.AccountProxies, from, to) || moved
 			moved = moveKey(p.AccountModels, from, to) || moved
-			moved = moveKey(p.AccountModelsSeen, from, to) || moved
 			moved = moveKey(p.AccountCaps, from, to) || moved
 			moved = moveKey(p.AccountWindowCaps, from, to) || moved
 			moved = moveKey(p.AccountWindowAmounts, from, to) || moved
@@ -327,13 +326,12 @@ func copilotAccount(cfg string) (Provider, bool) {
 	return copilotProvider(ls[0].app, ls[0].Plan), true
 }
 
-// copilotAlsoOn is the Copilot accounts in use behind the first; withOff,
-// those turned off too, marked off.
-func copilotAlsoOn(withOff bool) []Provider {
+// copilotAlsoOn is the Copilot accounts in use behind the first.
+func copilotAlsoOn() []Provider {
 	var out []Provider
 	for _, c := range copilotLogins(copilotConfigDir()) {
-		if !c.Active && (c.On || withOff) {
-			out = append(out, offIf(copilotProvider(c.app, c.Plan), !c.On))
+		if !c.Active && c.On {
+			out = append(out, copilotProvider(c.app, c.Plan))
 		}
 	}
 	return out

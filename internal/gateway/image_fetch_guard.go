@@ -145,11 +145,10 @@ func hostOf(u string) string {
 }
 
 // vendorClient downloads what a vendor answered with by URL: from public
-// addresses, and the hosts its own endpoints are at (its images and videos
-// URL among them).
+// addresses, and the hosts its own endpoints are at.
 func vendorClient(p provider.Provider) *http.Client {
 	var own []string
-	for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.MediaURL} {
+	for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini} {
 		if h := hostOf(u); h != "" {
 			own = append(own, h)
 		}
@@ -205,7 +204,7 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	// the proxy this request would take, as any other of magpie's: chosen
 	// by the name, before it is pinned to an address
-	proxy, configured, err := netproxy.ForRequest(req)
+	proxy, err := netproxy.Func(req)
 	if err != nil {
 		return nil, err
 	}
@@ -241,13 +240,7 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, errPrivateAddress
 		}
 	}
-	// A local or explicitly configured HTTP proxy may resolve the name
-	// for HTTPS CONNECT (#7869). No private-address allowance applies to
-	// this path: every address must pass the public check.
-	byName := proxy != nil && fake && onThisComputer(proxy)
-	if proxy != nil && !literal && req.URL.Scheme == "https" && (proxy.Scheme == "http" || proxy.Scheme == "https") && (configured || onThisComputer(proxy)) {
-		byName = byName || allAllowed(fetchAllow{}, addrs)
-	}
+	byName := fake && proxy != nil && onThisComputer(proxy)
 	var tc *tls.Config
 	if upstreamTLS != nil {
 		tc = upstreamTLS.Clone()

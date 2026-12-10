@@ -4,36 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
-	"net/http"
 	"strings"
-	"time"
-	"unicode"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
-
-// quotaModel is the model a reply's usage.quota says the request was
-// counted against (Usage.Counted): WorkBuddy's, which may name another than
-// the reply's chunks do (deepseek-v4.1-flash-economy for deepseek-v4.1-flash,
-// suspen on Discord). Only the usage's own quota counts, never the content;
-// "" when it names none, or what it names is not a model's name.
-func quotaModel(raw json.RawMessage) string {
-	if len(raw) == 0 || raw[0] != '{' {
-		return ""
-	}
-	var q struct {
-		Model json.RawMessage `json:"model"`
-	}
-	var s string
-	if json.Unmarshal(raw, &q) != nil || json.Unmarshal(q.Model, &s) != nil {
-		return ""
-	}
-	if s = strings.TrimSpace(s); len(s) > 128 || strings.ContainsFunc(s, unicode.IsControl) {
-		return ""
-	}
-	return s
-}
 
 // upstreamOf is the provider an aggregator's reply (a JSON body, or one
 // event of its stream) says answered behind it, "" when it says none.
@@ -199,56 +173,10 @@ func carriedError(data string) (ev Event, ok bool) {
 	}
 	code, status, said := filterRefused(data)
 	if status == 0 {
-		// the status the error names for itself (#4855), else the one
-		// its code and words stand for (#9421)
-		status = cmp.Or(namedStatusOf(r.Error), namedStatusOf(v.Error), eventStatus(data))
+		// the status the error names for itself (#4855)
+		status = cmp.Or(namedStatusOf(r.Error), namedStatusOf(v.Error))
 	}
-	return Event{Kind: KError, Text: streamErrorText(data, r.Error, v.Error), Code: code, Status: status, Said: said,
-		Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)}, true
-}
-
-// eventStatus is the status an upstream's error event (its data) stands
-// for, as the hold reads the same event relayed untranslated (eventOf):
-// the status it names for itself (namedEventStatus), else the one its
-// code, type and words stand for (streamStatus). A decoder keeps only the
-// error's message, so a translated reply was read by its message alone:
-// a Responses stream's server_is_overloaded, its message not saying
-// overloaded, failed as a 502 and was rested as any failure, where the
-// same stream relayed to a Responses client was a 529 (#9421). 0 when the
-// event is no error, a refusal (the decoder's filterRefused reads those),
-// or an error of no status of its own (eventOf's 502).
-func eventStatus(data string) int {
-	if s := namedEventStatus(data); s != 0 {
-		return s
-	}
-	kind, status, _ := eventOf("", []byte(data))
-	if kind != eventError || status == http.StatusBadGateway {
-		return 0
-	}
-	return status
-}
-
-// streamErrorCode is the vendor's own code for an upstream's error event (its
-// data), a string: its response's error's, its error's, or a Responses
-// error event's own. "" when it names none, or when the event is a
-// refusal (refused, filterRefused's code), whose code is the Event's own.
-// A client is told it as the vendor said it (#9421): a Responses client's
-// response.failed said server_error for every upstream error.
-func streamErrorCode(data, refused string) string {
-	if refused != "" {
-		return ""
-	}
-	paths := []string{"response.error.code", "error.code"}
-	if gjson.Get(data, "type").String() == "error" {
-		paths = append(paths, "code")
-	}
-	for _, path := range paths {
-		// a code is a word: a relay's sentence there is its message's
-		if c := gjson.Get(data, path); c.Type == gjson.String && c.String() != "" && len(c.String()) <= 128 && !strings.ContainsFunc(c.String(), unicode.IsSpace) {
-			return c.String()
-		}
-	}
-	return ""
+	return Event{Kind: KError, Text: streamErrorText(data, r.Error, v.Error), Code: code, Status: status, Said: said}, true
 }
 
 // streamErrorText is what an upstream's error event says: the message of
@@ -281,44 +209,6 @@ func streamErrorText(data string, errs ...json.RawMessage) string {
 		}
 	}
 	return provider.APIError([]byte(data), "the upstream reported an error")
-}
-
-// saidResets is when the limit an upstream's error event refused the
-// request for renews, as the event says it: resets_at (unix seconds) or
-// resets_in_seconds on its error, as ChatGPT's usage_limit_reached and
-// doubao-work's doubao_quota carry them. Zero when it says neither. Kept
-// as the event's Resets, the account rests till then (resetsOn), and the
-// error magpie writes in the client's own shape says it too (resetsSaid):
-// read from neither, doubao-work's monthly allowance, said in its stream
-// after reasoning, rested a quarter of an hour (aaron0x10 on X).
-func saidResets(data string, now time.Time) time.Time {
-	var v struct {
-		Error    json.RawMessage `json:"error"`
-		Response json.RawMessage `json:"response"`
-	}
-	if json.Unmarshal([]byte(data), &v) != nil {
-		return time.Time{}
-	}
-	var r struct {
-		Error json.RawMessage `json:"error"`
-	}
-	json.Unmarshal(v.Response, &r)
-	for _, raw := range []json.RawMessage{v.Error, r.Error} {
-		var e struct {
-			At int64 `json:"resets_at"`
-			In int64 `json:"resets_in_seconds"`
-		}
-		if !carries(raw) || json.Unmarshal(raw, &e) != nil {
-			continue
-		}
-		if t := time.Unix(e.At, 0); e.At > 0 && t.After(now) {
-			return t
-		}
-		if e.In > 0 {
-			return now.Add(time.Duration(e.In) * time.Second)
-		}
-	}
-	return time.Time{}
 }
 
 // carries says whether a JSON value is there and not null.

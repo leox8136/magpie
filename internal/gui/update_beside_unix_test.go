@@ -46,7 +46,7 @@ func TestUpdateInATerminalRestartsTheAppWithoutCuttingIt(t *testing.T) {
 	updates.self, _ = os.Stat(exe)
 	quit := make(chan struct{})
 	updates.autoRestart = func() bool {
-		if restartBySelf(false, false) { // the window closed
+		if restartInto(false, false, "", true, false) {
 			leave(func() { close(quit) })
 			return true
 		}

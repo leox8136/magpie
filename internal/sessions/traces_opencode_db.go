@@ -97,48 +97,31 @@ func (r *TraceReader) pollOpenCodeDB(path string, bodies bool, budget *int64) ([
 			pending = pending || more || !ok
 		}
 		// Part-only updates may refer to messages evicted from the body window.
-		// Hydrate their small headers in batches after closing the streaming cursor.
-		var missing []string
+		// Hydrate their small headers after closing the streaming rows cursor.
 		for mid, m := range state.messages {
-			if m.Role == "" {
-				missing = append(missing, mid)
-			}
-		}
-		const hydrateChunk = 200
-		for start := 0; start < len(missing); start += hydrateChunk {
-			chunk := missing[start:min(start+hydrateChunk, len(missing))]
-			args := make([]any, 1, 1+len(chunk))
-			args[0] = f.m().sid
-			for _, mid := range chunk {
-				args = append(args, mid)
-			}
-			q := `SELECT id, CASE WHEN octet_length(data)>8388608 THEN json_remove(data,'$.text','$.content') ELSE data END FROM message WHERE session_id=? AND id IN (?` +
-				strings.Repeat(",?", len(chunk)-1) + `)`
-			rows, err := db.Query(q, args...)
-			if err != nil {
+			if m.Role != "" {
 				continue
 			}
-			for rows.Next() {
-				var mid string
-				var raw []byte
-				if rows.Scan(&mid, &raw) != nil {
-					continue
-				}
+			var raw []byte
+			if db.QueryRow(`SELECT CASE WHEN length(data)>8388608 THEN json_remove(data,'$.text','$.content') ELSE data END FROM message WHERE id=? AND session_id=?`, mid, f.m().sid).Scan(&raw) == nil {
 				*budget -= int64(len(raw))
 				var doc ocTraceMessage
 				if json.Unmarshal(raw, &doc) == nil {
 					doc.ID = mid
-					doc.Content = state.messages[mid].Content
+					doc.Content = m.Content
 					normalizeOCMessage(&doc, bodies)
 					state.put(doc)
 					changed[mid] = true
 				}
 			}
-			rows.Close()
 		}
-		for id, m := range state.messages {
-			if m.Role == "assistant" && changed[m.ParentID] && state.messages[m.ParentID].Role == "user" {
-				changed[id] = true
+		for mid := range changed {
+			if state.messages[mid].Role == "user" {
+				for id, m := range state.messages {
+					if m.Role == "assistant" && m.ParentID == mid {
+						changed[id] = true
+					}
+				}
 			}
 		}
 		for mid := range changed {
@@ -146,7 +129,7 @@ func (r *TraceReader) pollOpenCodeDB(path string, bodies bool, budget *int64) ([
 			if !ok || m.Role != "assistant" {
 				continue
 			}
-			user := state.user(db, table, f.m().sid, m, bodies, budget)
+			user := state.user(db, table, m, bodies, budget)
 			if user.ID == "" {
 				continue
 			}
@@ -185,7 +168,7 @@ func (s *ocTraceState) readRows(db *sql.DB, table, kind, sid string, parts, bodi
 	if parts {
 		pos, mid = &s.part, "message_id"
 	}
-	query := fmt.Sprintf(`SELECT id, %s, %s, time_updated, octet_length(data), CASE WHEN octet_length(data) > %d THEN json_remove(data,'$.text','$.content','$.state.input','$.state.output','$.state.content','$.state.error') ELSE data END FROM %s WHERE session_id=? AND (time_updated>? OR (time_updated=? AND id>?)) ORDER BY time_updated,id LIMIT 256`, mid, kind, 8<<20, table)
+	query := fmt.Sprintf(`SELECT id, %s, %s, time_updated, length(data), CASE WHEN length(data) > %d THEN json_remove(data,'$.text','$.content','$.state.input','$.state.output','$.state.content','$.state.error') ELSE data END FROM %s WHERE session_id=? AND (time_updated>? OR (time_updated=? AND id>?)) ORDER BY time_updated,id LIMIT 256`, mid, kind, 8<<20, table)
 	rows, err := db.Query(query, sid, pos.at, pos.at, pos.id)
 	if err != nil {
 		return false, false
@@ -339,13 +322,13 @@ func (s *ocTraceState) trim() {
 	}
 }
 
-func (s *ocTraceState) user(db *sql.DB, table, sid string, m ocTraceMessage, bodies bool, budget *int64) ocTraceMessage {
+func (s *ocTraceState) user(db *sql.DB, table string, m ocTraceMessage, bodies bool, budget *int64) ocTraceMessage {
 	if user, ok := s.messages[m.ParentID]; ok && user.Role == "user" {
 		return user
 	}
 	var id string
 	var raw []byte
-	doc := `CASE WHEN octet_length(data)>8388608 THEN json_remove(data,'$.text','$.content') ELSE data END`
+	doc := `CASE WHEN length(data)>8388608 THEN json_remove(data,'$.text','$.content') ELSE data END`
 	if !bodies || *budget <= 0 {
 		doc = `json_remove(data,'$.text','$.content')`
 	}
@@ -359,7 +342,7 @@ func (s *ocTraceState) user(db *sql.DB, table, sid string, m ocTraceMessage, bod
 			role = "type"
 		}
 		// V2 has no parentID; pick the preceding user in this session only.
-		if db.QueryRow("SELECT id,"+doc+" FROM "+table+" WHERE session_id=? AND "+role+"='user' AND time_created<=? ORDER BY time_created DESC,id DESC LIMIT 1", sid, m.Time.Created).Scan(&id, &raw) != nil {
+		if db.QueryRow("SELECT id,"+doc+" FROM "+table+" WHERE session_id=(SELECT session_id FROM "+table+" WHERE id=?) AND "+role+"='user' AND time_created<=? ORDER BY time_created DESC,id DESC LIMIT 1", m.ID, m.Time.Created).Scan(&id, &raw) != nil {
 			return ocTraceMessage{}
 		}
 	}
@@ -371,7 +354,7 @@ func (s *ocTraceState) user(db *sql.DB, table, sid string, m ocTraceMessage, bod
 	user.ID, user.Role = id, "user"
 	normalizeOCMessage(&user, bodies)
 	if table == "message" && bodies && *budget > 0 {
-		rows, err := db.Query(`SELECT id,CASE WHEN octet_length(data)>8388608 THEN json_remove(data,'$.text','$.state.input','$.state.output','$.state.content','$.state.error') ELSE data END FROM part WHERE message_id=? LIMIT 4096`, id)
+		rows, err := db.Query(`SELECT id,CASE WHEN length(data)>8388608 THEN json_remove(data,'$.text','$.state.input','$.state.output','$.state.content','$.state.error') ELSE data END FROM part WHERE message_id=? LIMIT 4096`, id)
 		if err == nil {
 			defer rows.Close()
 			for *budget > 0 && rows.Next() {

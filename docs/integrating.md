@@ -47,13 +47,9 @@ Send `magpie-<your-app-id>` (`Authorization: Bearer magpie-acme`, or
 log and the routing rules that match on agents. Without it, magpie counts
 the call by the first word of your `User-Agent` (`Acme/1.4 (darwin)` is
 `Acme`); an SDK's own User-Agent (`OpenAI/JS …`, `ai-sdk/…`) would count it
-as that SDK. With an SDK's User-Agent or none, a gateway key the user made
-names the call by its own name (a key named `Home Assistant` counts as
-`Home-Assistant`); an Electron app is counted by the name its User-Agent
-gives before Chrome's, and a web page by its site. From another computer
-(Settings → Network and sharing → Share on local network) the key must be
-one of the user's gateway keys, and the User-Agent, or else the key's name,
-names your app.
+as that SDK. From another computer (Settings → Network and sharing → Share on local network) the
+key must be one of the user's gateway keys, and the User-Agent names your
+app.
 
 **Models.** `GET /v1/models` lists what the user has turned on: `id`
 (`provider/model`, or a routing group's name, which you send as it is),
@@ -65,20 +61,12 @@ it takes images. List them from there rather than shipping a list: the
 user adds and removes providers in magpie. Reasoning is asked in your
 API's own field (`reasoning_effort`, `reasoning.effort`, Anthropic's
 `thinking` or `output_config.effort`). `?format=text` gives the ids one a
-line. The list holds chat models only. Ask for image, video, embedding,
-rerank, text-to-speech and speech-to-text models with
-`?kind=image,video,embedding,rerank,speech,transcription` (or
-`?kind=chat,image`, any of them, or `?kind=all`). Each of them is marked
-`"kind": "image"`, `"video"`, `"embedding"`, `"rerank"`, `"speech"` or
-`"transcription"` and goes to `/v1/images/generations`, `/v1/videos`,
-`/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech` or
-`/v1/audio/transcriptions`, never to a chat route. Cherry Studio, which
-can't ask and tells an image or embedding model from a chat one by its
-id, is listed every kind but speech and transcription. So is a gateway
-key set to (Gateway keys › the key's menu › Advanced › Models listed, or
-`magpie gateway-key kinds <id> all`), for an app that can't ask either,
-and only the models the key may use. `GET /v1/models/{id}` finds a model
-of any kind by its id.
+line. The list holds chat models only. Ask for image and video models
+with `?kind=image,video` (or `?kind=chat,image,video`, or `?kind=all`).
+Each of them is marked `"kind": "image"` or `"kind": "video"` and goes to
+`/v1/images/generations` or `/v1/videos`, never to a chat route. Cherry
+Studio, which can't ask and tells an image model from a chat one by its
+id, is listed every kind.
 
 **A vendor's own fields.** `/v1/images/generations` and `/v1/videos`
 take OpenAI's fields and pass the others on to a vendor that takes them:
@@ -95,9 +83,7 @@ a stream as it comes. So Ark's task list is `GET
 provider added with an API key, not a subscription or sign-in. Ark's
 short paths (`images/generations`, `contents/generations/tasks[/<id>]`)
 still work under the key's base. It takes the same gateway key as every
-route, and a key held to models, accounts or a budget is refused it. A
-provider set to Select none serves no chat model here; its Ark media
-paths still work for a key picked for images and video.
+route, and a key held to models, accounts or a budget is refused it.
 
 **Optional.** Send `X-Magpie-Session: <id>` with a conversation's requests
 and `GET /v1/magpie/route?session=<id>` says which model a routing group
@@ -106,13 +92,10 @@ picked for the turn and the fallbacks it tried, before the first token
 user's subscription allowances, and `GET /v1/magpie/usage` and
 `/v1/magpie/usage/requests` the Usage page's numbers and its requests
 (with `session`, and `subagent`/`parent_agent` for a Claude Code
-subagent's call). `/v1/magpie/usage` is the gateway summary alone.
-`/v1/magpie/usage/requests?period=<period>&limit=1` returns the complete
-totals and agent split, including calls read from the agents' own session
-files, while returning one row. They answer only this machine, or another
-with a gateway key; a key held to a budget, models or accounts sees its own
-calls and routes alone, and is refused the quotas unless its owner lets it
-see those of what it may use (`magpie gateway-key quotas <id> on`, #2216;
+subagent's call). They answer only this machine, or another with a gateway
+key; a key held to a budget, models or accounts sees its own calls and
+routes alone, and is refused the quotas unless its owner lets it see
+those of what it may use (`magpie gateway-key quotas <id> on`, #2216;
 its own limit, and what holds it, is `GET /v1/magpie/limit`).
 To keep a ledger of your own, read the requests as changes with `GET
 /v1/magpie/usage/requests?cursor=start` (stable `id`s, the vendors' ids
@@ -196,10 +179,6 @@ config, so it is not how an app registers itself.
   and agent rows come from adapters in magpie's source.
 - `magpie://import` links add a *provider* (a source of models, with its
   key), not an agent or an app; see [Import links](reference.md#import-links).
-- `magpie://plugin?name=<npm package>` and a plugin page's
-  `magpie.openPlugin(name)` open the package's sheet in Plugins, where the
-  user reads it and presses Install; neither installs it. See
-  [Plugin links](reference.md#plugin-links).
 
 Questions, or an adapter you'd like to discuss first: open an issue at
 <https://github.com/yetone/magpie/issues> or ask on

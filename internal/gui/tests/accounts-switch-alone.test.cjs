@@ -8,7 +8,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { recordNavigationErrors } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
@@ -54,9 +53,8 @@ for (const engine of engines) {
         t.after(() => browser.close());
         const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
         page.setDefaultTimeout(5000);
-        page.setDefaultNavigationTimeout(60000);
         const errors = [];
-        recordNavigationErrors(page, engine, errors);
+        page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang));
         for (const [name, agent, shown] of [["Claude", "Claude Code", true], ["Codex", "Codex", true], ["Copilot", "Copilot", false]]) {
           await page.goto("http://magpie.test/?view=providers");

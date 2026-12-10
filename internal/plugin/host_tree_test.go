@@ -63,11 +63,7 @@ func TestHostEndedEndsWhatItsPluginStarted(t *testing.T) {
 				spawn += "process.exit = () => {}\nsetInterval(() => {}, 1000)\n"
 			}
 			if how == "own end" {
-				// leave once the child's child has written its pid, not
-				// after a fixed wait: ending the host ends its tree, and a
-				// test binary slow to start on a busy machine was ended
-				// before it wrote one (#5515)
-				spawn += "const waitPid = setInterval(async () => { if (await Bun.file(" + q(pidFile) + ").exists()) { clearInterval(waitPid); process.exit(3) } }, 50)\n"
+				spawn += "setTimeout(() => process.exit(3), 500)\n"
 			}
 			b, err := os.ReadFile("testdata/fake/index.js")
 			if err != nil {

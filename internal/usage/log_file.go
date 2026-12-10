@@ -1,8 +1,8 @@
 package usage
 
 import (
+	"fmt"
 	"os"
-	"strconv"
 	"time"
 )
 
@@ -20,11 +20,7 @@ func logChangeStamp(info os.FileInfo) string {
 	if c.IsZero() {
 		return ""
 	}
-	var buf [48]byte
-	b := strconv.AppendInt(buf[:0], c.Unix(), 10)
-	b = append(b, ':')
-	b = strconv.AppendInt(b, int64(c.Nanosecond()), 10)
-	return string(b)
+	return fmt.Sprintf("%d:%d", c.Unix(), c.Nanosecond())
 }
 
 func sameLogFile(a, b os.FileInfo) bool {

@@ -159,16 +159,13 @@ func relayPreset(id string) bool {
 			return d.Kind == KindRelay || d.Kind == KindPartner
 		}
 	}
-	if d := partnerPreset(id); d != nil {
-		return d.Kind == KindPartner
-	}
 	return false
 }
 
 // noProbeHosts are relays whose keys are told their balance some other
-// way, or not at all: OpenCode's Zen and Go (openCodeZen, its plan),
-// the Cline API (clineKeyCard), and Synthetic (/v2/quotas).
-var noProbeHosts = []string{"opencode.ai", "api.cline.bot", "api.synthetic.new"}
+// way, or not at all: OpenCode's Zen and Go (openCodeZen, its plan) and
+// the Cline API (clineKeyCard).
+var noProbeHosts = []string{"opencode.ai", "api.cline.bot"}
 
 // probeOrigins are the scheme and host of each base the provider names,
 // each once, leaving out a vendor's own host and a local one.
@@ -305,22 +302,19 @@ func BalanceProbeState(p Provider) (eligible, undetected bool) {
 // queries in turn, and is what was found (false: none told a balance).
 // A query that answers 200 with its field read is the one; a failure to
 // reach the relay is not kept, so the next read looks again.
-func probeBalance(ctx context.Context, p Provider) (string, bool, error) {
+func probeBalance(ctx context.Context, p Provider) (string, bool) {
 	origins := probeOrigins(p)
 	k := balanceProbeKey(origins, p.Key)
 	probed.Lock()
 	f, seen := probedLocked()[k]
 	probed.Unlock()
 	if seen && time.Now().Before(f.until) {
-		return f.url, f.url != "", nil
+		return f.url, f.url != ""
 	}
 	found, reached, refused := "", false, false
 	for _, o := range origins {
 		for _, path := range balanceProbes {
-			ok, code, err := askProbe(ctx, p, o+path)
-			if err != nil {
-				return f.url, f.url != "", err
-			}
+			ok, code := askProbe(ctx, p, o+path)
 			reached = reached || code != 0
 			if o+path == f.url && (code == http.StatusUnauthorized || code == http.StatusForbidden) {
 				refused = true
@@ -335,7 +329,7 @@ func probeBalance(ctx context.Context, p Provider) (string, bool, error) {
 		}
 	}
 	if ctx.Err() != nil {
-		return "", false, nil // cut short: nothing learnt
+		return "", false // cut short: nothing learnt
 	}
 	wait := balanceProbeMiss
 	switch {
@@ -357,15 +351,15 @@ func probeBalance(ctx context.Context, p Provider) (string, bool, error) {
 		saveProbedLocked() // a relay that was down is asked again at once
 	}
 	probed.Unlock()
-	return found, found != "", nil
+	return found, found != ""
 }
 
 // askProbe asks one relay query as balanceRead asks it, and is whether it
 // told a balance, and the status the relay answered with (0: none).
-func askProbe(ctx context.Context, p Provider, raw string) (ok bool, code int, retErr error) {
+func askProbe(ctx context.Context, p Provider, raw string) (ok bool, code int) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return false, 0, nil
+		return false, 0
 	}
 	for k, v := range AuthHeaders(p, Chat) {
 		req.Header.Set(k, v)
@@ -374,27 +368,17 @@ func askProbe(ctx context.Context, p Provider, raw string) (ok bool, code int, r
 		req.Header.Set(k, withBalanceKey(v, p.Key, false))
 	}
 	req.Header.Set("Accept", "application/json")
-	if err := balanceReadLimits.take(ctx, req.URL.String()); err != nil {
-		return false, http.StatusTooManyRequests, err
-	}
 	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
-		return false, 0, nil
+		return false, 0
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode == http.StatusTooManyRequests {
-		if err := balanceReadLimits.rateLimited(req.URL.String(), res.Header.Get("Retry-After"), b); err != nil {
-			return false, res.StatusCode, err
-		}
-	} else {
-		balanceReadLimits.clear(req.URL.String())
-	}
 	if res.StatusCode != http.StatusOK {
-		return false, res.StatusCode, nil
+		return false, res.StatusCode
 	}
 	q := p
 	q.BalanceURL, q.BalancePath = raw, ""
 	amount, err := readBalancePath(b, balancePathOf(q))
-	return err == nil && amount != "", res.StatusCode, nil
+	return err == nil && amount != "", res.StatusCode
 }

@@ -138,9 +138,9 @@ func libraryHash(name string) string {
 // an agent's copy of it was edited since magpie made it and isn't taken
 // in yet. known is false when that can't be told: magpie didn't keep the
 // hash of what it fetched (installed before it did), or the folder can't
-// be read, or it is Pending: its folder isn't the version Hash names.
+// be read.
 func (l *Library) editState(s *Skill, targets []*Target) (edited, known bool) {
-	if !s.Source.remote() || s.Hash == "" || s.Pending {
+	if !s.Source.remote() || s.Hash == "" {
 		return false, false
 	}
 	lib := skillDir(s.Name)
@@ -159,10 +159,10 @@ func (l *Library) editState(s *Skill, targets []*Target) (edited, known bool) {
 		}
 	}
 	for _, t := range targets {
-		if t.Skills == "" || t.indexed() || !s.gives(t.Agent.ID) {
+		if t.Skills == "" || t.Desktop != nil || !s.gives(t.Agent.ID) {
 			continue
 		}
-		p := skillPath(t, s.Name)
+		p := filepath.Join(t.Skills, s.Name)
 		if !ours(p, s.Name) || linked(p) {
 			continue
 		}

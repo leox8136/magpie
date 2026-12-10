@@ -71,7 +71,7 @@ func readStepcodeTOML(path string) (stepcodeTOML, error) {
 	if len(bytes.TrimSpace(b)) == 0 {
 		return out, nil
 	}
-	if err := edit.UnmarshalTOML(b, &out); err != nil {
+	if err := toml.Unmarshal(b, &out); err != nil {
 		return out, fmt.Errorf("%s: %w", path, err)
 	}
 	return out, nil
@@ -312,15 +312,7 @@ func stepcodeIn(at place) *Agent {
 	modelsPath := filepath.Join(dir, "models.json")
 	authPath := filepath.Join(dir, "auth.json")
 
-	// an api the user set for the provider or a model is theirs (#8316),
-	// kept as in Pi's own models.json (piAPIsKept; not the whole
-	// piBlockKept, whose maxTokens and session-affinity rules are another
-	// change)
-	block := theirsKept(modelsPath, "providers."+magpieID, func() any {
-		v := stepcodeProvider(at)
-		piAPIsKept(modelsPath, v)
-		return v
-	}, "models")
+	block := theirsKept(modelsPath, "providers."+magpieID, func() any { return stepcodeProvider(at) }, "models")
 	// the entries of enabledModels a sync took out (scope_gone.go)
 	gone := at.key("stepcode.scope.gone")
 

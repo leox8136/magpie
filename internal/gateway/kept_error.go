@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -40,23 +39,6 @@ func errorShape(proto provider.Protocol) int {
 // the agent compact). Every other byte is the vendor's. A body not in the client's
 // shape is rebuilt in it, as before.
 func writeVendorErrorFrom(w http.ResponseWriter, proto, upstream provider.Protocol, p provider.Provider, res *http.Response, msg string, body []byte) int {
-	// the agent is told the vendor's words first, as it said them, and
-	// magpie's after (upstreamTold); a try's held reply keeps magpie's
-	// reading, which what follows the try reads, and is told so only on
-	// its way to the agent (retell)
-	msg = cmp.Or(msg, providerError(p, res.Status, body))
-	told := upstreamTold(p.Name, res.StatusCode, res.Header, body, msg, p.IsPlugin())
-	if h := holdOf(w); h != nil {
-		h.retellAs(msg, told)
-		if bodyArrivalTimeout(res.StatusCode, body) {
-			h.arrivalError = append([]byte(nil), body...)
-		}
-		// the agent's shape drops WorkBuddy's code, which says whether
-		// another member may answer (wbModelState, #8096)
-		h.modelState = h.modelState || wbModelState(p, res.StatusCode, body)
-	} else {
-		msg = told
-	}
 	if status, ok := writeKeptError(w, proto, upstream, p, res, msg, body); ok {
 		return status
 	}
@@ -70,8 +52,8 @@ func writeKeptError(w http.ResponseWriter, proto, upstream provider.Protocol, p 
 	if shape == 0 || errorShape(upstream) != shape || !json.Valid(b) {
 		return 0, false
 	}
-	said := topGet(b, "error").Get("message")
-	if said.Type != gjson.String || !topGet(b, "error").IsObject() {
+	said := gjson.GetBytes(b, "error.message")
+	if said.Type != gjson.String || !gjson.GetBytes(b, "error").IsObject() {
 		return 0, false
 	}
 	status := res.StatusCode
@@ -139,7 +121,7 @@ func setErrorField(b []byte, name string, v any) []byte {
 		out = append(out, val...)
 		return append(out, b[f.Index+len(f.Raw):]...)
 	}
-	obj := topGet(b, "error")
+	obj := gjson.GetBytes(b, "error")
 	if !obj.IsObject() || obj.Index <= 0 {
 		return b
 	}

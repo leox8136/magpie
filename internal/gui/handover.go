@@ -14,7 +14,6 @@ import (
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/handoff"
-	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/update"
 )
@@ -111,8 +110,6 @@ func beginHandover(bundle, exe string, window bool, view string, quiet bool) boo
 	if !handsOver() {
 		return false
 	}
-	// this one runs from the copy an update moved aside now (#8280)
-	pauseReaching()
 	ho := &handover{gw: served.Load(), quit: make(chan func(), 1)}
 	if bundle != "" {
 		ho.fallback = func() error { return update.Relaunch(bundle, window, quiet) }
@@ -144,35 +141,9 @@ func beginHandover(bundle, exe string, window bool, view string, quiet bool) boo
 
 // failed gives the handover up before it began, and quits.
 func (ho *handover) failed(err error) {
-	if !ho.fail(err) {
-		ho.stay()
-		return
-	}
+	ho.fail(err)
 	(<-ho.quit)()
 }
-
-// stay lets this magpie run on: the restart's new version couldn't be
-// started either, so quitting would leave nothing running. A later
-// restart is let through again.
-//
-// The caller's quit is waited for while the handover is still pending:
-// every restart that begins one leaves on a goroutine of its own (go
-// leave(app.Quit)), and when neither start runs the handover gives up
-// at once, so that leave can come after. Found with nothing pending, it
-// quit, with nothing started to come back (#4983's case, red on ubuntu
-// CI at 6d6798ba8).
-func (ho *handover) stay() {
-	select {
-	case <-ho.quit: // the caller's quit, not made
-	case <-time.After(stayWait):
-	}
-	pending.Store(nil)
-	resumeReaching() // it goes on as the app
-}
-
-// stayWait bounds how long stay waits for the caller's quit, which
-// comes right after its beginHandover.
-var stayWait = time.Minute
 
 // leave quits once a handover under way is done, else at once.
 func leave(quit func()) {
@@ -193,19 +164,14 @@ func (ho *handover) run() {
 	c, err := ho.offer.Accept(ctx)
 	cancel()
 	if err != nil {
-		if !ho.fail(err) {
-			ho.stay()
-			return
-		}
+		ho.fail(err)
 		quit()
 		return
 	}
 	defer c.Close()
 	// the routing the new one goes on with: which account each
-	// conversation stuck to, and how each text sent was masked, so the
-	// new one sends a conversation's earlier turns as they went
+	// conversation stuck to
 	gateway.FlushSticks()
-	redact.FlushSent()
 	// the tool calls of this one's Claude Code runs, which their helper
 	// sends to the port the new one will serve, come back here
 	cbSock := filepath.Join(ho.offer.Dir(), "cb")
@@ -230,10 +196,7 @@ func (ho *handover) run() {
 			cbLn.Close()
 		}
 		retakeInstance()
-		if !ho.fail(err) {
-			ho.stay()
-			return
-		}
+		ho.fail(err)
 		quit()
 		return
 	}
@@ -290,7 +253,7 @@ var fallbackWait = 15 * time.Minute
 // fail gives the handover up: once the requests in flight have finished
 // (the restart didn't wait for them), the new version opens once this one
 // has exited, as a restart did before.
-func (ho *handover) fail(err error) bool {
+func (ho *handover) fail(err error) {
 	log.Println("update: the gateway wasn't handed over, restarting as before once its requests have finished:", err)
 	if ho.offer != nil {
 		ho.offer.Close()
@@ -299,13 +262,8 @@ func (ho *handover) fail(err error) bool {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if ferr := ho.fallback(); ferr != nil {
-		// nothing will start the new version: this one stays up
-		log.Println("update: the new version couldn't be started, this one runs on:", ferr)
-		notRestarted(ferr)
-		return false
+		log.Println("update:", ferr)
 	}
-	restartArranged.Store(true)
-	return true
 }
 
 // takeOver, in the new magpie, takes the gateway from the one that
@@ -343,24 +301,5 @@ var handedOffWait = 16 * time.Minute
 func awaitExit(pid int, most time.Duration) {
 	for deadline := time.Now().Add(most); handoffAlive(pid) && time.Now().Before(deadline); {
 		time.Sleep(200 * time.Millisecond)
-	}
-}
-
-// removeRetired is update.RemoveRetired; a test sees it called.
-var removeRetired = update.RemoveRetired
-
-// clearOnceGone removes the copy of bundle the magpie before (pid) ran
-// from, once it has exited, rather than up to 30 minutes after, at
-// KeepRetiredClear's next round: until then two versions of magpie are on
-// the disk, which macOS's local network privacy tells apart badly (#8280;
-// Apple's TN3179 and its forums say so of an app installed twice). One
-// still running past handedOffWait is left to that round.
-func clearOnceGone(pid int, bundle string) {
-	if pid == 0 || bundle == "" {
-		return
-	}
-	awaitExit(pid, handedOffWait)
-	if !handoffAlive(pid) {
-		removeRetired(bundle)
 	}
 }

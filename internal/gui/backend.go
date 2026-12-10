@@ -10,7 +10,6 @@ import (
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexrelay"
-	"github.com/yetone/magpie/internal/egress"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
@@ -30,16 +29,9 @@ var serving sync.WaitGroup
 // stopServing stops this process's gateway taking requests and returns
 // once those in flight have finished.
 func stopServing() {
-	gatewayMu.Lock()
 	endBackend()
-	gatewayMu.Unlock()
 	serving.Wait()
 }
-
-// StopServing is stopServing, for a signal Wails doesn't handle (SIGHUP:
-// the terminal the app was started from closing), so the gateway drains and
-// saves its idle Claude sessions before magpie dies of it.
-func StopServing() { stopServing() }
 
 // startBackend starts what serves the page and the agents: the gateway,
 // unless another magpie has it (then that one serves and this one only
@@ -50,14 +42,6 @@ func startBackend() (gw *gateway.Server) {
 	gateway.Window = true // the routing this process serves is shown on its page
 	gw = serveGateway()
 	go watchGateway(backendCtx, gatewayWatch)
-	// Claude's way out looked up in this process, for its editor, the
-	// line over Providers and the tray, when another magpie serves the
-	// gateway too (egress.Keep: one at a time with the gateway's)
-	go egress.Keep(backendCtx, provider.ClaudeProxies)
-	// the allowances read in the background as often as Settings › Usage
-	// › Advanced says, off unless set (Axel Burks on Discord), until a
-	// handover (reaching.go)
-	keepReaching(func(ctx context.Context) { provider.KeepQuotasRead(ctx, quotaEveryWake) })
 	// the usage log parsed now, not when the tray panel first asks for
 	// today's calls (CyberCaius)
 	go func() {
@@ -71,10 +55,6 @@ func startBackend() (gw *gateway.Server) {
 	// the compactions magpie made in Codex's threads written as Codex's
 	// own, so a thread goes on when Codex talks to OpenAI itself
 	go agent.KeepCodexRolloutsPortable(backendCtx)
-	// memory kept here as the app keeps it, magpie web's and magpie serve
-	// --web's backend too (#7399): read from conversations by the one
-	// serving the gateway
-	memoryKept = keepMemory(backendCtx, served.Load)
 	// Model lists are fetched, never compiled in: whatever the agents can see
 	// comes from the models.dev catalog plus each vendor's own /models answer.
 	// Keep both halves warm without making the user click anything.
@@ -156,9 +136,6 @@ func serveGateway() *gateway.Server {
 }
 
 func serveGatewayLocked() *gateway.Server {
-	if backendCtx.Err() != nil {
-		return nil
-	}
 	// paused by the user (gatewaypause.go): nothing serves it until resumed
 	if pausedNow() {
 		return nil

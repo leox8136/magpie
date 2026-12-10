@@ -30,7 +30,6 @@ type resumeHarness struct {
 	extra  string  // fields each request has besides its own, each with a comma after it
 	from   string  // the requests' address, "" for httptest's (another computer's)
 	who    *caller // who the requests are recorded as, as withCaller notes it; nil for none
-	ua     string  // the requests' User-Agent, "" for none
 }
 
 func newResumeHarness(t *testing.T) *resumeHarness {
@@ -101,9 +100,6 @@ done
 `
 	testenv.Program(t, filepath.Join(dir, "claude"), script)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// a run that ends reads its memory beside the request; the reading
-	// logs, so it ends with the test, not in the next test's log
-	t.Cleanup(readingsOwned(t))
 	s := New()
 	t.Cleanup(s.subscription.abortAll)
 	return &resumeHarness{t: t, s: s, p: provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}, logs: logs, config: config}
@@ -124,9 +120,6 @@ func (h *resumeHarness) ask(system string, said ...string) {
 	rec := httptest.NewRecorder()
 	var u Usage
 	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
-	if h.ua != "" {
-		r.Header.Set("User-Agent", h.ua)
-	}
 	if h.who != nil {
 		r = r.WithContext(context.WithValue(r.Context(), callerCtx{}, *h.who))
 	}
@@ -357,7 +350,7 @@ func TestClaudeOldSessionsAreSwept(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600)
 	long := time.Now().Add(-2 * idleLongest)
 	os.Chtimes(old, long, long)
-	newSubscriptionBridge().sweepSessions([]string{dir}, false)
+	newSubscriptionBridge().sweepSessions([]string{dir})
 	// The sweep removes the session's file, then its folder: wait for both.
 	gone := func(p string) bool { _, err := os.Stat(p); return os.IsNotExist(err) }
 	eventually(t, "the old session stayed", func() bool { return gone(old) && gone(filepath.Join(dir, "old")) })

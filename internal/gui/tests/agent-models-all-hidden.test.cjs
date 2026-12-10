@@ -9,7 +9,6 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { saved, currentState, redrawn } = require("./agent-models-waits.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -101,7 +100,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await pop.waitFor();
       await pop.locator(".am-hide").click();
       await pop.locator(".am-hide").click();
-      await saved(page);
+      await page.waitForTimeout(150);
       assert.equal(fx.posts.at(-1).length, 3);
       assert.equal((await hint.innerText()).trim(), w.none);
       assert.match(await shown(), /^(Connected|已接入) · (0 models|.* 里有 0 个模型)/);
@@ -110,10 +109,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // closed, the agents are drawn again from the state: the way back stays
       const before = fx.stateCalls();
-      const hiddenState = await currentState(page);
       await page.keyboard.press("Escape");
       await pop.waitFor({ state: "detached" });
-      await redrawn(page, hiddenState);
+      await page.waitForTimeout(300);
       assert(fx.stateCalls() > before, "the state is asked for again");
       await entry.waitFor();
       assert.equal((await hint.innerText()).trim(), w.none);
@@ -125,14 +123,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await showAll.innerText(), w.showAll);
       await showAll.click();
       await showAll.click();
-      await saved(page);
+      await page.waitForTimeout(150);
       assert.deepEqual(fx.posts.at(-1), []);
       assert.equal(await hint.count(), 0);
-      assert.equal(await row.locator(".ag-chip").innerText().then((s) => s.replace(/\s+/g, " ").trim()), "DeepSeek 3");
-      const shownState = await currentState(page);
+      assert.equal(await row.locator(".ag-chip").innerText().then((s) => s.replace(/\s+/g, " ")), "DeepSeek 3");
       await page.keyboard.press("Escape");
       await pop.waitFor({ state: "detached" });
-      await redrawn(page, shownState);
+      await page.waitForTimeout(300);
       assert.equal(await hint.count(), 0);
       assert.deepEqual(await scroll(), was, "no click moved the page");
       assert.deepEqual(errors, []);

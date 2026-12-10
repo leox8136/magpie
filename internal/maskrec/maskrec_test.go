@@ -9,13 +9,13 @@ import (
 	"time"
 )
 
-func sandbox(t testing.TB, now time.Time) string {
+func sandbox(t *testing.T, now time.Time) string {
 	t.Helper()
 	dir := t.TempDir()
 	oldDir, oldClock, oldOwn := Dir, clock, ownTest
 	Dir, clock, ownTest = func() string { return dir }, func() time.Time { return now }, true
 	store.mu.Lock()
-	store.days, store.snips, store.sent, store.chunks, store.sentBytes, store.last, store.pruned = nil, nil, nil, nil, 0, 0, time.Time{}
+	store.days, store.snips, store.sent, store.sentBytes, store.last, store.pruned = nil, nil, nil, 0, 0, time.Time{}
 	store.first, store.firstRead = nil, false
 	store.mu.Unlock()
 	t.Cleanup(func() { Dir, clock, ownTest = oldDir, oldClock, oldOwn })
@@ -110,30 +110,6 @@ func TestSum(t *testing.T) {
 	}
 	if rest, more := List(rs[1].Key, 2, Filter{}); len(rest) != 1 || more || rest[0].Agent != "codex" {
 		t.Fatalf("next page: %+v %v", rest, more)
-	}
-}
-
-// A reply's put-back and unresolved counts are numbers on the request,
-// summed over its days and kept on disk, so the 7/30-day page reports
-// them after a restart too (#8214).
-func TestRestoredCountsSurviveRestart(t *testing.T) {
-	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.Local)
-	sandbox(t, now)
-	resetChecked()
-	t.Cleanup(resetChecked)
-	const p = "{{API_KEY_aaaa2222}}"
-	rec, done := Hold(Record{Time: now, N: 1, Values: []Value{{Placeholder: p, Kind: "API_KEY", By: "rule", Len: 16}}})
-	done("openai", "m1")
-	Restored(rec.Key, map[string]int{p: 2}, 3)
-	if sum := Sum(7); sum.PutBack != 2 || sum.NotPutBack != 3 {
-		t.Fatalf("before restart: %d put back, %d not put back", sum.PutBack, sum.NotPutBack)
-	}
-
-	store.mu.Lock()
-	store.snips, store.days = nil, nil // after a restart: what disk has
-	store.mu.Unlock()
-	if sum := Sum(7); sum.PutBack != 2 || sum.NotPutBack != 3 {
-		t.Fatalf("after restart: %d put back, %d not put back", sum.PutBack, sum.NotPutBack)
 	}
 }
 

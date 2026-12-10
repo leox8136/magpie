@@ -8,7 +8,7 @@ import (
 )
 
 func envOf(ctx context.Context, pid int, names []string) (map[string]string, error) {
-	out, err := Ask(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid))
+	out, err := CommandContext(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return nil, err
 	}

@@ -26,9 +26,10 @@ func opencodeRegistry(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	useRegistry(t, reg.URL)
+	oldReg := npmRegistry
+	npmRegistry = reg.URL + "/"
 	versions, latests = memo{}, memo{}
-	t.Cleanup(func() { reg.Close(); versions, latests = memo{}, memo{} })
+	t.Cleanup(func() { reg.Close(); npmRegistry = oldReg; versions, latests = memo{}, memo{} })
 }
 
 // An OpenCode from its installer, in ~/.opencode/bin (OpenCode 2's

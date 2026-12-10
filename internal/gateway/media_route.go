@@ -96,10 +96,6 @@ func (sr *sideRoute) end(p provider.Provider, model string, status int, err erro
 		return
 	}
 	ms := time.Since(sr.start).Milliseconds()
-	keyID := ""
-	if p.Account == nil && p.Key != "" {
-		keyID = provider.KeyID(p.Key)
-	}
 	sr.s.trace.update(sr.tr, func(t *Route) {
 		if t.Done {
 			return
@@ -111,7 +107,7 @@ func (sr *sideRoute) end(p provider.Provider, model string, status int, err erro
 		if err != nil {
 			t.Error = err.Error()
 		}
-		t.Usage = routeUsage(t.Provider, model, keyID, u, "", "")
+		t.Usage = routeUsage(t.Provider, model, u)
 	})
 }
 

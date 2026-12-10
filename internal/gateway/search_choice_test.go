@@ -21,8 +21,7 @@ func TestSearcherChosen(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	setHome(t, t.TempDir()) // no signed-in agent searches
-	// no models.dev catalog either: the lists' models are named by
-	// their makers' rule (catalog.NameFor), m1 by its id
+	// no models.dev catalog either: the lists' models go by their ids
 	catalog.Reset()
 	t.Cleanup(catalog.Reset)
 	lists := func(ids ...string) string {
@@ -91,7 +90,7 @@ func TestSearcherChosen(t *testing.T) {
 	}
 	choose("")
 	want("ant", "claude-haiku-4-5", "")
-	if got := AutoSearcher(); got != "Anthropic · Claude Haiku 4.5" {
+	if got := AutoSearcher(); got != "Anthropic · claude-haiku-4-5" {
 		t.Errorf("auto = %q", got)
 	}
 	var ids []string
@@ -124,7 +123,7 @@ func TestSearcherChosen(t *testing.T) {
 	// a provider, with its small model
 	choose("oai")
 	want("oai", "gpt-5-mini", "")
-	if got := Searcher(); got != "OpenAI · GPT-5 mini" {
+	if got := Searcher(); got != "OpenAI · gpt-5-mini" {
 		t.Errorf("Searcher() = %q", got)
 	}
 	// a provider and a model of it
@@ -139,7 +138,7 @@ func TestSearcherChosen(t *testing.T) {
 	if err := provider.SetModelName("oai/gpt-5.5", ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := Searcher(); got != "OpenAI · GPT-5.5" {
+	if got := Searcher(); got != "OpenAI · gpt-5.5" {
 		t.Errorf("Searcher() = %q", got)
 	}
 	// a model it no longer lists: its small model

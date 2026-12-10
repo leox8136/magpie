@@ -2,9 +2,8 @@ package sessions
 
 import (
 	"bufio"
-	"encoding/binary"
+	"bytes"
 	"encoding/gob"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,72 +40,20 @@ func codexWindowPath(path string) string {
 	return filepath.Join(codexWindowDir(), hashHead(path)+".gob")
 }
 
-type codexWindowReader struct {
-	br  *bufio.Reader
-	dec *gob.Decoder // non-nil for legacy gob files
-}
-
-func (r *codexWindowReader) decodeBody(w *codexUsageState) bool {
-	if r.dec != nil {
-		return r.dec.Decode(w) == nil
-	}
-	body, err := io.ReadAll(r.br)
-	if err != nil {
-		return false
-	}
-	s, ok := decodeCodexUsageStateBin(body)
-	if !ok {
-		return false
-	}
-	*w = s
-	return true
-}
-
 // codexWindowHeadOf is the head of the window kept for path, and the
-// reader its window is read on from.
-func codexWindowHeadOf(path string) (codexWindowHead, *codexWindowReader, func(), bool) {
+// decoder its window is read on from.
+func codexWindowHeadOf(path string) (codexWindowHead, *gob.Decoder, func(), bool) {
 	var h codexWindowHead
 	in, err := os.Open(codexWindowPath(path))
 	if err != nil {
 		return h, nil, nil, false
 	}
-	br := bufio.NewReader(in)
-	peek, err := br.Peek(4)
-	if err == nil && hasBinMagic(peek, binMagicCodexWindow) {
-		var hdr [8]byte
-		if _, err := io.ReadFull(br, hdr[:]); err != nil {
-			in.Close()
-			return h, nil, nil, false
-		}
-		headLen := binary.LittleEndian.Uint32(hdr[4:])
-		if headLen > 1<<20 {
-			in.Close()
-			return h, nil, nil, false
-		}
-		var stack [256]byte
-		var hb []byte
-		if int(headLen) <= len(stack) {
-			hb = stack[:headLen]
-		} else {
-			hb = make([]byte, headLen)
-		}
-		if _, err := io.ReadFull(br, hb); err != nil {
-			in.Close()
-			return h, nil, nil, false
-		}
-		h, ok := decodeCodexWindowHeadBin(hb)
-		if !ok {
-			in.Close()
-			return h, nil, nil, false
-		}
-		return h, &codexWindowReader{br: br}, func() { in.Close() }, true
-	}
-	dec := gob.NewDecoder(br)
+	dec := gob.NewDecoder(bufio.NewReader(in))
 	if dec.Decode(&h) != nil {
 		in.Close()
 		return h, nil, nil, false
 	}
-	return h, &codexWindowReader{dec: dec}, func() { in.Close() }, true
+	return h, dec, func() { in.Close() }, true
 }
 
 func (h codexWindowHead) of(s *state) bool {
@@ -129,13 +76,13 @@ func codexWindowed(f file, old *state) *state {
 	if f.agent != "codex" || old == nil || old.Codex != nil {
 		return old
 	}
-	h, rd, done, ok := codexWindowHeadOf(f.path)
+	h, dec, done, ok := codexWindowHeadOf(f.path)
 	if !ok {
 		return old
 	}
 	defer done()
 	var w codexUsageState
-	if !h.of(old) || !rd.decodeBody(&w) {
+	if !h.of(old) || dec.Decode(&w) != nil {
 		return old
 	}
 	c := *old
@@ -169,24 +116,19 @@ func writeCodexWindows(files map[string]*state) {
 			keep[name], written[path] = true, s
 			continue
 		}
-		bp := getBinBuf()
-		encoded, ok := appendCodexWindowBin(*bp, codexWindowHead{Version: codexWindowVersion, Parser: parseVersions["codex"], Size: s.Size, Off: s.Off, ContentHash: s.ContentHash.String()}, s.Codex)
-		if !ok {
-			putBinBuf(bp)
+		var data bytes.Buffer
+		enc := gob.NewEncoder(&data)
+		if enc.Encode(codexWindowHead{Version: codexWindowVersion, Parser: parseVersions["codex"], Size: s.Size, Off: s.Off, ContentHash: s.ContentHash.String()}) != nil || enc.Encode(s.Codex) != nil {
 			continue
 		}
-		*bp = encoded
 		if os.MkdirAll(dir, 0o700) != nil {
-			putBinBuf(bp)
 			return
 		}
 		out, err := os.CreateTemp(dir, "window-*.tmp")
 		if err != nil {
-			putBinBuf(bp)
 			return
 		}
-		_, err = out.Write(encoded)
-		putBinBuf(bp)
+		_, err = out.Write(data.Bytes())
 		if closeErr := out.Close(); err == nil {
 			err = closeErr
 		}

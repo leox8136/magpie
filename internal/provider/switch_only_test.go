@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,20 +156,9 @@ func TestClaudeSwitchOnlyServesNothingAndStillSwitches(t *testing.T) {
 		}
 		return false
 	}
-	kept := func() []string {
-		t.Helper()
-		var ids []string
-		for _, e := range KeptToAgent() {
-			ids = append(ids, e.ID)
-		}
-		return ids
-	}
 	p, err := Find("claude")
 	if err != nil || !p.On() || p.KeptToAgent() || !served() {
 		t.Fatalf("before: %+v %v, served %v", p, err, served())
-	}
-	if ids := kept(); len(ids) != 0 {
-		t.Fatalf("served, yet said as kept to Claude Code: %v", ids)
 	}
 	if err := SetSwitchOnly("claude", true); err != nil {
 		t.Fatal(err)
@@ -181,10 +169,6 @@ func TestClaudeSwitchOnlyServesNothingAndStillSwitches(t *testing.T) {
 	}
 	if served() {
 		t.Error("the catalog still serves the Claude accounts")
-	}
-	// a model picker's search says why they aren't offered (Zaneyunlive on X)
-	if ids := kept(); !slices.Contains(ids, "claude/claude-sonnet-5") {
-		t.Errorf("kept to Claude Code, KeptToAgent gives %v", ids)
 	}
 	if _, _, ok := Resolve("claude/claude-sonnet-5"); ok {
 		t.Error("claude/claude-sonnet-5 resolves kept to Claude Code")
@@ -218,9 +202,6 @@ func TestClaudeSwitchOnlyServesNothingAndStillSwitches(t *testing.T) {
 	}
 	if p, _ := Find("claude"); !p.On() || !served() {
 		t.Fatalf("off again: %+v, served %v", p, served())
-	}
-	if ids := kept(); len(ids) != 0 {
-		t.Errorf("off again, still said as kept: %v", ids)
 	}
 	if _, off := SwitchedOff("claude/claude-sonnet-5"); off {
 		t.Error("still refused as switched off")

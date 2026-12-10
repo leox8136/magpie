@@ -154,11 +154,9 @@ func cacheTTL(cc map[string]string) string {
 // "" for one that marks nothing. A Claude bridge run started for it keeps
 // its cache that long (runTTLFor): the client's Claude Code marks as its
 // user picked, an hour only when asked (Linka, a Docker magpie's relay
-// writing an hour's cache for a Mac set to 5m). bare: the five minutes
-// come only from marks that name no ttl, which are a pick only as Claude
-// Code writes one (bareMarksNoPick, #8260).
-func askedCacheTTL(a *aRequest) (ttl string, bare bool) {
-	named := ""
+// writing an hour's cache for a Mac set to 5m).
+func askedCacheTTL(a *aRequest) string {
+	ttl := ""
 	take := func(raw json.RawMessage) {
 		if len(raw) == 0 || ttl == "1h" {
 			return
@@ -171,9 +169,6 @@ func askedCacheTTL(a *aRequest) (ttl string, bare bool) {
 		case "5m", "1h":
 			if ttl == "" || t == "1h" {
 				ttl = t
-			}
-			if cc["ttl"] != "" {
-				named = t
 			}
 		}
 	}
@@ -207,21 +202,7 @@ func askedCacheTTL(a *aRequest) (ttl string, bare bool) {
 			}
 		}
 	}
-	return ttl, ttl == "5m" && named == ""
-}
-
-// bareMarksNoPick reports whether req's marks ask five minutes only by
-// naming no ttl, from a client whose marks say no pick by that: one that
-// isn't Claude Code and didn't opt in to place its own (X-Magpie-Cache-
-// Marks). Claude Code names a ttl only for an hour, so its bare marks may
-// be its user's 5m pick (Linka); another client's are the API's default,
-// written by whoever wrote the client, and its run keeps Claude Code's own
-// subscription default, an hour, or this computer's pick (claudeRunTTL).
-// freebattle (#8260, wingxcn on X): a desktop assistant's
-// {"type":"ephemeral"} gave every run CLAUDE_CODE_PROMPT_CACHE_TTL=5m, and
-// a chat paused past five minutes wrote its whole prompt again.
-func bareMarksNoPick(r *http.Request, req *Request) bool {
-	return req.bareTTL && req.clientCache == nil && !claudeCodeAsks(r) && callerOf(r).agent != "claude"
+	return ttl
 }
 
 func renderedCacheBlock(b aBlock) bool {

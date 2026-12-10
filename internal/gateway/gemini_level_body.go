@@ -45,30 +45,13 @@ func geminiLevelBody(p provider.Provider, proto provider.Protocol, model string,
 	if !bodyHas(body, `"thinking`) && !bodyHas(body, `"reasoning_effort"`) && !bodyHas(body, `"output_config"`) {
 		return body
 	}
-	// only the four members read here are decoded: the rest of the body,
-	// the whole conversation, was decoded into maps on every request to
-	// such a model and encoded again whenever a level changed, ~7% of all
-	// a busy gateway allocated
-	var tops map[string]json.RawMessage
-	if decodeJSONView(body, &tops) != nil || tops == nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var top map[string]any
+	if dec.Decode(&top) != nil {
 		return body
 	}
-	top := map[string]any{}
-	for _, k := range [...]string{"thinking", "output_config", "reasoning_effort", "extra_body"} {
-		raw, ok := tops[k]
-		if !ok {
-			continue
-		}
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		var v any
-		if dec.Decode(&v) != nil {
-			return body
-		}
-		top[k] = v
-	}
 	fields := map[string]any{}
-	efforts := p.Efforts(model)
 	switch proto {
 	case provider.Anthropic:
 		th, _ := top["thinking"].(map[string]any)
@@ -91,12 +74,12 @@ func geminiLevelBody(p provider.Provider, proto provider.Protocol, model string,
 				if oc == nil {
 					oc = map[string]any{}
 				}
-				oc["effort"] = geminiLevelForEfforts(m, level, efforts)
+				oc["effort"] = geminiLevelFor(m, level)
 				fields["output_config"] = oc
 			}
 		case "adaptive":
 			if said != "" {
-				if fit := geminiLevelForEfforts(m, said, efforts); fit != said {
+				if fit := geminiLevelFor(m, said); fit != said {
 					oc["effort"] = fit
 					fields["output_config"] = oc
 				}
@@ -104,7 +87,7 @@ func geminiLevelBody(p provider.Provider, proto provider.Protocol, model string,
 		}
 	case provider.Chat:
 		if e, ok := top["reasoning_effort"].(string); ok && e != "" {
-			if fit := geminiLevelForEfforts(m, e, efforts); fit != e {
+			if fit := geminiLevelFor(m, e); fit != e {
 				fields["reasoning_effort"] = fit
 			}
 		}
@@ -134,7 +117,7 @@ func geminiLevelBody(p provider.Provider, proto provider.Protocol, model string,
 				// at low, which every Gemini 3 text model takes
 				tc["thinking_level"] = "low"
 			default:
-				tc["thinking_level"] = geminiLevelForEfforts(m, effortOfBudget(int(b)), efforts)
+				tc["thinking_level"] = geminiLevelFor(m, effortOfBudget(int(b)))
 			}
 		}
 		if changed {
@@ -146,78 +129,7 @@ func geminiLevelBody(p provider.Provider, proto provider.Protocol, model string,
 	if len(fields) == 0 {
 		return body
 	}
-	return withTopMembers(body, fields)
-}
-
-// withTopMembers is withFields(body, fields) for body, a valid JSON
-// object: each field's member is given its value where body has it and
-// is added first where it hasn't, every other byte as it came, where
-// withFields decodes and encodes the whole of it.
-func withTopMembers(body []byte, fields map[string]any) []byte {
-	raw := trimJSON(body)
-	set := make(map[string][]byte, len(fields))
-	grow := 0
-	for k, v := range fields {
-		var b bytes.Buffer
-		enc := json.NewEncoder(&b)
-		enc.SetEscapeHTML(false) // as withFields writes them
-		if enc.Encode(v) != nil {
-			return body
-		}
-		set[k] = bytes.TrimSuffix(b.Bytes(), []byte("\n"))
-		grow += len(k) + b.Len() + 4
-	}
-	// where body has each member: found first, so the body is copied once
-	type span struct {
-		v0, v1 int
-		val    []byte
-	}
-	var at []span
-	found := make(map[string]bool, len(set))
-	ok := true
-	eachMemberAt(raw, func(k0, k1, v0, v1 int) bool {
-		name, named := unquoteJSON(raw[k0:k1])
-		if !named {
-			ok = false
-			return false
-		}
-		if v, has := set[name]; has {
-			at = append(at, span{v0, v1, v})
-			found[name] = true
-		}
-		return true
-	})
-	if !ok {
-		return withFields(body, fields)
-	}
-	var missing []string
-	for k := range set {
-		if !found[k] {
-			missing = append(missing, k)
-		}
-	}
-	slices.Sort(missing)
-	out := make([]byte, 0, len(raw)+grow)
-	last := 0
-	if len(missing) > 0 {
-		out = append(out, '{')
-		for i, k := range missing {
-			if i > 0 {
-				out = append(out, ',')
-			}
-			q, _ := json.Marshal(k)
-			out = append(append(append(out, q...), ':'), set[k]...)
-		}
-		if raw[skipJSONSpace(raw, 1)] != '}' {
-			out = append(out, ',') // before the members body had
-		}
-		last = 1
-	}
-	for _, s := range at {
-		out = append(append(out, raw[last:s.v0]...), s.val...)
-		last = s.v1
-	}
-	return append(out, raw[last:]...)
+	return withFields(body, fields)
 }
 
 // geminiLevelFor is effort as a Gemini 3 or later model takes it: the
@@ -228,12 +140,6 @@ func withTopMembers(body []byte, fields map[string]any) []byte {
 // hasn't turns it away by name and is asked again at its lowest
 // (geminiRefusedLevel).
 func geminiLevelFor(model, effort string) string {
-	return geminiLevelForEfforts(model, effort, nil)
-}
-
-// geminiLevelForEfforts fits effort using the provider's levels when known,
-// falling back to catalog.EffortsOf.
-func geminiLevelForEfforts(model, effort string, efforts []string) string {
 	level := strings.ToLower(strings.TrimSpace(effort))
 	if level == "none" {
 		return "low"
@@ -243,12 +149,8 @@ func geminiLevelForEfforts(model, effort string, efforts []string) string {
 			level = l
 		}
 	}
-	ls := efforts
-	if len(ls) == 0 {
-		ls = catalog.EffortsOf(model)
-	}
-	if len(ls) > 0 {
-		ls = slices.DeleteFunc(slices.Clone(ls), func(l string) bool { return l == "none" })
+	if ls := catalog.EffortsOf(model); len(ls) > 0 {
+		ls = slices.DeleteFunc(ls, func(l string) bool { return l == "none" })
 		if len(ls) > 0 {
 			return catalog.NearestEffort(level, ls)
 		}

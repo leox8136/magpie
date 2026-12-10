@@ -123,14 +123,6 @@ func (s *sseWriter) comment(text string) {
 // event writes one event; a JSON-marshallable value or a raw string.
 func (s *sseWriter) event(name string, v any) {
 	s.begin()
-	s.w.Write(sseBytes(name, v))
-	s.flush()
-	s.wrote = time.Now()
-}
-
-// sseBytes is one event's bytes as the stream carries them: v is a
-// JSON-marshallable value or a raw string.
-func sseBytes(name string, v any) []byte {
 	var b bytes.Buffer
 	if name != "" {
 		b.WriteString("event: ")
@@ -150,5 +142,7 @@ func sseBytes(name string, v any) []byte {
 		b.Write(j)
 	}
 	b.WriteString("\n\n")
-	return b.Bytes()
+	s.w.Write(b.Bytes())
+	s.flush()
+	s.wrote = time.Now()
 }

@@ -126,8 +126,7 @@ plugin:
    (`packages/<name>`, provider id = the built-in's id; checked out locally
    at `~/workspace/projects/magpie-commuity-plugins`). Publish a new version.
 3. Raise the mover's `min` to that version. `keepMovedCurrent` then updates
-   every moved user's plugin. Replace the comment beside `min` with what
-   that version brings; don't prepend to the old one.
+   every moved user's plugin.
 
 This magpie-side code still runs for moved subscriptions:
 

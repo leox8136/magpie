@@ -48,19 +48,16 @@ func writeCallRevisions(st *callFile) {
 		_ = os.Remove(path)
 		return
 	}
-	bp := getBinBuf()
-	defer putBinBuf(bp)
-	encoded, ok := appendCallRevisionsBin(*bp, &r)
-	if !ok {
+	var data bytes.Buffer
+	if gob.NewEncoder(&data).Encode(r) != nil {
 		return
 	}
-	*bp = encoded
 	out, err := os.CreateTemp(filepath.Dir(path), "calls-*.tmp")
 	if err != nil {
 		return
 	}
 	defer os.Remove(out.Name())
-	_, err = out.Write(encoded)
+	_, err = out.Write(data.Bytes())
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
@@ -76,7 +73,7 @@ func withCallRevisions(old *callFile) *callFile {
 		return old
 	}
 	codex := old.Agent == "codex" && (old.CX == nil || old.CX.Usage == nil)
-	if !codex && (old.Claude != nil || !ccCallAgent(old.Agent)) {
+	if !codex && (old.Claude != nil || (old.Agent != "claude" && old.Agent != "claude-desktop")) {
 		return old
 	}
 	data, err := os.ReadFile(callRevisionsPath(old.Path))
@@ -84,14 +81,7 @@ func withCallRevisions(old *callFile) *callFile {
 		return old
 	}
 	var r callRevisions
-	if hasBinMagic(data, binMagicCallRevisions) {
-		if decodeCallRevisionsBin(data, &r) != nil {
-			return old
-		}
-	} else if gob.NewDecoder(bytes.NewReader(data)).Decode(&r) != nil {
-		return old
-	}
-	if r.Off != old.Off || parseDigest(r.ContentHash) != old.ContentHash {
+	if gob.NewDecoder(bytes.NewReader(data)).Decode(&r) != nil || r.Off != old.Off || parseDigest(r.ContentHash) != old.ContentHash {
 		return old
 	}
 	c := *old

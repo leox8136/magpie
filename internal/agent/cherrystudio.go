@@ -177,7 +177,7 @@ func cherryStudio(home string) *Agent {
 			dirs, _ := cherryDirs(home)
 			for _, d := range dirs {
 				if cherryRan(d) {
-					return !macAppRemoved("cherrystudio")
+					return true
 				}
 			}
 			return false

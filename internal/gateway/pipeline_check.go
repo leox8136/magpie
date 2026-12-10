@@ -3,19 +3,18 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // Pipelines magpie serves besides chat, each of which Settings › Models
@@ -44,83 +43,30 @@ type PipelineCheck struct {
 	Status int    `json:"status,omitempty"`
 	Millis int64  `json:"ms"`
 	Error  string `json:"error,omitempty"`
-	// Searches is the web search check's part per searcher: the provider
-	// that searches, and each search API on, each asked once
-	// (heyiwei5 on X: a second API was never checked).
-	Searches []SearchCheck `json:"searches,omitempty"`
-}
-
-// SearchCheck is what one searcher's search found in a check: its name,
-// and ok with how long it took, or its error.
-type SearchCheck struct {
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	Millis int64  `json:"ms"`
-	Error  string `json:"error,omitempty"`
 }
 
 // FirstServing is the first model of kind's API (catalog.ServesSpeech,
 // catalog.ServesTranscription) a provider that is on lists, in the
 // Providers order, as provider/model, which the gateway resolves to that
-// provider; "" when none does. It is what Settings › Models › Speech's
-// Automatic takes (audioModel). A model the user disabled is passed over.
+// provider; "" when none does. Neither API has a default in Settings, so
+// a check takes this one. A model the user disabled is passed over.
 func FirstServing(kind string) string {
-	ref := ""
-	servingEach(kind, func(r string) bool {
-		ref = r
-		return false
-	})
-	return ref
-}
-
-// ServingAll is every model of kind's API FirstServing takes from, in its
-// order, each once: what Settings › Models › Speech offers.
-func ServingAll(kind string) []string {
-	var refs []string
-	servingEach(kind, func(r string) bool {
-		if !slices.Contains(refs, r) {
-			refs = append(refs, r)
-		}
-		return true
-	})
-	return refs
-}
-
-// servingEach calls fn with each model of kind's API a provider that is
-// on lists, in FirstServing's order, until fn says to stop.
-func servingEach(kind string, fn func(ref string) bool) {
 	off := provider.DisabledModels()
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() || p.ServesNone() {
 			continue
 		}
 		var ids []string
-		// judged by what the user said of it first (provider.ServesOf)
 		for _, id := range p.Models {
-			if p.ServesOf(id) == kind {
+			if catalog.ServesOf(id) == kind {
 				ids = append(ids, id)
-			}
-		}
-		// A plugin's own list, of every account it is signed in to, in
-		// its order: its audio-only models (WorkBuddy's workbuddy-tts,
-		// workbuddy-transcribe) are in no chat list (#7969). A model is
-		// judged by what the plugin says it gives, then by its id
-		// (provider.PluginServing, #8663), and listed by the user's local
-		// id.
-		if p.IsPlugin() {
-			if pp, ok := provider.PluginOf(p.ID); ok {
-				for _, m := range pp.Models {
-					if local := p.ListedModelID(m.ID); p.ServesOf(local) == kind {
-						ids = append(ids, local)
-					}
-				}
 			}
 		}
 		for _, m := range catalog.LiveServing(p.ID, kind) {
 			ids = append(ids, m.ID)
 		}
 		for _, m := range provider.KeptListing(p).Available {
-			if p.ServesOf(m.ID) == kind {
+			if catalog.ServesOf(m.ID) == kind {
 				ids = append(ids, m.ID)
 			}
 		}
@@ -129,12 +75,11 @@ func servingEach(kind string, fn func(ref string) bool) {
 		}
 		for _, id := range ids {
 			if !slices.ContainsFunc(off, func(pat string) bool { return provider.DisabledBy(pat, p.ID, id) }) {
-				if !fn(p.ID + "/" + id) {
-					return
-				}
+				return p.ID + "/" + id
 			}
 		}
 	}
+	return ""
 }
 
 // CheckPipeline makes the smallest real call kind's pipeline serves, as an
@@ -163,18 +108,12 @@ func (s *Server) CheckPipeline(ctx context.Context, kind string) PipelineCheck {
 		if kind == PipelineSpeech {
 			api = catalog.ServesSpeech
 		}
-		ref, ok := audioModel(api)
-		if !ok {
+		ref := FirstServing(api)
+		if ref == "" {
 			c.Unset = true
 			c.Error = "No provider lists a speech-to-text model"
 			if kind == PipelineSpeech {
 				c.Error = "No provider lists a text-to-speech model"
-			}
-			if AudioOff(api) {
-				c.Error = "Speech to text is off"
-				if kind == PipelineSpeech {
-					c.Error = "Text to speech is off"
-				}
 			}
 			return c
 		}
@@ -193,124 +132,22 @@ func (s *Server) CheckPipeline(ctx context.Context, kind string) PipelineCheck {
 		_ = w.Close()
 		s.checkCall(ctx, &c, "/v1/audio/transcriptions", w.FormDataContentType(), form.Bytes())
 	case PipelineSearch:
-		s.checkSearch(ctx, &c)
-		if c.Unset {
+		ctx = context.WithValue(ctx, searchForKey{}, &CallFor{Agent: CheckAgent})
+		_, _, err := s.webSearch(withSearchCount(ctx, 1), "magpie")
+		switch {
+		case errors.Is(err, errNoSearcher) || errors.Is(err, errSearchOff):
+			c.Unset, c.Error = true, err.Error()
 			return c
+		case err != nil:
+			c.Error = err.Error()
+		default:
+			c.OK = true
 		}
 	default:
 		c.Error = "no such pipeline: " + kind
 		return c
 	}
 	c.Millis = time.Since(start).Milliseconds()
-	return c
-}
-
-// checkSearch asks every searcher a search may go to once, together: the
-// provider that searches (searcher), unless provider search is off, and
-// each search API on, in the order a search asks them. A search itself
-// stops at the first that answers, so checking it alone said nothing of
-// the rest (heyiwei5 on X). Each is asked by the path a search takes to it
-// (searchBy, askSearchAPIKeys), with no other in its place, so a row's ok
-// is that searcher's own. c is ok when every one is.
-func (s *Server) checkSearch(ctx context.Context, c *PipelineCheck) {
-	ctx = netproxy.With(context.WithValue(ctx, searchForKey{}, &CallFor{Agent: CheckAgent}), "")
-	ctx = withSearchCount(ctx, 1)
-	const query = "magpie"
-	if !searchServed() {
-		c.Unset, c.Error = true, errSearchOff.Error()
-		return
-	}
-	type one struct {
-		name string
-		ask  func(context.Context) error
-	}
-	var ones []one
-	for _, a := range provider.SearchAPIs() {
-		ones = append(ones, one{a.Name(), func(ctx context.Context) error { return s.checkSearchAPI(ctx, a, query) }})
-	}
-	if settings.Shared().Searcher != "off" {
-		if p, model, ok := searcher(); ok {
-			by := one{searcherName(p, model), func(ctx context.Context) error {
-				ctx, cancel := sideDeadline(context.WithValue(ctx, searchingKey{}, true), "search", searchTimeout, searchWaitMost)
-				defer cancel()
-				_, _, err := s.searchBy(ctx, p, model, query, searchEffort(p, model))
-				return err
-			}}
-			if settings.Shared().SearchFirst == settings.SearchFirstAPI {
-				ones = append(ones, by)
-			} else {
-				ones = append([]one{by}, ones...)
-			}
-		}
-	}
-	if len(ones) == 0 {
-		c.Unset, c.Error = true, errNoSearcher.Error()
-		return
-	}
-	c.Searches = make([]SearchCheck, len(ones))
-	var wg sync.WaitGroup
-	for i, o := range ones {
-		wg.Go(func() {
-			start := time.Now()
-			err := o.ask(ctx)
-			r := SearchCheck{Name: o.name, OK: err == nil, Millis: time.Since(start).Milliseconds()}
-			if err != nil {
-				r.Error = err.Error()
-			}
-			c.Searches[i] = r
-		})
-	}
-	wg.Wait()
-	var bad []string
-	for _, r := range c.Searches {
-		if !r.OK {
-			bad = append(bad, r.Name+": "+r.Error)
-		}
-	}
-	c.OK, c.Error = len(bad) == 0, strings.Join(bad, "; ")
-}
-
-// checkSearchAPI asks one search API for query by the path a search takes
-// to it, its keys in turn; finding nothing is a failure.
-func (s *Server) checkSearchAPI(ctx context.Context, a provider.SearchAPI, query string) error {
-	q, err := maskedQuery(ctx, query, nil)
-	if err != nil {
-		return err
-	}
-	pages, err := s.askSearchAPIKeys(ctx, a, q)
-	if err == nil && len(pages) == 0 {
-		err = errFoundNothing
-	}
-	return err
-}
-
-// CheckSearchAPI checks the one search API of vendor, as Settings' row of
-// it asks: one real search, through its keys as a search goes. One
-// switched off is asked too, so it can be tried before it is turned on;
-// one missing its key or address says so without a call.
-func (s *Server) CheckSearchAPI(ctx context.Context, vendor string) PipelineCheck {
-	c := PipelineCheck{Kind: PipelineSearch}
-	all := provider.StoredSearchAPIs()
-	i := slices.IndexFunc(all, func(a provider.SearchAPI) bool { return a.Vendor == vendor })
-	if i < 0 {
-		c.Error = "no such search API: " + vendor
-		return c
-	}
-	a := all[i]
-	r := SearchCheck{Name: a.Name()}
-	if err := a.Problem(); err != nil {
-		r.Error = err.Error()
-	} else {
-		ctx = netproxy.With(context.WithValue(ctx, searchForKey{}, &CallFor{Agent: CheckAgent}), "")
-		start := time.Now()
-		err := s.checkSearchAPI(withSearchCount(ctx, 1), a, "magpie")
-		r.OK, r.Millis = err == nil, time.Since(start).Milliseconds()
-		if err != nil {
-			r.Error = err.Error()
-		}
-	}
-	c.Searches = []SearchCheck{r}
-	c.OK, c.Millis, c.Error = r.OK, r.Millis, r.Error
 	return c
 }
 
@@ -340,5 +177,21 @@ func (s *Server) checkCall(ctx context.Context, c *PipelineCheck, path, ctype st
 // silentWAV is d of silence as a 16 kHz mono 16-bit WAV file.
 func silentWAV(d time.Duration) []byte {
 	const rate = 16000
-	return pcmWAV(make([]byte, int(d.Seconds()*rate)*2), rate)
+	n := int(d.Seconds()*rate) * 2
+	var b bytes.Buffer
+	w := func(v any) { _ = binary.Write(&b, binary.LittleEndian, v) }
+	b.WriteString("RIFF")
+	w(uint32(36 + n))
+	b.WriteString("WAVEfmt ")
+	w(uint32(16))
+	w(uint16(1)) // PCM
+	w(uint16(1)) // mono
+	w(uint32(rate))
+	w(uint32(rate * 2))
+	w(uint16(2))
+	w(uint16(16))
+	b.WriteString("data")
+	w(uint32(n))
+	b.Write(make([]byte, n))
+	return b.Bytes()
 }

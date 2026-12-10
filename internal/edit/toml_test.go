@@ -637,8 +637,7 @@ func TestSetTOMLTables(t *testing.T) {
 	if err := SetTOMLTables(p, []string{`own."m/`}, ts); err != nil {
 		t.Fatal(err)
 	}
-	// where the owned tables were, not at the end
-	want := "top = 1\n\n[a]\nx = 1\n\n[own.\"m/2\"]\nk = \"v\"\nn = 5\n\n[b]\nz = 3\n"
+	want := "top = 1\n\n[a]\nx = 1\n\n[b]\nz = 3\n\n[own.\"m/2\"]\nk = \"v\"\nn = 5\n"
 	if b, _ := os.ReadFile(p); string(b) != want {
 		t.Fatalf("got:\n%s", b)
 	}
@@ -691,7 +690,7 @@ enabled = true
 		tables []Table
 		want   string
 	}{
-		{"replace", before + old + after, []Table{{Name: `model."magpie/new"`, KVs: []KV{{Path: "model", Value: "new"}}}}, before + "[model.\"magpie/new\"]\nmodel = \"new\"\n\n" + after},
+		{"replace", before + old + after, []Table{{Name: `model."magpie/new"`, KVs: []KV{{Path: "model", Value: "new"}}}}, before + after + "\n[model.\"magpie/new\"]\nmodel = \"new\"\n"},
 		{"remove", before + old + after, nil, before + after},
 		{"only fake headers", before + after, nil, before + after},
 	} {

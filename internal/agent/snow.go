@@ -40,6 +40,7 @@ import (
 	"github.com/tidwall/jsonc"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/gateway"
 )
 
 // snowProfile is the name of the profile magpie writes.
@@ -443,8 +444,7 @@ func snowIn(at place) *Agent {
 
 // snowOurKey says k is a key magpie gives Snow CLI.
 func snowOurKey(k string) bool {
-	// in a distro the key names Snow under the WSL key (agentKeyAt)
-	return k != "" && gatewayKey(k)
+	return k != "" && (ourKey(k) || strings.HasPrefix(k, gateway.Token+"-"))
 }
 
 // snowIsOurs says a profile (or config.json) is magpie's: its key is one

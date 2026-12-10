@@ -1,7 +1,6 @@
 package library
 
 import (
-	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -35,8 +34,7 @@ var maxFetch int64 = 200 << 20
 
 var errTooBig = errors.New("the repository is too big to install skills from")
 
-// tooBig is the repositories found too big this run, or too slow to
-// download whole within wholeTimeout: fetched again (an
+// tooBig is the repositories found too big this run: fetched again (an
 // install after its probe, an update check), they go straight to their
 // skills' folders rather than download the whole of it again first.
 var tooBig = &repoSet{m: map[string]bool{}}
@@ -81,12 +79,9 @@ var rawURL = func(repo, ref, path string) string {
 // skill by its name, and sickn33/agentic-awesome-skills' 8,589 skills
 // come to 287 MB, over maxFetch (#2794). A skill's folder is its name
 // (agentskills.io's SKILL.md spec).
-func fetchSkillFiles(ctx context.Context, src Source, name string) (string, error) {
+func fetchSkillFiles(src Source, name string) (string, error) {
 	tree, err := treeUnder(src.Repo, src.Ref, src.Path)
 	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if tree.Truncated {
@@ -167,17 +162,10 @@ func fetchSkillFiles(ctx context.Context, src Source, name string) (string, erro
 		}
 		files = append(files, file{e.Path, e.SHA, e.Mode == "100755"})
 	}
-	// each file's size is in GitHub's list: a disk without room for them
-	// is told before any is fetched
-	if free, ok := freeSpace(Dir()); ok && free < total {
-		return "", noRoom(src.Repo, total)
-	}
-	tmp, err := newDownload()
+	tmp, err := os.MkdirTemp("", skillTemp)
 	if err != nil {
-		return "", roomFor(src.Repo, err, total)
+		return "", err
 	}
-	// the page's bar fills
-	dlStart(ctx, total)
 	place := func(p string) (string, bool) {
 		dst := filepath.Join(tmp, filepath.FromSlash(p))
 		return dst, strings.HasPrefix(dst, tmp+string(filepath.Separator)) // never outside
@@ -189,7 +177,7 @@ func fetchSkillFiles(ctx context.Context, src Source, name string) (string, erro
 			if dst, ok := place(e.Path); ok {
 				if err := os.MkdirAll(dst, 0o755); err != nil {
 					os.RemoveAll(tmp)
-					return "", roomFor(src.Repo, err, total)
+					return "", err
 				}
 			}
 		}
@@ -207,11 +195,7 @@ func fetchSkillFiles(ctx context.Context, src Source, name string) (string, erro
 				if !ok {
 					continue
 				}
-				if ctx.Err() != nil {
-					errs <- ctx.Err()
-					continue
-				}
-				if err := fetchBlob(ctx, c, src, f.path, f.sha, dst, f.exec); err != nil {
+				if err := fetchBlob(c, src, f.path, f.sha, dst, f.exec); err != nil {
 					errs <- err
 				}
 			}
@@ -225,7 +209,7 @@ func fetchSkillFiles(ctx context.Context, src Source, name string) (string, erro
 	close(errs)
 	if err := <-errs; err != nil {
 		os.RemoveAll(tmp)
-		return "", roomFor(src.Repo, err, total)
+		return "", err
 	}
 	if len(left) > 0 {
 		leftOut.Lock()
@@ -283,10 +267,10 @@ func mb(n int64) string { return strconv.FormatInt(n>>20, 10) + " MB" }
 // raw.githubusercontent.com, or for a private repository from GitHub's API
 // with the user's token. What arrives must hash to the sha GitHub's list
 // gave it.
-func fetchBlob(ctx context.Context, c *http.Client, src Source, path, sha, dst string, exec bool) error {
+func fetchBlob(c *http.Client, src Source, path, sha, dst string, exec bool) error {
 	token := false
 	get := func(u, accept string) (*http.Response, error) {
-		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+		req, _ := http.NewRequest("GET", u, nil)
 		req.Header.Set("User-Agent", "magpie")
 		if accept != "" {
 			req.Header.Set("Accept", accept)
@@ -322,16 +306,13 @@ func fetchBlob(ctx context.Context, c *http.Client, src Source, path, sha, dst s
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	out, err := createFile(dst, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}
 	// git's own hash of a file: "blob <size>\x00" and its bytes
 	h := sha1.New()
-	body, err := io.ReadAll(io.LimitReader(counted{ctx, resp.Body}, maxFetch+1))
-	if err != nil && ctx.Err() == nil {
-		err = partway(err)
-	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetch+1))
 	if err == nil {
 		h.Write([]byte("blob " + strconv.Itoa(len(body)) + "\x00"))
 		h.Write(body)

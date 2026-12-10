@@ -47,6 +47,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pelletier/go-toml/v2"
+
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 )
@@ -87,7 +89,7 @@ func readPenguin(path string) (penguinConfig, error) {
 	if err != nil || len(raw) == 0 {
 		return c, err
 	}
-	err = edit.UnmarshalTOML(raw, &c)
+	err = toml.Unmarshal(raw, &c)
 	return c, err
 }
 
@@ -235,7 +237,7 @@ func penguinIn(at place) *Agent {
 				return nil
 			}
 			var now map[string]any
-			if edit.UnmarshalTOML(raw, &now) != nil || len(now) > 0 {
+			if toml.Unmarshal(raw, &now) != nil || len(now) > 0 {
 				return nil
 			}
 			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {

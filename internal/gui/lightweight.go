@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -118,13 +117,9 @@ func (h *host) makeMain(url string) *application.WebviewWindow {
 		moved = time.AfterFunc(500*time.Millisecond, func() { h.keepAt(w) })
 	})
 	// Closing the window keeps the tray alive; quitting is a menu action.
-	// Any window no longer held as h.main (let go by lightweight mode,
-	// remade after a WebView2 failure, or otherwise superseded) is closed
-	// for good rather than cancelling and hiding the current h.main.
+	// One lightweight mode lets go is closed for good.
 	w.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		if !mainClosingHides(h.gone.Load() == w, func() bool {
-			return application.InvokeSyncWithResult(func() bool { return h.main == w })
-		}) {
+		if h.gone.Load() == w {
 			return
 		}
 		e.Cancel()
@@ -160,6 +155,7 @@ func (h *host) makePanel() *application.WebviewWindow {
 		h.tray.AttachWindow(w).WindowOffset(6)
 	}
 	// the icon stays lit while the panel is open (the Mac's)
+	trayOwnClicks()
 	w.OnWindowEvent(events.Mac.WindowShow, func(*application.WindowEvent) { trayHighlight(true) })
 	w.OnWindowEvent(events.Mac.WindowHide, func(*application.WindowEvent) { trayHighlight(false) })
 	sayWailsHides(w)
@@ -277,58 +273,13 @@ func (h *host) lighten() {
 	}
 }
 
-// panelUsed is the file that says the tray panel has been opened on this
-// computer (panelAhead).
-func panelUsed() string { return filepath.Join(settings.Dir(), "panel-opened") }
-
-// usedPanel notes that the panel has been opened, once a run; on any thread.
-func (h *host) usedPanel() {
-	h.panelUsedOnce.Do(func() {
-		go func() {
-			if _, err := os.Stat(panelUsed()); os.IsNotExist(err) {
-				os.WriteFile(panelUsed(), nil, 0o600)
-			}
-		}()
-	})
-}
-
-// makePanelAhead makes the Mac's panel, hidden, after magpie is ready and
-// waits after, so the click that opens it finds its page drawn
-// (panelAhead). Nothing is made when a click made it first, or once this
-// magpie has handed the gateway over: it is about to end.
-func (h *host) makePanelAhead(after time.Duration) {
-	_, err := os.Stat(panelUsed())
-	s := settings.Load()
-	if !panelAhead(runtime.GOOS, err == nil, s.Tray, s.LightweightOn()) {
-		return
-	}
-	h.whenReady(func() {
-		time.Sleep(after)
-		if handedOver.Load() {
-			return
-		}
-		application.InvokeSync(func() {
-			if h.panel == nil && !h.makingPanel {
-				h.panelWin()
-			}
-		})
-	})
-}
-
 // panelWin is the panel, made again if lightweight mode let it go; on the
-// main thread. again says it was. Returns nil while another creation is
-// already in flight inside WebView2's nested message pump.
+// main thread. again says it was.
 func (h *host) panelWin() (w *application.WebviewWindow, again bool) {
 	if h.panel == nil {
-		if h.makingPanel {
-			return nil, false
-		}
-		h.makingPanel = true
-		defer func() { h.makingPanel = false }()
-		w := h.makePanel()
-		h.panel = w
-		h.madeAgain(w)
-		return w, true
+		h.panel = h.makePanel()
+		h.madeAgain(h.panel)
+		return h.panel, true
 	}
 	return h.panel, false
 }
@@ -345,27 +296,6 @@ func (h *host) lightShown(w *application.WebviewWindow) bool {
 // on the main thread.
 func (h *host) mainShown() bool { return h.main != nil && windowUp(h.main) }
 
-// mainAsLeft is the main window as a restart by itself finds it
-// (restartBySelf): open (shown on any Space, covered or not, and not
-// minimised) or minimised, read together on the main thread. One closed,
-// or hidden with magpie (Command-H), is neither.
-func (h *host) mainAsLeft() (open, minimised bool) {
-	application.InvokeSync(func() {
-		if h.main == nil {
-			return
-		}
-		open = windowOpen(h.main)
-		minimised = !open && windowUp(h.main) && h.main.IsMinimised()
-	})
-	return open, minimised
-}
-
-// mainFullscreen is whether the main window is full screen; a restart by
-// itself waits until it isn't (heldAt).
-func (h *host) mainFullscreen() bool {
-	return application.InvokeSyncWithResult(func() bool { return h.main != nil && h.main.IsFullscreen() })
-}
-
 // openMain shows the main window on url ("" where it is), making it again
 // if lightweight mode let it go; on the main thread.
 func (h *host) openMain(url string) {
@@ -377,13 +307,7 @@ func (h *host) openMain(url string) {
 	minimised := quietMinimised.Swap(false) && quiet
 	h.dockFront(settings.Load(), true, !quiet)
 	if h.main == nil {
-		if !h.mainMake.begin(url, quiet, minimised) {
-			return
-		}
-		defer h.mainMake.cancel()
-		initialURL := cmp.Or(url, "/?"+h.query)
-		w := h.makeMain(initialURL)
-		nextURL, quiet, minimised := h.mainMake.finish()
+		w := h.makeMain(cmp.Or(url, "/?"+h.query))
 		h.main = w
 		h.madeAgain(w)
 		h.whenLoaded(w, func() {
@@ -391,9 +315,6 @@ func (h *host) openMain(url string) {
 				h.reveal(w, quiet, minimised)
 			}
 		})
-		if nextURL != "" && nextURL != initialURL {
-			w.SetURL(nextURL)
-		}
 		return
 	}
 	if url != "" {

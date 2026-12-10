@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/yetone/magpie/internal/gatewaymode"
-	"github.com/yetone/magpie/internal/library"
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -25,13 +25,9 @@ import (
 // windows show everything whatever it says.
 //
 // Settings' choice (settings.GatewayMode, "on" or "off") wins; with none,
-// `magpie web --gateway` turns it on, and so do a magpie web in a
-// container and one with no agent on its machine (a NAS). A container is
-// a gateway whatever is found in it: a CLI a subscription's sign-in
-// installed there (Cursor's cursor-agent, Devin's) is detected as an
-// agent, and the Docker page showed Agents, which can do nothing there
-// (meili145 on X). Settings › General turns it off again, which brings
-// the pages back.
+// `magpie web --gateway` turns it on, and so does a magpie web with no
+// agent on its machine (a container, a NAS). Settings › General turns it
+// off again, which brings the pages back.
 
 // WebGateway is `magpie web --gateway`'s.
 var WebGateway atomic.Bool
@@ -40,38 +36,30 @@ var WebGateway atomic.Bool
 // which has no Windows, tells the page its gateway mode by it.
 var webPage atomic.Bool
 
-// gatewayMode says whether the page is in gateway mode, and why
-// (gatewaymode.Decide, which the TUI asks too): "" for the app's windows,
-// which show everything.
+// gatewayMode says whether the page is in gateway mode, and why: "on" or
+// "off" (Settings' choice), "flag" (magpie web --gateway), "no-agents", or
+// "" (the app's windows, or magpie web on a machine with agents).
 func gatewayMode(web bool) (bool, string) {
 	if !web {
 		return false, ""
 	}
-	return gatewaymode.Decide(WebGateway.Load(), containerKept, agentsHere)
-}
-
-// stateGatewayMode is gatewayMode for a state read that found the
-// agents it counts (found), which the page reads on every focus and after
-// every change: a page that opened in gateway mode as no agent was here
-// leaves it once one is installed, and goes back to it once the last is
-// gone, without a reload. Only Settings' read said so before, and a page
-// opened on a server before DSH was installed there kept Agents hidden,
-// while the terminal opened after showed it (sppp on Discord). nil when
-// not web: the app's windows have no gateway mode. found spares the look
-// for agents when the read listed one.
-func stateGatewayMode(web bool, found int) *bool {
-	if !web {
-		return nil
+	switch m := settings.Shared().GatewayMode; m {
+	case "on", "off":
+		return m == "on", m
 	}
-	on, _ := gatewaymode.Decide(WebGateway.Load(), containerKept, func() bool { return found > 0 || agentsHere() })
-	return &on
+	if WebGateway.Load() {
+		return true, "flag"
+	}
+	if !agentsHere() {
+		return true, "no-agents"
+	}
+	return false, ""
 }
 
-// agentsHere and containerKept are gatewaymode's; a test's own.
-var (
-	agentsHere    = gatewaymode.AgentsHere
-	containerKept = gatewaymode.InContainer
-)
+// agentsHere says whether an agent is found on this computer, stopping at
+// the first: each agent's check can read app bundles and ask Spotlight.
+// A test's own.
+var agentsHere = func() bool { return slices.ContainsFunc(agent.All(), (*agent.Agent).Detected) }
 
 // gatewayModeRoutes: POST /api/settings/gateway-mode {"mode": "on" | "off"
 // | ""} sets Settings' choice, "" leaving it to magpie again.
@@ -113,7 +101,13 @@ func gatewayModeRoutes(mux *http.ServeMux) {
 func ownSessionsOff() bool {
 	on := false
 	if webPage.Load() {
-		on, _ = gatewaymode.Decide(WebGateway.Load(), containerKept, agentsHereKept)
+		switch settings.Shared().GatewayMode {
+		case "on":
+			on = true
+		case "off":
+		default:
+			on = WebGateway.Load() || !agentsHereKept()
+		}
 	}
 	ownTurned(on)
 	return on
@@ -163,7 +157,4 @@ func agentsHereKept() bool {
 func init() {
 	f := ownSessionsOff
 	sessions.OwnOff.Store(&f)
-	// the browser page in gateway mode ticks a skill or the prompts for
-	// no agent: a magpie that uses this one's Library gives them to its own
-	library.NoAgentsShown = func() bool { on, _ := gatewayMode(true); return on }
 }

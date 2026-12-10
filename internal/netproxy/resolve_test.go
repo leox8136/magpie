@@ -21,8 +21,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/testenv"
 )
 
 // resolveEnv is a TLS server whose certificate is for api.example.com, at
@@ -124,11 +122,15 @@ func (e *resolveEnv) get(ctx context.Context) (string, error) {
 	return string(b), nil
 }
 
-// deadPort is a loopback port a connect is refused at, which no listener
-// can take while the test runs (a freed port is handed out again, #8515).
+// deadPort is a loopback port nothing listens on.
 func deadPort(t *testing.T) string {
 	t.Helper()
-	_, p, _ := net.SplitHostPort(testenv.DeadAddr(t))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p, _ := net.SplitHostPort(l.Addr().String())
+	l.Close()
 	return p
 }
 

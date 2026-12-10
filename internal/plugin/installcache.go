@@ -6,13 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/catalog"
 )
 
 // installCacheDir is Bun's install cache for plugins/: each version of a
 // package it has fetched, unpacked.
 func installCacheDir() string {
-	return filepath.Join(appdir.Runtime("bun"), "install-cache")
+	return filepath.Join(filepath.Dir(catalog.CachePath()), "bun", "install-cache")
 }
 
 // pruneInstallCache takes out of Bun's install cache the versions

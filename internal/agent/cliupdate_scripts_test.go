@@ -37,7 +37,7 @@ func TestScriptsAgents(t *testing.T) {
 func TestInstallLetsScriptsRun(t *testing.T) {
 	cmds := func(id string) []string {
 		var out []string
-		for _, c := range installCommands(id, "linux", "") {
+		for _, c := range installCommands(id, "linux", true) {
 			if c.Via == "npm" {
 				out = append(out, c.Command)
 			}

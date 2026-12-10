@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -19,42 +18,38 @@ import (
 // budget — and one slow sign-in took every provider's list down with it
 // (#4065).
 
+// A provider whose models hook is slow for each of its two accounts, with
+// no renewal due (no auth.refresh): listing it side by side costs one
+// listWait, back to back costs two.
+func listBudgetPlugin(t *testing.T, hookMillis int) string {
+	t.Helper()
+	spec := filepath.Join(t.TempDir(), "plugin.mjs")
+	js := fmt.Sprintf(`export default async () => ({
+  config(c) { c.provider ??= {}; c.provider.budget = { name: "BudgetCo", models: { "b-1": { name: "B One" } } } },
+  auth: { provider: "budget", methods: [{ type: "api", label: "API key" }] },
+  provider: { id: "budget", models: async p => { await new Promise(r => setTimeout(r, %d)); return p.models } }
+})`, hookMillis)
+	if err := os.WriteFile(spec, []byte(js), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return spec
+}
+
 // A two-account provider is listed with its accounts side by side: one
 // provider costs one listWait, not one per account, and stays under the
-// caller's budget. The test counts the hooks running together rather than
-// timing them: a caller budget 1.5s over one hook's 3s was spent by a slow
-// host on a busy macOS runner (#8420).
+// caller's budget.
 func TestProviderListCoversAccountsSideBySide(t *testing.T) {
 	sandbox(t)
+	// each hook is given listWait and finishes within it; two of them in a
+	// row do not fit the caller's budget, side by side they do
 	oldList := pluginListWait
-	pluginListWait = 10 * time.Second
+	pluginListWait = 4 * time.Second
 	t.Cleanup(func() { pluginListWait = oldList })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
-	// each account's hook waits, up to 5s (inside its listWait), for the
-	// other to be running too, and writes down whether it was
-	seen := filepath.Join(t.TempDir(), "seen")
-	spec := filepath.Join(t.TempDir(), "plugin.mjs")
-	js := fmt.Sprintf(`import fs from "node:fs";
-let running = 0;
-export default async () => ({
-  config(c) { c.provider ??= {}; c.provider.budget = { name: "BudgetCo", models: { "b-1": { name: "B One" } } } },
-  auth: { provider: "budget", methods: [{ type: "api", label: "API key" }] },
-  provider: { id: "budget", models: async (p, a) => {
-    running++
-    const t0 = Date.now()
-    while (running < 2 && Date.now() - t0 < 5000) await new Promise(r => setTimeout(r, 10))
-    fs.appendFileSync(%q, a.auth.accountId + (running < 2 ? " alone" : " together") + "\n")
-    await new Promise(r => setTimeout(r, 200))
-    running--
-    return p.models
-  } }
-})`, seen)
-	if err := os.WriteFile(spec, []byte(js), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Add(ctx, spec); err != nil {
+	abs, _ := filepath.Abs(listBudgetPlugin(t, 3000))
+	if _, err := Add(ctx, abs); err != nil {
 		t.Fatal(err)
 	}
 	for _, who := range []string{"one", "two"} {
@@ -62,24 +57,19 @@ export default async () => ({
 			t.Fatal(err)
 		}
 	}
-	ps, err := Providers(ctx)
+	// the editor's own budget: a listing that fits the host's own bounds
+	// is not killed by the caller's
+	call, stop := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+	defer stop()
+	ps, err := Providers(call)
 	if err != nil {
-		t.Fatalf("Providers: %v", err)
+		t.Fatalf("a two-account provider listed back to back outlived the caller's budget: %v", err)
 	}
 	if len(ps) != 1 || ps[0].ID != "budget" || len(ps[0].Models) == 0 {
 		t.Fatalf("Providers = %+v, want budget's models", ps)
 	}
 	if len(ps[0].Accounts) != 2 {
 		t.Fatalf("Accounts = %+v, want both listed", ps[0].Accounts)
-	}
-	b, err := os.ReadFile(seen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Fields(strings.ReplaceAll(string(b), " ", "="))
-	sort.Strings(lines)
-	if got := strings.Join(lines, " "); got != "one@budget=together two@budget=together" {
-		t.Fatalf("the accounts' hooks ran %q, want both together", got)
 	}
 }
 

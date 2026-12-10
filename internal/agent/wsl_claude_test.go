@@ -209,9 +209,8 @@ func TestWSLClaudePick(t *testing.T) {
 		managed := filepath.Join(root, "etc", "claude-code", "managed-settings.json")
 		os.MkdirAll(filepath.Dir(managed), 0o755)
 		os.WriteFile(managed, []byte(`{"env": {"ANTHROPIC_BASE_URL": "https://corp.example"}}`), 0o644)
-		// what setting it again can't change: drift of its own kind
-		if d := a.Drift(); d == nil || d.Kind != "outside" || !strings.Contains(d.Detail, "/etc/claude-code/managed-settings.json") || !strings.Contains(d.Detail, "corp.example") {
-			t.Fatalf("managed: %+v", d)
+		if c := a.Check(); !strings.Contains(c, "/etc/claude-code/managed-settings.json") || !strings.Contains(c, "corp.example") {
+			t.Fatalf("managed: %q", c)
 		}
 		os.Remove(managed)
 
@@ -310,7 +309,6 @@ func TestWSLClaudeStopped(t *testing.T) {
 // settings.json isn't routed has none.
 func TestWSLClaudeStandIn(t *testing.T) {
 	root, home := claudeDistroHome(t, "")
-	mustSave(t, provider.Provider{ID: "a", Name: "A", Key: "k", Anthropic: "http://127.0.0.1:1/v1", Models: []string{"main", "small"}})
 	path := filepath.Join(home, ".claude", "settings.json")
 	fakeWSL(t, "Debian\r\n", "Debian\r\n", map[string]string{
 		"Debian": "home:/home/me\ndir:.claude\nroute:default via 172.20.0.1 dev eth0\n",

@@ -125,26 +125,6 @@ func TestAgentOf(t *testing.T) {
 		{"", TokenFor("alma"), "ai-sdk/anthropic/2.0.1", "alma"},
 		{"Bearer " + TokenFor("qoder"), "", "Bun/1.4.2", "qoder"},
 		{"Bearer " + TokenFor("hanako"), "", "OpenAI/JS 6.0.0", "hanako"},
-		// Infinitary's Custom API (customApiTransport.ts): node:http with
-		// no User-Agent, the key as a bearer token, and on its Anthropic
-		// protocol in x-api-key, with the bearer token beside it or not
-		// (#8465)
-		{"Bearer " + TokenFor("infinitary"), "", "", "infinitary"},
-		{"", TokenFor("infinitary"), "", "infinitary"},
-		{"Bearer " + TokenFor("infinitary"), TokenFor("infinitary"), "", "infinitary"},
-		// Proval (apps/api/src/agent/llm/sender.ts): its model calls say
-		// "Proval", on the OpenAI SDK as a bearer token and on the Anthropic
-		// SDK in x-api-key, under the gateway's plain key or its own; its
-		// model list goes out as the OpenAI SDK's, which the key names.
-		// Under the plain key it is its User-Agent's name, which this
-		// package, knowing no clients, keeps as written; usage.AgentOf
-		// gives it the id proval (TestProvalIsAClient)
-		{"Bearer " + Token, "", "Proval", "Proval"},
-		{"", Token, "Proval", "Proval"},
-		{"Bearer " + TokenFor("proval"), "", "Proval", "proval"},
-		{"", TokenFor("proval"), "Proval", "proval"},
-		{"Bearer " + TokenFor("proval"), "", "OpenAI/JS 4.104.0", "proval"},
-		{"Bearer " + Token, "", "OpenAI/JS 4.104.0", "OpenAI"},
 		{"Bearer " + Token, "", "claude-cli/2.1.0 (external, cli)", "claude-cli"},
 		{"Bearer " + Token, "", "ai-sdk/openai/2.0.52", "ai-sdk"},
 		{"Bearer " + Token + "-", "", "codex_cli_rs/0.40.0", "codex_cli_rs"},
@@ -156,9 +136,7 @@ func TestAgentOf(t *testing.T) {
 		if c.key != "" {
 			r.Header.Set("x-api-key", c.key)
 		}
-		if c.ua != "" {
-			r.Header.Set("User-Agent", c.ua)
-		}
+		r.Header.Set("User-Agent", c.ua)
 		if got := agentOf(r); got != c.want {
 			t.Errorf("%q %q %q: %q, want %q", c.auth, c.key, c.ua, got, c.want)
 		}
@@ -454,8 +432,8 @@ func TestNetworkGatewayGuardsEveryRoute(t *testing.T) {
 		{"GET", "/"}, {"GET", "/v1"}, {"GET", "/v1/models"}, {"GET", "/models"}, {"GET", "/v1/models/x"},
 		{"GET", "/muse-code/models"}, {"GET", "/api/hello"},
 		{"GET", "/api/version"}, {"GET", "/api/tags"}, {"POST", "/api/show"},
-		{"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/quotas/history"}, {"GET", AccountsPath},
-		{"GET", provider.RemoteCardsPath}, {"POST", provider.RemoteRefreshPath}, {"GET", provider.RemoteAgentModelsPath},
+		{"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/quotas/history"},
+		{"GET", provider.RemoteCardsPath}, {"POST", provider.RemoteRefreshPath},
 		{"POST", provider.RemoteCodexResetPath + "?user=me@example.com"},
 		{"GET", "/v1/magpie/route?session=s"}, {"GET", "/v1/magpie/concurrency"}, {"GET", "/v1/magpie/limit"},
 		{"POST", "/v1/chat/completions"}, {"POST", "/chat/completions"},
@@ -465,7 +443,6 @@ func TestNetworkGatewayGuardsEveryRoute(t *testing.T) {
 		{"POST", "/v1/images/generations"}, {"POST", "/v1/images/edits"},
 		{"POST", "/v1/embeddings"}, {"POST", "/v1/rerank"}, {"POST", "/v1/decisions"},
 		{"POST", "/v1/audio/transcriptions"}, {"POST", "/v1/audio/translations"}, {"POST", "/v1/audio/speech"},
-		{"GET", "/v1/realtime?model=m"}, {"GET", "/realtime?model=m"},
 		{"POST", "/v1/videos"}, {"GET", "/v1/videos/v1"}, {"GET", "/v1/videos/v1/content"},
 		{"POST", "/_magpie/claude-mcp/tok"}, {"POST", "/mcp/neon"},
 		{"POST", CodexPath + "/responses"}, {"GET", CodexCatalogPath},
@@ -475,7 +452,7 @@ func TestNetworkGatewayGuardsEveryRoute(t *testing.T) {
 	call := func(method, path, from string, hdr ...string) (int, string) {
 		r := httptest.NewRequest(method, path, strings.NewReader("{}"))
 		r.RemoteAddr = from
-		if path == "/v1/responses" || path == "/responses" || strings.Contains(path, "realtime?") {
+		if path == "/v1/responses" || path == "/responses" {
 			r.Header.Set("Connection", "Upgrade")
 			r.Header.Set("Upgrade", "websocket")
 			r.Header.Set("Sec-WebSocket-Version", "13")
@@ -509,16 +486,6 @@ func TestNetworkGatewayGuardsEveryRoute(t *testing.T) {
 	}
 	if c, b := call("GET", "/v1/models", "127.0.0.1:5000", "Authorization", "Bearer magpie"); c != 200 {
 		t.Fatal("loopback:", c, b)
-	}
-	// the agents' models, to a magpie with this one as its provider
-	was := SharedAgentModels
-	SharedAgentModels = func() ([]byte, error) { return []byte(`{"agents":{"claude":{"model":"group/smart"}}}`), nil }
-	t.Cleanup(func() { SharedAgentModels = was })
-	if c, b := call("GET", provider.RemoteAgentModelsPath, "127.0.0.1:5000"); c != 200 || !strings.Contains(b, "group/smart") {
-		t.Fatal("agent models on loopback:", c, b)
-	}
-	if c, b := call("GET", provider.RemoteAgentModelsPath, "172.17.0.1:40312", "x-api-key", secrets[0]); c != 200 {
-		t.Fatal("agent models with the key:", c, b)
 	}
 }
 

@@ -26,7 +26,6 @@ var wslMore = []struct {
 	{"hermes", ".hermes/config.yaml", "/v1"},
 	{"morph", ".morph/config.yaml", "/v1"},
 	{"grok", ".grok/config.toml", "/v1"},
-	{"kigi", ".kigi/config.toml", "/v1"},
 	{"droid", ".factory/settings.json", "/v1"},
 	{"fx", ".fx/settings.json", "/v1"},
 	{"commandcode", ".commandcode/providers.json", "/v1"},
@@ -40,13 +39,10 @@ var wslMore = []struct {
 	{"codebuddy", ".codebuddy/models.json", "/v1/chat/completions"},
 	{"cline", ".cline/data/settings/providers.json", "/v1"},
 	{"atomcode", ".atomcode/config.toml", "/v1"},
-	{"open-code-review", ".opencodereview/config.json", "/v1"},
 	{"snow", ".snow/profiles/magpie.json", "/v1"},
 	{"goose", ".config/goose/custom_providers/magpie.json", "/v1"},
 	{"mothx", ".mothx/settings.json", "/v1"},
 	{"penguin", ".penguin/data/default_project/.project_config.toml", "/v1"},
-	// EKvan on Discord: Hermes Agent in WSL was found, OpenClaw wasn't
-	{"openclaw", ".openclaw/openclaw.json", "/v1"},
 	{"reasonix", ".reasonix/config.toml", "/v1"},
 }
 
@@ -73,18 +69,16 @@ func moveHostDirs(t *testing.T) string {
 	t.Helper()
 	moved := t.TempDir()
 	for _, v := range []string{"OPENCODE_CONFIG_DIR", "MIMOCODE_HOME", "DEVECO_CONFIG_DIR", "KIMI_CODE_HOME", "KIMI_SHARE_DIR", "PI_CODING_AGENT_DIR",
-		"HERMES_HOME", "GROK_HOME", "KIGI_SHARE_DIR", "FACTORY_HOME_OVERRIDE", "MINIMAX_DATA_DIR", "QODER_CONFIG_DIR", "QODERCN_CONFIG_DIR", "DSH_HOME", "MISTER_MORPH_CONFIG",
-		"CODEBUDDY_CONFIG_DIR", "CLINE_DIR", "CLINE_DATA_DIR", "ATOMCODE_HOME", "REASONIX_HOME", "SNOW_CONFIG_DIR", "MOTHX_DIR", "PENGUIN_HOME",
-		"OPENCLAW_HOME", "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "APPDATA"} {
+		"HERMES_HOME", "GROK_HOME", "FACTORY_HOME_OVERRIDE", "MINIMAX_DATA_DIR", "QODER_CONFIG_DIR", "QODERCN_CONFIG_DIR", "DSH_HOME", "MISTER_MORPH_CONFIG",
+		"CODEBUDDY_CONFIG_DIR", "CLINE_DIR", "CLINE_DATA_DIR", "ATOMCODE_HOME", "REASONIX_HOME", "SNOW_CONFIG_DIR", "MOTHX_DIR", "PENGUIN_HOME", "APPDATA"} {
 		t.Setenv(v, filepath.Join(moved, v))
 	}
 	return moved
 }
 
-// The probe asks after each of them by its folder and, but for grok,
-// whose name other tools have too, its command; and finds each by either.
-// fx's command, which the JSON viewer's shares, is asked its version
-// (TestWSLFxByItsVersion).
+// The probe asks after each of them by its folder and, but for grok and
+// fx, whose names other tools have too, its command; and finds each by
+// either.
 func TestWSLProbeFindsMoreAgents(t *testing.T) {
 	for _, c := range wslMore {
 		k := wslKindOf(c.id)
@@ -94,7 +88,7 @@ func TestWSLProbeFindsMoreAgents(t *testing.T) {
 		if k.dir != "" && !strings.HasPrefix(c.file, k.dir+"/") {
 			t.Errorf("%s: its file %s isn't under %s", c.id, c.file, k.dir)
 		}
-		if k.bin != "" && !strings.Contains(wslProbeScript(), `wslcmd `+k.bin+`) && echo "bin:`+k.bin+` $p"`) {
+		if k.bin != "" && !strings.Contains(wslProbeScript(), `p=$(wslcmd `+k.bin+`) `) {
 			t.Errorf("%s: probe lacks its command %s", c.id, k.bin)
 		}
 		if p, _, _ := wslFinds(k); k.dir != "" || k.version {
@@ -108,7 +102,7 @@ func TestWSLProbeFindsMoreAgents(t *testing.T) {
 			}
 		}
 	}
-	for _, bin := range []string{"grok", "goose"} {
+	for _, bin := range []string{"fx", "grok", "goose"} {
 		if strings.Contains(wslProbeScript(), `wslcmd `+bin+`)`) {
 			t.Errorf("probe takes any %s command for the agent", bin)
 		}

@@ -12,7 +12,13 @@ import (
 // magpie end without letting go.
 func takeHold(display bool) (func(), error) {
 	cmd := proc.Command("/usr/bin/caffeinate", caffeinateArgs(display, os.Getpid())...)
-	return holdHelper(cmd, func() error { return cmd.Process.Kill() })
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}, nil
 }
 
 // caffeinateArgs is what takeHold runs caffeinate with.

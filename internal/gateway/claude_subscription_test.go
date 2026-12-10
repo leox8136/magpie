@@ -3,8 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -16,60 +14,8 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
-	"github.com/yetone/magpie/internal/wslrun"
 )
-
-// A new conversation's first turn goes to the run's Claude Code as Claude
-// Code sends it itself: the user's words, not a transcript line. Labeled,
-// a lone "你好" went out as "Human: 你好" (kitty123152 on X, where Opus 5.5
-// fell back to Opus 5 on that turn alone). A conversation with a reply in
-// it is still told with who said what.
-func TestClaudeFirstTurnGoesAsSaid(t *testing.T) {
-	said := func(text string) []Part { return []Part{{Kind: Text, Text: text}} }
-	render := func(r *Request) string {
-		t.Helper()
-		blocks, err := renderClaudePrompt(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.TrimSpace(blocks[len(blocks)-1]["text"].(string))
-	}
-	for _, system := range []string{"", "You are a helpful assistant."} {
-		if got := render(&Request{System: system, Messages: []Message{{Role: "user", Parts: said("你好")}}}); got != "你好" {
-			t.Errorf("system %q: the lone message went out as %q", system, got)
-		}
-	}
-	// Claude Code 2.1.325 and later: its context, the user's words, then its
-	// environment as a message of its own, which goes with the instructions
-	// (callerContext), not after the user's words
-	ccReq := &Request{Messages: []Message{
-		{Role: "user", Parts: said("<system-reminder>\nctx\n</system-reminder>\n你好")},
-		{Role: "system", Parts: said("# Environment\n - Primary working directory: /home/user/work/proj")},
-	}}
-	blocks, err := renderClaudePrompt(ccReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var all strings.Builder
-	for _, b := range blocks {
-		all.WriteString(b["text"].(string))
-	}
-	whole := all.String()
-	turn := whole[strings.Index(whole, "</external_system_instructions>")+len("</external_system_instructions>"):]
-	if cc := strings.TrimSpace(turn); cc != "<system-reminder>\nctx\n</system-reminder>\n你好" || !strings.Contains(whole[:len(whole)-len(turn)], "# Environment\n - Primary working directory: /home/user/work/proj") {
-		t.Errorf("Claude Code's first turn went out as %q", whole)
-	}
-	again := render(&Request{Messages: []Message{
-		{Role: "user", Parts: said("你好")},
-		{Role: "assistant", Parts: said("你好！")},
-		{Role: "user", Parts: said("再见")},
-	}})
-	if !strings.Contains(again, "Human: 你好") || !strings.Contains(again, "Assistant: 你好！") || !strings.Contains(again, "Human: 再见") {
-		t.Errorf("a conversation with a reply lost who said what: %q", again)
-	}
-}
 
 func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 	r := &Request{
@@ -82,7 +28,7 @@ func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 	}
 	b, _ := json.Marshal(blocks)
 	s := string(b)
-	if !strings.Contains(s, "external_system_instructions") || !strings.Contains(s, "operating inside pi") || !strings.Contains(s, `"text":"hello`) {
+	if !strings.Contains(s, "external_system_instructions") || !strings.Contains(s, "operating inside pi") || !strings.Contains(s, "Human: hello") {
 		t.Fatalf("prompt lost content: %s", b)
 	}
 	// renderClaudePrompt is the user content passed to the genuine CLI. The
@@ -97,7 +43,7 @@ func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 	// the setting is passed as flag settings, which --setting-sources does
 	// not control.
 	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--strict-mcp-config", "--effort medium",
-		`--settings {"disableDeepLinkRegistration":"disable",`, `"showThinkingSummaries":true}`} {
+		`--settings {"disableDeepLinkRegistration":"disable","showThinkingSummaries":true}`} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("missing CLI contract %q in %q", want, args)
 		}
@@ -133,77 +79,6 @@ func TestCleanClaudeEnvRemovesGatewayOverrides(t *testing.T) {
 	for _, want := range []string{"PATH=/bin", "KEEP=yes", "ENABLE_CLAUDEAI_MCP_SERVERS=0", "DISABLE_AUTO_COMPACT=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %s in %q", want, joined)
-		}
-	}
-}
-
-// A shell-level MCP_TOOL_TIMEOUT set for the user's own MCP servers must not
-// carry into a bridge run, whose only MCP server (--strict-mcp-config) is
-// magpie's internal callback helper for client tools, advisor, and search.
-func TestCleanClaudeEnvRemovesMCPToolTimeout(t *testing.T) {
-	in := []string{"PATH=/bin", "MCP_TOOL_TIMEOUT=30000", "KEEP=yes"}
-	for name, got := range map[string][]string{
-		"one-off": cleanClaudeEnv(in),
-		"turn":    claudeRunEnv(in, "1h"),
-	} {
-		joined := strings.Join(got, "\n")
-		if strings.Contains(joined, "MCP_TOOL_TIMEOUT=") {
-			t.Fatalf("%s kept MCP_TOOL_TIMEOUT in %q", name, joined)
-		}
-		if !strings.Contains(joined, "KEEP=yes") {
-			t.Fatalf("%s lost KEEP=yes in %q", name, joined)
-		}
-	}
-}
-
-// A run has no Artifact tool, but Claude Code's interactive mode can still
-// name its scratchpad to the model unless Artifact is disabled (#8651).
-func TestClaudeRunsDisableArtifact(t *testing.T) {
-	for _, own := range [][]string{
-		nil,
-		{"CLAUDE_CODE_DISABLE_ARTIFACT="},
-		{"CLAUDE_CODE_DISABLE_ARTIFACT=0"},
-		{"CLAUDE_CODE_DISABLE_ARTIFACT=1"},
-		{"CLAUDE_CODE_DISABLE_ARTIFACT=1", "CLAUDE_CODE_DISABLE_ARTIFACT=0"},
-	} {
-		for name, build := range map[string]func([]string) []string{
-			"turn":    func(env []string) []string { return claudeRunEnv(env, "1h") },
-			"one-off": cleanClaudeEnv,
-		} {
-			env := append([]string{"PATH=/bin", "KEEP=yes"}, own...)
-			got := build(env)
-			var values []string
-			for _, e := range got {
-				if v, ok := strings.CutPrefix(e, "CLAUDE_CODE_DISABLE_ARTIFACT="); ok {
-					values = append(values, v)
-				}
-			}
-			if !slices.Equal(values, []string{"1"}) {
-				t.Errorf("%s, inherited %q: CLAUDE_CODE_DISABLE_ARTIFACT is %q, want 1 alone", name, own, values)
-			}
-			for _, keep := range []string{"PATH=/bin", "KEEP=yes"} {
-				if !slices.Contains(got, keep) {
-					t.Errorf("%s lost %q", name, keep)
-				}
-			}
-		}
-	}
-}
-
-func TestClaudeArtifactSettingReachesWSL(t *testing.T) {
-	cli := claudeCLI{wsl: &wslrun.Tool{Distro: "Ubuntu"}}
-	for name, env := range map[string][]string{
-		"turn":    claudeRunEnv(nil, "1h"),
-		"one-off": cleanClaudeEnv(nil),
-	} {
-		var names []string
-		for _, e := range cli.env(env, "") {
-			if v, ok := strings.CutPrefix(e, "WSLENV="); ok {
-				names = strings.Split(v, ":")
-			}
-		}
-		if !slices.Contains(names, "CLAUDE_CODE_DISABLE_ARTIFACT") {
-			t.Errorf("%s: Artifact setting does not reach WSL: %q", name, names)
 		}
 	}
 }
@@ -458,31 +333,19 @@ func TestClaudeLimits(t *testing.T) {
 	got := claudeLimits(json.RawMessage(`{"status":"allowed","resetsAt":1800000000,"rateLimitType":"five_hour","utilization":0.42,
 		"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1800000000},"seven_day":{"utilization":0.1,"resetsAt":1800500000}}}`))
 	slices.SortFunc(got, func(a, b provider.ClaudeLimit) int { return strings.Compare(a.Kind, b.Kind) })
-	// the status is the five hours', the window rateLimitType names; the week told none
-	want := []provider.ClaudeLimit{{Kind: "five_hour", Used: 0.42, ResetsAt: 1800000000, Status: "allowed"}, {Kind: "seven_day", Used: 0.1, ResetsAt: 1800500000}}
+	want := []provider.ClaudeLimit{{Kind: "five_hour", Used: 0.42, ResetsAt: 1800000000}, {Kind: "seven_day", Used: 0.1, ResetsAt: 1800500000}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("windows: %+v", got)
 	}
 	// without the windows: the one it is about, and one turned away is full
-	if got := claudeLimits(json.RawMessage(`{"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.9,"resetsAt":5}`)); !slices.Equal(got, []provider.ClaudeLimit{{Kind: "seven_day", Used: 0.9, ResetsAt: 5, Status: "allowed_warning"}}) {
+	if got := claudeLimits(json.RawMessage(`{"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.9,"resetsAt":5}`)); !slices.Equal(got, []provider.ClaudeLimit{{Kind: "seven_day", Used: 0.9, ResetsAt: 5}}) {
 		t.Fatalf("top level: %+v", got)
 	}
-	if got := claudeLimits(json.RawMessage(`{"status":"rejected","rateLimitType":"five_hour","resetsAt":7}`)); !slices.Equal(got, []provider.ClaudeLimit{{Kind: "five_hour", Used: 1, ResetsAt: 7, Status: "rejected"}}) {
+	if got := claudeLimits(json.RawMessage(`{"status":"rejected","rateLimitType":"five_hour","resetsAt":7}`)); !slices.Equal(got, []provider.ClaudeLimit{{Kind: "five_hour", Used: 1, ResetsAt: 7}}) {
 		t.Fatalf("rejected: %+v", got)
 	}
 	if got := claudeLimits(json.RawMessage(`{"status":"allowed"}`)); len(got) != 0 {
 		t.Fatalf("nothing said: %+v", got)
-	}
-	using := claudeUsingOverage(json.RawMessage(`{"isUsingOverage":true}`))
-	if using == nil || !*using {
-		t.Fatalf("using overage: %v", using)
-	}
-	using = claudeUsingOverage(json.RawMessage(`{"isUsingOverage":false}`))
-	if using == nil || *using {
-		t.Fatalf("overage ended: %v", using)
-	}
-	if using = claudeUsingOverage(json.RawMessage(`{"status":"allowed"}`)); using != nil {
-		t.Fatalf("overage not said: %v", using)
 	}
 }
 
@@ -814,156 +677,5 @@ func TestClaudePromptTellsPastCallsByTheRunsNames(t *testing.T) {
 	blocks, _ = renderClaudePrompt(&Request{Messages: msgs[:1], Tools: tools, ToolChoice: "name:Read"})
 	if got := text(blocks); !strings.Contains(got, "You must call the mcp__magpie__Read tool.") {
 		t.Errorf("a forced tool is named as the caller has it, not as the run can call it: %q", got)
-	}
-}
-
-func TestClaudeWebSearchUsesOwnUnlessSearchAll(t *testing.T) {
-	fresh(t)
-	tavily := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"query":"x","results":[{"title":"Go","url":"https://go.dev","content":"go","score":0.9}]}`)
-	}))
-	defer tavily.Close()
-
-	setSearchAll := func(all bool, searcher string) {
-		t.Helper()
-		st := settings.Load()
-		st.SearchAll = all
-		st.Searcher = searcher
-		if err := settings.Save(st); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	const body = `{"model":"claude-sonnet-5","max_tokens":100,"stream":false,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"latest go?"}]}`
-	// the same search asked on each API a client may speak to a Claude
-	// subscription: each is told to the run the same way (bridgeRequest)
-	inbound := []struct {
-		from provider.Protocol
-		path string
-		body string
-	}{
-		{provider.Anthropic, "/v1/messages", body},
-		{provider.Chat, "/v1/chat/completions", `{"model":"claude-sonnet-5","stream":false,"web_search_options":{},"messages":[{"role":"user","content":"latest go?"}]}`},
-		{provider.Responses, "/v1/responses", `{"model":"claude-sonnet-5","stream":false,"tools":[{"type":"web_search"}],"input":"latest go?"}`},
-		{provider.Gemini, "/v1beta/models/claude-sonnet-5:generateContent", `{"tools":[{"googleSearch":{}}],"contents":[{"role":"user","parts":[{"text":"latest go?"}]}]}`},
-	}
-
-	ask := func(ctx context.Context, from provider.Protocol, path, body string) (bool, []string) {
-		t.Helper()
-		s := New()
-		var gotWeb bool
-		var gotTools []string
-		start := func(_ context.Context, req *Request) (*subscriptionRun, <-chan Event, error) {
-			gotWeb = req.WebSearch
-			for _, tl := range req.Tools {
-				gotTools = append(gotTools, tl.Name)
-			}
-			ch := make(chan Event, 3)
-			ch <- Event{Kind: KStart, MsgID: "m1", Model: "claude-sonnet-5"}
-			ch <- Event{Kind: KText, Text: "ok"}
-			ch <- Event{Kind: KStop, Stop: "stop"}
-			close(ch)
-			return &subscriptionRun{bridge: s.subscription}, ch, nil
-		}
-		rec := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
-		var u Usage
-		if code, msg := s.serveSubscription(rec, r, from, "Claude Code", "claude-sonnet-5", "", []byte(body), &u, start); code != 200 {
-			t.Fatalf("%s: %d %s", from, code, msg)
-		}
-		return gotWeb, gotTools
-	}
-
-	// SearchAll on, but magpie has no searcher or search API: Claude keeps its own WebSearch.
-	forgetSearchKeys()
-	setSearchAll(true, "off")
-	for _, in := range inbound {
-		if web, tools := ask(context.Background(), in.from, in.path, in.body); !web || len(tools) != 0 {
-			t.Fatalf("%s, no magpie searcher: WebSearch=%v, tools=%v, want true and []", in.from, web, tools)
-		}
-	}
-
-	if err := provider.SetSearchAPI(provider.SearchAPI{Vendor: "tavily", Key: "tvly-good-0001", URL: tavily.URL}); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, in := range inbound {
-		// Default (SearchAll off): built-in WebSearch on, no duplicate magpie web_search tool.
-		setSearchAll(false, "")
-		if web, tools := ask(context.Background(), in.from, in.path, in.body); !web || len(tools) != 0 {
-			t.Fatalf("%s, SearchAll off: WebSearch=%v, tools=%v, want true and []", in.from, web, tools)
-		}
-
-		// SearchAll on with a working search API: only magpie's web_search tool, built-in WebSearch off.
-		setSearchAll(true, "off")
-		if web, tools := ask(context.Background(), in.from, in.path, in.body); web || !slices.Equal(tools, []string{"web_search"}) {
-			t.Fatalf("%s, SearchAll on: WebSearch=%v, tools=%v, want false and [web_search]", in.from, web, tools)
-		}
-
-		// Magpie's own searcher sub-request on behalf of another model: always built-in WebSearch.
-		if web, tools := ask(context.WithValue(context.Background(), searchingKey{}, true), in.from, in.path, in.body); !web || len(tools) != 0 {
-			t.Fatalf("%s, searcher request: WebSearch=%v, tools=%v, want true and []", in.from, web, tools)
-		}
-	}
-
-	if runtime.GOOS == "windows" {
-		return
-	}
-	dir := t.TempDir()
-	ownOut := filepath.Join(dir, "got-own")
-	mcpOut := filepath.Join(dir, "got-mcp")
-	script := `#!/bin/sh
-own=""
-mcp=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --tools) own="$2"; shift 2 ;;
-    --mcp-config) mcp="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf '%s' "$own" > "` + ownOut + `"
-tfile=$(printf '%s' "$mcp" | sed -n 's/.*"claude-mcp-helper","[^"]*","\([^"]*\)".*/\1/p')
-if [ -n "$tfile" ] && [ -f "$tfile" ]; then
-  cp "$tfile" "` + mcpOut + `"
-fi
-read -r _
-echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"claude-sonnet-5","usage":{"input_tokens":1}}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}}'
-echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
-echo '{"type":"stream_event","event":{"type":"message_stop"}}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
-`
-	testenv.Program(t, filepath.Join(dir, "claude"), script)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	runsEndWithTest(t, dir)
-	srv := New()
-	t.Cleanup(srv.subscription.abortAll)
-	p := provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}
-
-	runCLI := func(ctx context.Context, searchAll bool, searcher string) (string, string) {
-		t.Helper()
-		_ = os.Remove(ownOut)
-		_ = os.Remove(mcpOut)
-		setSearchAll(searchAll, searcher)
-		rec := httptest.NewRecorder()
-		var u Usage
-		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
-		if code, msg := srv.serveClaudeSubscription(rec, req, provider.Anthropic, p, "claude-sonnet-5", []byte(body), &u); code != 200 {
-			t.Fatalf("%d %s", code, msg)
-		}
-		gotOwn, _ := os.ReadFile(ownOut)
-		gotMCP, _ := os.ReadFile(mcpOut)
-		return string(gotOwn), strings.TrimSpace(string(gotMCP))
-	}
-	if own, mcp := runCLI(context.Background(), false, ""); own != "WebSearch" || mcp != "[]" {
-		t.Fatalf("CLI with SearchAll off: --tools=%q tools.json=%s", own, mcp)
-	}
-	if own, mcp := runCLI(context.Background(), true, "off"); own != "" || !strings.Contains(mcp, `"name":"web_search"`) {
-		t.Fatalf("CLI with SearchAll on: --tools=%q tools.json=%s", own, mcp)
-	}
-	if own, mcp := runCLI(context.WithValue(context.Background(), searchingKey{}, true), true, "off"); own != "WebSearch" || mcp != "[]" {
-		t.Fatalf("CLI searcher sub-request: --tools=%q tools.json=%s", own, mcp)
 	}
 }

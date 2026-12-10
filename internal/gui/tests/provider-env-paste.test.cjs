@@ -11,7 +11,6 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const own = "sk-ant-api03-Qx7vT2mK9pLw4RzN8bYc";
@@ -113,14 +112,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       web: `export\u00a0ANTHROPIC_\u200bBASE_URL=“https://relay.foo.com/anthropic”\nexport\u00a0ANTHROPIC_AUTH_TOKEN\uff1d\u201c${own}\u201d\u200b`,
       envPiece: `"env": {\n  "ANTHROPIC_BASE_URL": "https://relay.foo.com/anthropic",\n  "ANTHROPIC_AUTH_TOKEN": "${own}",\n},`,
       envLines: `"ANTHROPIC_BASE_URL": "https://relay.foo.com/anthropic",\n"ANTHROPIC_AUTH_TOKEN": "${own}"`,
-      envStringCommas: `{"env":{"ANTHROPIC_BASE_URL":"https://relay.foo.com/anthropic","ANTHROPIC_AUTH_TOKEN":"${own},]"}}`,
-      // trailing commas besides: they go, the key's own stay (#8804)
-      envStringCommasTrailing: `{"env":{"ANTHROPIC_BASE_URL":"https://relay.foo.com/anthropic","ANTHROPIC_AUTH_TOKEN":"${own},]",},}`,
     };
     for (const [name, text] of Object.entries(pasted)) {
       const c = await page.evaluate((s) => envOf(s), text);
-      const key = name.startsWith("envStringCommas") ? own + ",]" : own;
-      assert.deepEqual([c?.api, c?.base, c?.key, c?.name], ["anthropic", "https://relay.foo.com/anthropic", key, "Foo"], name);
+      assert.deepEqual([c?.api, c?.base, c?.key, c?.name], ["anthropic", "https://relay.foo.com/anthropic", own, "Foo"], name);
     }
     const openai = await page.evaluate((s) => envOf(s), `export OPENAI_BASE_URL=https://api.relay.io/v1 export OPENAI_API_KEY=${own}`);
     assert.deepEqual([openai.api, openai.base, openai.key], ["openai", "https://api.relay.io/v1", own]);
@@ -135,7 +130,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [];
-      recordNavigationErrors(page, engine, errors);
+      page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
       const w = words[lang];
       const ed = page.locator(".editor");
@@ -187,7 +182,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [];
-      recordNavigationErrors(page, engine, errors);
+      page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
       const w = words[lang];
       const ed = page.locator(".editor");
@@ -232,7 +227,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [];
-      recordNavigationErrors(page, engine, errors);
+      page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, []));
       const w = words[lang];
       const ed = page.locator(".editor");
@@ -274,7 +269,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [];
-      recordNavigationErrors(page, engine, errors);
+      page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
       const w = words[lang];
       const ed = page.locator(".editor");

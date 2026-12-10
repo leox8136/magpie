@@ -468,9 +468,7 @@ func TestCodexKeychainPromptWaitedFor(t *testing.T) {
 	}
 	// the user allows, however late
 	close(gate)
-	ended, stop := ask.done.ended()
-	<-ended
-	stop()
+	<-ask.done
 	if b, err := findCodexKeychain(dir, false); err != nil || !strings.Contains(string(b), "agent_identity") {
 		t.Fatalf("after the Allow: %s %v", b, err)
 	}

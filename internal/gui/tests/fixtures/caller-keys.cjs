@@ -45,9 +45,7 @@ function fixture(lang, theme, events, options = {}) {
     lanURLs: lan ? lanURLs : [], ...lanPublic(), ...(container().container ? { lanContainer: true } : {}),
     ...(container().containerHost ? { lanContainerHost: container().containerHost } : {}),
     ...(lan && options.lazyCat ? { lanLazyCat: options.lazyCat, ...(options.lazyCatBox ? { lanLazyCatBox: true } : {}) } : {}), fx: { rate: 7.2, at: new Date().toISOString() },
-    ...(options.publicURL ? { gateway: "http://127.0.0.1:3999", ...publicURL() } : {}),
-    // options.settings: more of settings.json, as Settings › Privacy's masking
-    ...(options.settings || {}) });
+    ...(options.publicURL ? { gateway: "http://127.0.0.1:3999", ...publicURL() } : {}) });
   const rows = [
     { callerKeyId: "laptop", callerKeyName: "Laptop", in: 100, out: 10, cost: 0.1 },
     { callerKeyId: "server", callerKeyName: "Server", in: 200, out: 20, cost: 0.2 },
@@ -82,7 +80,7 @@ function fixture(lang, theme, events, options = {}) {
         ...(lan ? { lan, lanURLs } : {}), ...container(), ...publicURL() } } : {}) })};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/favicon.ico") return route.fulfill({ status: 204 });
-    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme, ...(options.settings || {}) } });
+    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme } });
     if (url.pathname === "/api/providers") return json({
       providers: [{ id: "relay", name: "Relay", icon: "generic", models: [{ id: "m", name: "Model", on: true }], agents: [] }],
       gateway: { running: true, window: true, mine: true, url: "http://127.0.0.1:3999", lan, lanURLs: lan ? lanURLs : [], ...lanPublic(), ...container(), ...publicURL(), calls: [], groups: [] },
@@ -136,9 +134,6 @@ function fixture(lang, theme, events, options = {}) {
       }
       return json({ groups: accountGroups });
     }
-    // options.nameable: the models each key may name (?key=<id>, the
-    // server's access.MayName); a key not in it, every model
-    const nameable = options.nameable?.[url.searchParams.get("key")];
     if (url.pathname === "/api/caller-keys/models") return json({ models: [
       ...(options.groups ? [
         { id: "group/coding", name: "Coding", group: true },
@@ -152,19 +147,10 @@ function fixture(lang, theme, events, options = {}) {
         { id: "cf/@cf/cloudflare/clef", name: "Clef", provider: "cf", providerName: "Cloudflare", decides: true },
         { id: "ts/jev-latest", name: "Jev", provider: "ts", providerName: "TypeSafe", decides: true },
       ] : []),
-      // options.remote: a Remote magpie, Office, and its models
-      ...(options.remote ? [{ id: "office/codex/gpt-5.5", name: "GPT-5.5", provider: "office", providerName: "Office" }] : []),
-    ].filter((m) => !nameable || nameable.includes(m.id)), accounts: options.accounts === false ? [] : [
+    ], accounts: options.accounts === false ? [] : [
       { id: "relay/me@example.com", name: "me@example.com", provider: "relay", providerName: "Relay", account: true, plan: "Pro" },
       { id: "relay/spare@example.com", name: "spare@example.com", provider: "relay", providerName: "Relay", account: true },
       { id: "openai/k-1a2b3c", name: "k-1a2b3c", provider: "openai", providerName: "OpenAI", key: true },
-      // options.remote: this magpie's key for Office, and Office's own
-      // accounts (equinox0253 on Discord), "<remote>/<provider>/<id>"
-      ...(options.remote ? [
-        { id: "office/k-9f8e7d", name: "k-9f8e7d", provider: "office", providerName: "Office", key: true },
-        { id: "office/codex/acct-a1", name: "a1@example.com", provider: "office/codex", providerName: "Office · Codex", account: true, plan: "Pro", remote: "office" },
-        { id: "office/codex/acct-a2", name: "a2@example.com", provider: "office/codex", providerName: "Office · Codex", account: true, remote: "office" },
-      ] : []),
     ], providers: options.emptyProvider ? [{ id: "later/*", name: "Later", provider: "later", providerName: "Later" }] : [], groups: accountGroups });
     // the MCP servers and tools a key may be held to: magpie's own, then
     // the Library's (wakaka on Discord)
@@ -202,7 +188,6 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "remove-key") keys = keys.filter((v) => v !== k);
       if (action === "on-key" || action === "off-key") k.off = action === "off-key";
       if (action === "admin-key") k.admin = body.admin || undefined;
-      if (action === "memory-key") k.memory = body.memory || undefined;
       if (action === "limit-key") {
         // what a key has used is the fixture's; a new limit starts unused
         const usedOf = (l) => {
@@ -211,8 +196,6 @@ function fixture(lang, theme, events, options = {}) {
           const w = l.period === "account" && (options.accountWindows || []).find((w) => w.account === l.account && w.window === l.accountWindow);
           return { period: l.period, days: l.days, hours: l.hours, start: w ? w.start : new Date().toISOString(), reset: w ? w.reset : new Date(Date.now() + span).toISOString(),
             ...(l.period === "account" ? { account: l.account, accountWindow: l.accountWindow } : {}),
-            // a stop's share is the window's as the test lists it (its used)
-            ...(l.usedPct ? { usedPct: l.usedPct, accountUsed: w?.used || 0, stopped: (w?.used || 0) >= l.usedPct } : {}),
             calls: 0, tokens: 0, cost: 0, tokenLimit: l.tokens, costLimit: l.cost, tokensLeft: l.tokens, costLeft: l.cost, spent: false,
             ...(l.models ? { models: l.models } : {}) };
         };
@@ -247,18 +230,12 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "accounts-key") k.accounts = body.accounts?.length ? body.accounts : undefined;
       if (action === "mcp-key") k.mcp = body.mcp?.length ? body.mcp : undefined;
       if (action === "quotas-key") k.quotas = body.quotas || undefined;
-      if (action === "kinds-key") k.kinds = body.kinds || undefined;
       // as access.Update: a whole number from 0 (no limit) to 1000
       if (action === "concurrency-key") {
         if (!Number.isInteger(body.maxConcurrency) || body.maxConcurrency < 0 || body.maxConcurrency > 1000) return route.fulfill({ status: 400, json: { error: "Concurrency: a whole number from 0 to 1000" } });
         k.maxConcurrency = body.maxConcurrency || undefined;
       }
-      if (action === "sessions-key") {
-        if (!Number.isInteger(body.maxSessions) || body.maxSessions < 0 || body.maxSessions > 1000) return route.fulfill({ status: 400, json: { error: "Sessions at once: a whole number from 0 to 1000" } });
-        k.maxSessions = body.maxSessions || undefined;
-      }
       if (action === "tier-key") k.serviceTier = body.serviceTier || undefined;
-      if (action === "routing-key") k.routing = body.routing || undefined;
       if (action === "redact-key") k.redact = body.redact === "on" || body.redact === "off" ? body.redact : undefined;
       if (action === "access-key") k.readOnly = body.readOnly || undefined;
       // a key put at a place in the list, as access.Update keeps it;

@@ -83,9 +83,7 @@ func QianwenPlan(p Provider) bool {
 type qianwenSession struct {
 	Access string `json:"access"`
 	// Expires is when the platform said the access token runs out; zero
-	// when it said nothing magpie could read. It is never taken as signed
-	// out: the platform still takes the token hours past it (#5829), so
-	// only its refusal ends a sign-in.
+	// when it said nothing magpie could read
 	Expires  time.Time `json:"expires,omitzero"`
 	Email    string    `json:"email,omitempty"`
 	User     string    `json:"user,omitempty"`
@@ -482,10 +480,8 @@ func qianwenTime(v any) time.Time {
 	return time.Time{}
 }
 
-// errQianwenSession is a sign-in the platform refused (NeedLogin,
-// NotLogin, a 401 or 403, or a fresh console token turned away): it has no
-// refresh token, so the user signs in again. A sign-in past its saved
-// expires is not one until the platform says so (#5829).
+// errQianwenSession is a sign-in the platform no longer takes, or one past
+// its time: it has no refresh token, so the user signs in again.
 var errQianwenSession = errors.New("signed out of the Qwen AI platform: sign in again in the provider's settings")
 
 // qianwenNoSignIn is why a Qwen AI platform plan's card has no windows
@@ -547,13 +543,13 @@ func qianwenConsole() aliConsole {
 
 // qianwenReadUsage reads the plan's windows with the provider's sign-in: the
 // console token kept for it, made again once when the console says it
-// isn't logged in; a fresh one refused is a sign-in ended. The sign-in's
-// expires is not checked here: the platform answers its token past that
-// time (#5829), so only a refusal is signed out, and a read that failed
-// otherwise is an error, never signed out.
+// isn't logged in; a fresh one refused is a sign-in ended.
 func qianwenReadUsage(ctx context.Context, id string, now func() time.Time) ([]QuotaWindow, error) {
 	s, ok := qianwenSignIn(id)
 	if !ok || s.Access == "" {
+		return nil, errQianwenSession
+	}
+	if !s.Expires.IsZero() && now().After(s.Expires) {
 		return nil, errQianwenSession
 	}
 	for try := 0; ; try++ {

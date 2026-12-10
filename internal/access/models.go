@@ -11,29 +11,14 @@ import (
 	"unicode"
 )
 
-// NoModels is the model list of a key held to no model at all, one for
-// MCP servers only (ifitscolorful on X: an MCP gateway's key that can't
-// spend the subscriptions), as NoMCP is the MCP list of one for models
-// only. It matches no model, so every check of a key's models refuses
-// it, and the gateway refuses it every model route besides
-// (keySurfaceGuard). A magpie from before it reads it as a model no
-// provider has, so the key still reaches none.
-const NoModels = "-"
-
 // CleanModels is a key's model list as kept (#882): each pattern trimmed,
 // empty and repeated ones dropped. A pattern names a provider and a model,
 // "<provider>/<model>", every model of one, "<provider>/*", or a routing
-// group, "group/<name>"; NoModels alone holds the key to none, and is
-// dropped beside any model.
+// group, "group/<name>".
 func CleanModels(in []string) ([]string, error) {
 	var out []string
-	none := false
 	for _, m := range in {
 		m = strings.TrimSpace(m)
-		if m == NoModels {
-			none = true
-			continue
-		}
 		if m == "" || slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, m) }) {
 			continue
 		}
@@ -56,56 +41,27 @@ func CleanModels(in []string) ([]string, error) {
 	if len(out) > 500 {
 		return nil, errors.New("A key can list at most 500 models")
 	}
-	if len(out) == 0 && none {
-		return []string{NoModels}, nil
-	}
 	return out, nil
 }
 
-// ModelsOff is whether the key is held to no model at all (NoModels):
-// a key for MCP servers only. An issued key's Models are folded with its
-// issuer's already (identityOf).
-func (who Identity) ModelsOff() bool {
-	return len(who.Models) == 1 && who.Models[0] == NoModels
-}
-
-// MCPOff is whether the key, or the key it was issued under, is held to
-// no MCP server at all (NoMCP): a key for models only.
-func (who Identity) MCPOff() bool {
-	off := func(l []string) bool { return len(l) == 1 && l[0] == NoMCP }
-	return off(who.MCP) || who.Issuer != nil && off(who.Issuer.MCP)
-}
-
 // HeldModels is the models a key that lists models and accounts may
-// use, provider by provider (mayne_wong on X). A provider an account of
-// the key's is picked of is the key's on those accounts: every model of
-// it, "<provider>/*", unless the models pick some of that provider, which
-// then narrow it alone. A model picked of another provider never takes
-// it away: before, ticking a Claude account and Devin's swe-2-1 refused
-// every Claude model, and with swe-2-1 gone the key listed none. So a key
-// that names some accounts and no model may use only those accounts'
-// providers' models (Linka on Discord: ticking an account and no model
-// narrows the key to that account, never leaves it every model of every
-// other provider, #905), and one that lists models and no account is held
-// to those alone, as it always was. A regular expression, or a wildcard
-// before a model's last "/", may name any provider's models, so beside
-// one no account adds its provider: the key is never wider than its
-// list. An account kept out ("<provider>/!<ref>", LeiWang_2000 on X)
-// adds nothing: a key that only keeps some out may use every model. A
-// key held to no model (NoModels) stays so.
+// use. A key that names some accounts and no model may use only the
+// models of those accounts' providers, "<provider>/*" each (Linka on
+// Discord): in the Gateway page's "Models this key may use", ticking an
+// account and no model narrows the key to that account, and never leaves
+// it every model of every other provider, as it did when the accounts
+// held only the providers they name (#905). A key that lists models is
+// held to those, its accounts holding the providers they name, as before.
+// An account kept out ("<provider>/!<ref>", LeiWang_2000 on X) holds the
+// key to no model: a key that only keeps some out may use every model.
 func HeldModels(models, accounts []string) []string {
-	if !picksAccounts(accounts) || slices.Equal(models, []string{NoModels}) {
+	if len(models) > 0 || !picksAccounts(accounts) {
 		return models
 	}
-	out := slices.Clone(models)
+	var out []string
 	for _, a := range accounts {
-		pid, _ := cutEntry(a)
-		if pid == "" || Excluded(a) {
-			continue
-		}
-		if len(models) > 0 && (strings.Contains(pid, "\x00") || slices.ContainsFunc(models, func(m string) bool { return narrows(m, pid) })) {
-			// the models pick some of the provider, or may; an account
-			// group gone (heldToNothing) holds its accounts to none
+		pid, _, ok := strings.Cut(strings.TrimSpace(a), "/")
+		if !ok || pid == "" || Excluded(a) {
 			continue
 		}
 		m := pid + "/*"
@@ -119,20 +75,6 @@ func HeldModels(models, accounts []string) []string {
 		return []string{"/"}
 	}
 	return out
-}
-
-// narrows says the model entry m picks some of provider pid's models, or
-// may: one of pid's own ("<pid>/…"), a regular expression, or one with a
-// wildcard before its last "/" (any provider's).
-func narrows(m, pid string) bool {
-	if IsPattern(m) {
-		return true
-	}
-	if len(m) > len(pid) && m[len(pid)] == '/' && strings.EqualFold(m[:len(pid)], pid) {
-		return true
-	}
-	i := strings.LastIndex(m, "/")
-	return i > 0 && strings.Contains(m[:i], "*")
 }
 
 // Restricted says the key may use only the models or accounts it lists.
@@ -162,23 +104,8 @@ func ModelAllowed(patterns []string, id string) bool {
 		return true
 	}
 	for _, p := range patterns {
-		if p == NoModels {
-			continue // matches no model, "-" itself neither
-		}
 		if IsPattern(p) {
 			if patternMatches(p, id) {
-				return true
-			}
-			continue
-		}
-		if strings.IndexByte(p, '*') >= 0 {
-			if isASCII(p) && isASCII(id) {
-				if asciiStarMatchFold(p, id) {
-					return true
-				}
-				continue
-			}
-			if strings.EqualFold(p, id) || globRe(p).MatchString(id) {
 				return true
 			}
 			continue
@@ -186,57 +113,11 @@ func ModelAllowed(patterns []string, id string) bool {
 		if strings.EqualFold(p, id) {
 			return true
 		}
+		if strings.Contains(p, "*") && globRe(p).MatchString(id) {
+			return true
+		}
 	}
 	return false
-}
-
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-func asciiFoldEq(a, b byte) bool {
-	if a == b {
-		return true
-	}
-	if a >= 'A' && a <= 'Z' {
-		a += 'a' - 'A'
-	}
-	if b >= 'A' && b <= 'Z' {
-		b += 'a' - 'A'
-	}
-	return a == b
-}
-
-// asciiStarMatchFold matches an ASCII glob pattern ("*" matches any run of
-// bytes including '\n', matching compileGlob's "(?is)^...$") case-insensitively.
-func asciiStarMatchFold(pat, s string) bool {
-	pi, si := 0, 0
-	star, match := -1, 0
-	for si < len(s) {
-		if pi < len(pat) && pat[pi] == '*' {
-			star = pi
-			match = si
-			pi++
-		} else if pi < len(pat) && asciiFoldEq(pat[pi], s[si]) {
-			pi++
-			si++
-		} else if star >= 0 {
-			match++
-			si = match
-			pi = star + 1
-		} else {
-			return false
-		}
-	}
-	for pi < len(pat) && pat[pi] == '*' {
-		pi++
-	}
-	return pi == len(pat)
 }
 
 // globs keeps each pattern's expression compiled, as a model list asks
@@ -330,40 +211,6 @@ func patternMatches(p, id string) bool {
 		return re.MatchString(model)
 	}
 	return false
-}
-
-// nameable is the models key k may give a name of its own: those a
-// request by it may use, with its account groups in their place, as a
-// request reads them. None listed is every model.
-func nameable(k Key) ([]string, error) {
-	accounts, err := expandGroups(k.Accounts, loadGroups)
-	if err != nil {
-		return nil, err
-	}
-	return HeldModels(k.Models, accounts), nil
-}
-
-// MayName says which models key id may give a name of its own, as
-// aliases-key checks a name's model: the Model names editor's picker
-// offers those alone (hanzai on Discord). A key not found, or one whose
-// account groups can't be read, may name none.
-func MayName(id string) func(model string) bool {
-	none := func(string) bool { return false }
-	mu.Lock()
-	keys, err := load()
-	mu.Unlock()
-	if err != nil {
-		return none
-	}
-	i := slices.IndexFunc(keys, func(k Key) bool { return k.ID == id })
-	if i < 0 {
-		return none
-	}
-	held, err := nameable(keys[i])
-	if err != nil {
-		return none
-	}
-	return func(model string) bool { return ModelAllowed(held, model) }
 }
 
 // MaxAliases is the most model names a key may give.

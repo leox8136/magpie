@@ -74,33 +74,6 @@ var biliURLLanes = map[string]biliURLLane{
 		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.DshURL(a), biliPrefix) },
 		set: agent.DshThrough,
 	},
-	// PI-Desktop has no plugin of bili's, and its host loads no Pi package
-	// (only extensions in ~/.pi/agent/extensions it was told to trust), so
-	// bili's Pi plugin never reaches it; the base_url of magpie's row in
-	// its providers is an address its Settings edits, and goes through the
-	// prefix (connor_yang on Discord).
-	"pi-desktop": {
-		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.PIDesktopURL(a), biliPrefix) },
-		set: agent.PIDesktopThrough,
-	},
-	// Qoder and Qoder CN: only magpie's provider, a BYOK one, takes the
-	// prefix; Qoder's own subscription traffic is encrypted, which bili
-	// can't fold (bili's README, #7884).
-	"qoder": {
-		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
-		set: agent.QoderThrough,
-	},
-	"qoder-cn": {
-		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
-		set: agent.QoderThrough,
-	},
-	// Grok Build writes one magpie model table per catalog model, each with
-	// its own base_url. A local proxy's prefix in those addresses keeps
-	// billion-context folding the session across model picks and syncs (#8369).
-	"grok": {
-		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.GrokURL(a), biliPrefix) },
-		set: agent.GrokThrough,
-	},
 }
 
 // biliServing says bili start answers at biliOrigin: its health is
@@ -125,48 +98,6 @@ var biliServer struct {
 	sync.Mutex
 	ctx    context.Context
 	cancel context.CancelFunc
-	// done is closed when it has exited; heard is when it last answered,
-	// or was started
-	done  chan struct{}
-	heard time.Time
-}
-
-// biliDeadAfter is how long magpie's own bili start, still running, may
-// go without answering before it is taken for stuck and started again. A
-// bili busy for a few seconds (a fold, a large session read on its one
-// thread) misses a health check while it still serves the replies in
-// flight through it; ending it then cut every one of them short, which an
-// agent reads as the proxy closing the connection (connor_yang on
-// Discord: PI-Desktop's "other side closed" through bili's /bili/ prefix).
-// A var for tests.
-var biliDeadAfter = 3 * time.Minute
-
-// biliAnswers waits up to d for bili start to answer at biliOrigin,
-// giving up early when done, its process having exited, is closed.
-func biliAnswers(done chan struct{}, d time.Duration) bool {
-	for end := time.Now().Add(d); ; {
-		if biliServing() {
-			return true
-		}
-		if !time.Now().Before(end) {
-			return false
-		}
-		select {
-		case <-done:
-			return biliServing()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-}
-
-// exited is whether done, a bili start's, is closed.
-func exited(done chan struct{}) bool {
-	select {
-	case <-done:
-		return true
-	default:
-		return false
-	}
 }
 
 func biliServeLog() string { return filepath.Join(settings.Dir(), "bili-start.log") }
@@ -180,24 +111,12 @@ var biliServe = func(bin string) error {
 	biliServer.Lock()
 	defer biliServer.Unlock()
 	if biliServing() {
-		biliServer.heard = time.Now()
 		return nil
 	}
 	if biliServer.cancel != nil {
-		// magpie's own, which didn't answer: still running, it is busy or
-		// starting and is waited for, unless it has gone unanswered past
-		// biliDeadAfter; ended only when it exited or is stuck
-		if !exited(biliServer.done) {
-			if biliAnswers(biliServer.done, biliWait) {
-				biliServer.heard = time.Now()
-				return nil
-			}
-			if !exited(biliServer.done) && time.Since(biliServer.heard) < biliDeadAfter {
-				return fmt.Errorf("bili start is running but didn't answer at %s yet", biliOrigin)
-			}
-		}
+		// magpie's own, which stopped answering
 		biliServer.cancel()
-		biliServer.cancel, biliServer.done = nil, nil
+		biliServer.cancel = nil
 	}
 	parent := biliServer.ctx
 	if parent == nil {
@@ -226,17 +145,19 @@ var biliServe = func(bin string) error {
 		out.Close()
 		close(done)
 	}()
-	biliServer.cancel, biliServer.done, biliServer.heard = cancel, done, time.Now()
-	if biliAnswers(done, biliWait) {
-		return nil
-	}
-	if !exited(done) {
-		// still starting (bili reads its sessions first): kept, and
-		// waited for again from the next check
-		return fmt.Errorf("bili start is running but didn't answer at %s yet", biliOrigin)
+	biliServer.cancel = cancel
+	for end := time.Now().Add(biliWait); time.Now().Before(end); {
+		if biliServing() {
+			return nil
+		}
+		select {
+		case <-done:
+			end = time.Time{}
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 	cancel()
-	biliServer.cancel, biliServer.done = nil, nil
+	biliServer.cancel = nil
 	said, _ := os.ReadFile(biliServeLog())
 	why := lastLines(strings.TrimSpace(string(said)), 3)
 	if why == "" {
@@ -252,7 +173,7 @@ var biliStop = func() {
 	defer biliServer.Unlock()
 	if biliServer.cancel != nil {
 		biliServer.cancel()
-		biliServer.cancel, biliServer.done = nil, nil
+		biliServer.cancel = nil
 	}
 }
 
@@ -266,53 +187,10 @@ func biliURLOn(agents []*agent.Agent) bool {
 	return false
 }
 
-// biliLanesSeen are the agents detected with a lane through bili's prefix,
-// as last looked for: which agents are on this machine changes when one is
-// installed or taken out, not each 30 s tick, and each look built and
-// detected every agent magpie knows, ~0.9 MB a tick where bili is
-// installed. Whether a lane goes through bili is read each tick still.
-var biliLanesSeen struct {
-	sync.Mutex
-	home  string
-	at    time.Time
-	lanes []*agent.Agent
-}
-
-// biliLanesEvery is how long the agents biliLaneAgents found are kept.
-const biliLanesEvery = 5 * time.Minute
-
-// biliLaneAgents are the detected agents biliURLOn asks about, looked for
-// again after biliLanesEvery, in another home, or after setBiliURL.
-func biliLaneAgents() []*agent.Agent {
-	home, _ := os.UserHomeDir()
-	s := &biliLanesSeen
-	s.Lock()
-	defer s.Unlock()
-	if s.home == home && !s.at.IsZero() && time.Since(s.at) < biliLanesEvery {
-		return s.lanes
-	}
-	var lanes []*agent.Agent
-	for _, a := range biliAgents(detected()) {
-		if _, ok := biliURLLanes[a.ID]; ok {
-			lanes = append(lanes, a)
-		}
-	}
-	s.home, s.at, s.lanes = home, time.Now(), lanes
-	return lanes
-}
-
-// forgetBiliLanes has biliLaneAgents look again on its next call.
-func forgetBiliLanes() {
-	biliLanesSeen.Lock()
-	biliLanesSeen.at = time.Time{}
-	biliLanesSeen.Unlock()
-}
-
 // setBiliURL puts an agent's magpie provider through bili's prefix, with
 // bili start answering there first, or back on the gateway, and ends
 // magpie's bili start when nothing goes through it any more.
 func setBiliURL(a *agent.Agent, agents []*agent.Agent, bin string, on bool) (*BiliView, error) {
-	defer forgetBiliLanes()
 	b := newBackups()
 	if err := b.keep(a.ID, a.Path); err != nil {
 		return nil, err
@@ -350,22 +228,11 @@ func keepBiliServe(ctx context.Context) {
 		biliServer.ctx = ctx
 	}
 	biliServer.Unlock()
-	// bili's path first: it is kept (proc.FindTools, biliOwn), while
-	// which agents go through bili is every agent detected again and
-	// Grok's whole config parsed, ~1.7 MB each 30 s tick, for the many
-	// who never installed bili.
+	if !biliURLOn(detected()) {
+		return
+	}
 	bin := biliPath()
-	if bin == "" {
-		return
-	}
-	if !biliURLOn(biliLaneAgents()) {
-		return
-	}
-	if biliServing() {
-		// the answer biliDeadAfter counts from
-		biliServer.Lock()
-		biliServer.heard = time.Now()
-		biliServer.Unlock()
+	if bin == "" || biliServing() {
 		return
 	}
 	if err := biliServe(bin); err != nil {

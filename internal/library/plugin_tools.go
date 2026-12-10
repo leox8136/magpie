@@ -78,8 +78,7 @@ func adoptPluginTools() (bool, error) {
 		return false, err
 	}
 	// and each Remote magpie's router's (bridge_mcp.go)
-	// and Magpie Artifacts given unasked taken back, once (artifacts.go)
-	if plugins, bridges, arts := l.adoptPlugins(), l.adoptBridges(), l.withdrawArtifacts(); !plugins && !bridges && !arts {
+	if plugins, bridges := l.adoptPlugins(), l.adoptBridges(); !plugins && !bridges {
 		return false, nil
 	}
 	return true, l.save()
@@ -200,9 +199,7 @@ func pluginHubCall(ctx context.Context, agentID string, s *Server, tool string, 
 type PluginServer struct {
 	Name   string `json:"name"`
 	Plugin string `json:"plugin"` // plugin.Name, which PluginServerOn takes
-	// On is the Library's switch for it (!Hidden), so the Plugins page's
-	// Give to agents and Hide from agents say what the Library's row does:
-	// on with no agent ticked, an app at the MCP router's address has it
+	// On is whether any agent is given it
 	On bool `json:"on"`
 }
 
@@ -218,7 +215,7 @@ func PluginServers() map[string]PluginServer {
 	out := map[string]PluginServer{}
 	for _, s := range l.MCP {
 		if s.Plugin != "" {
-			out[s.Plugin] = PluginServer{Name: s.Name, Plugin: s.Plugin, On: !s.Hidden}
+			out[s.Plugin] = PluginServer{Name: s.Name, Plugin: s.Plugin, On: len(s.Agents) > 0}
 		}
 	}
 	return out
@@ -257,13 +254,11 @@ func PluginServerOn(pluginName string, on bool) (*Result, error) {
 		if len(want) == 0 {
 			want = l.hubAgents()
 		}
-		r := reachNow(l)
+		r := reachNow()
 		if len(want) == 0 {
 			hidden := settings.Load().AgentsHidden
 			for _, a := range r.order {
-				// another computer's agent (elsewhere.go) is given it
-				// there, by a tick of its own
-				if !slices.Contains(hidden, a) && !r.away[a] {
+				if !slices.Contains(hidden, a) {
 					want = append(want, a)
 				}
 			}

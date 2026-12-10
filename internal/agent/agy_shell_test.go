@@ -39,9 +39,6 @@ func TestAgyShell(t *testing.T) {
 	if s := a.Start(); s.Env != nil || s.Model != "" {
 		t.Fatalf("Start before: %+v", s)
 	}
-	if env, args := gateway.SendStart("agy"); env != nil || len(args) != 0 {
-		t.Fatalf("SendStart before: %q %q", env, args)
-	}
 	if err := a.Apply("model", "magpie/deepseek/pro"); err != nil {
 		t.Fatal(err)
 	}
@@ -63,10 +60,6 @@ func TestAgyShell(t *testing.T) {
 	}
 	if s := a.Start(); s.Model != "magpie/deepseek/pro" || strings.Join(s.Env, " ") != "GEMINI_API_KEY="+gateway.TokenFor("agy")+" GOOGLE_GEMINI_BASE_URL="+gateway.URL() {
 		t.Fatalf("Start: %+v", s)
-	}
-	// a comment sent to agy starts it the same way
-	if env, args := gateway.SendStart("agy"); strings.Join(env, " ") != "GEMINI_API_KEY="+gateway.TokenFor("agy")+" GOOGLE_GEMINI_BASE_URL="+gateway.URL() || len(args) != 4 || args[0] != "--settings" || !strings.HasSuffix(args[1], agyOverride) || args[2] != "--model" || args[3] != "magpie/deepseek/pro" {
-		t.Fatalf("SendStart: %q %q", env, args)
 	}
 
 	// wired before the function was given: the next start gives it
@@ -109,7 +102,7 @@ func TestAgyFunction(t *testing.T) {
 	for kind, want := range map[string]string{
 		"posix":      `if [ -x '/Users/o'\''neil/magpie' ]; then '/Users/o'\''neil/magpie' agy run "$@"; else command agy "$@"; fi`,
 		"fish":       `'/Users/o\'neil/magpie' agy run $argv`,
-		"powershell": `& '/Users/o''neil/magpie' agy env | ForEach-Object {`,
+		"powershell": `foreach ($l in @(& '/Users/o''neil/magpie' agy env))`,
 	} {
 		if got := agyFunction(kind, prog); !strings.Contains(got, want) {
 			t.Errorf("%s:\n%s\nwant it to have %s", kind, got, want)

@@ -1,9 +1,8 @@
 package gateway
 
 // DashScope (Alibaba Cloud Model Studio, Bailian, the Qwen AI platform and
-// Qwen Cloud, pay as you go and Token Plan alike) draws its Qwen-Image,
-// Wan 2.7 image and Z-Image models on its own API, not the OpenAI images
-// API: a POST to
+// Qwen Cloud, pay as you go and Token Plan alike) draws its Qwen-Image and
+// Wan 2.7 image models on its own API, not the OpenAI images API: a POST to
 // <host>/api/v1/services/aigc/multimodal-generation/generation, Bearer the
 // same key, of
 //
@@ -32,13 +31,11 @@ import (
 
 // dashScopeDraws is whether model draws on DashScope's multimodal-
 // generation API: the Qwen-Image models (qwen-image-3.0-pro, qwen-image-
-// edit-plus…), Wan 2.7's image ones and Z-Image (z-image-turbo, #7834).
-// Older Wan text-to-image models draw on another, asynchronous API and
-// are left as they were.
+// edit-plus…) and Wan 2.7's image ones. Older Wan text-to-image models
+// draw on another, asynchronous API and are left as they were.
 func dashScopeDraws(p provider.Provider, model string) bool {
 	m := strings.ToLower(model)
-	return dashScope(p) && (strings.HasPrefix(m, "qwen-image") || strings.HasPrefix(m, "wan2.7-image") ||
-		m == "z-image" || strings.HasPrefix(m, "z-image-"))
+	return dashScope(p) && (strings.HasPrefix(m, "qwen-image") || strings.HasPrefix(m, "wan2.7-image"))
 }
 
 // dashScopeRoot is the host's root the native API is under: the base given
@@ -86,16 +83,7 @@ func dashScopeBody(model string, d drawing) ([]byte, error) {
 		content = append(content, map[string]string{"image": pic.dataURL()})
 	}
 	content = append(content, map[string]string{"text": d.Prompt})
-	// no watermark unless the caller asks for one (watermark: true)
 	params := map[string]any{"watermark": false}
-	if v, ok := d.Extra["watermark"]; ok {
-		if d.Form {
-			v = formValue("watermark", v, nil)
-		}
-		if on, isBool := v.(bool); isBool {
-			params["watermark"] = on
-		}
-	}
 	if d.N > 1 {
 		params["n"] = d.N
 	}
@@ -114,7 +102,6 @@ func (s *Server) drawDashScope(ctx context.Context, p provider.Provider, model s
 	if err != nil {
 		return drawn{}, http.StatusBadRequest, err
 	}
-	body = rewriteModel(body, provider.UpstreamName(p, model))
 	url := dashScopeRoot(p) + "/api/v1/services/aigc/multimodal-generation/generation"
 	b, code, err := s.send(ctx, p, url, "application/json", body, true)
 	if err != nil {

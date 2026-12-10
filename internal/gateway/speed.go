@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yetone/magpie/internal/routes"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -85,7 +84,7 @@ func noteSpeed(c candidate, ttft int64, tokens int, w int64, now time.Time) {
 // usage.DecodeOf counts it for the Requests and Usage pages.
 func noteTrySpeed(c candidate, t Try, out, reasoning int, now time.Time) {
 	tokens, w := 0, int64(0)
-	if !t.ReasoningHidden || t.FirstText > 0 || t.FirstReasoning > 0 {
+	if !t.ReasoningHidden || t.FirstText > 0 {
 		tokens, w = usage.DecodeOf(out, reasoning, t.Millis, t.TTFT, t.FirstText, t.Flow, t.FirstReasoning)
 	}
 	noteSpeed(c, t.TTFT, tokens, w, now)
@@ -114,29 +113,4 @@ func forgetSpeeds() {
 	speeds.Lock()
 	speeds.m = map[string]speedRec{}
 	speeds.Unlock()
-}
-
-// speedProbe is a pool routed Speed first that counted a request toward
-// its next probe (routes.Probing), and whether its order was the probe's.
-type speedProbe struct {
-	pool   string
-	probed bool
-}
-
-// speedKept takes back, of each pool routed Speed first that counted the
-// request, what it counted toward its next probe, when affinity keeps the
-// conversation where it was: one request in routes.ProbeEvery of those
-// the order decides gives one not measured lately its turn, and a turn
-// given to a kept request goes to the next (lileo on Discord: a long
-// conversation spent the turns and the other models were never tried).
-func speedKept(cs []candidate) {
-	seen := map[string]bool{}
-	for _, c := range cs {
-		for _, pr := range c.probes {
-			if !seen[pr.pool] {
-				seen[pr.pool] = true
-				routes.ProbeKept(pr.pool, pr.probed)
-			}
-		}
-	}
 }

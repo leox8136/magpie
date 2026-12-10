@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -12,7 +13,7 @@ import (
 // .mjs). only is whether it is nothing else: no OpenCode plugin for the
 // host to load (no main, no exports).
 func Middleware(target string) (file string, only bool) {
-	st, err := statAt(target, target)
+	st, err := os.Stat(target)
 	if err != nil {
 		return "", false
 	}
@@ -25,7 +26,7 @@ func Middleware(target string) (file string, only bool) {
 		}
 		return "", false
 	}
-	b, err := readAt(target, filepath.Join(target, "package.json"))
+	b, err := os.ReadFile(filepath.Join(target, "package.json"))
 	if err != nil {
 		return "", false
 	}
@@ -58,7 +59,7 @@ func ListStamp() string { return listStamp() }
 // package.json's magpie.options: what its options editor starts from
 // before any are set.
 func OptionsExample(target string) map[string]any {
-	b, err := readAt(target, filepath.Join(target, "package.json"))
+	b, err := os.ReadFile(filepath.Join(target, "package.json"))
 	if err != nil {
 		return nil
 	}

@@ -23,7 +23,7 @@ func shapeChatTools(body []byte) []byte {
 	if !bodyHas(body, `"tools"`) {
 		return body
 	}
-	tools := topGet(body, "tools")
+	tools := gjson.GetBytes(body, "tools")
 	if !tools.IsArray() {
 		return body
 	}

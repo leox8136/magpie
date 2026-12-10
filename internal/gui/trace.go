@@ -1,9 +1,7 @@
 package gui
 
 import (
-	"context"
 	"encoding/json"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,7 +14,6 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -26,10 +23,6 @@ type traceJSON struct {
 	Mine   bool        `json:"mine"` // the trace here is live: this magpie serves the gateway, or this console reads the magpie that does (#2606)
 	Now    time.Time   `json:"now"`
 	Routes []routeJSON `json:"routes"`
-	// Owners is the sessions' listing the routes were named by (routeConvs'
-	// gen): a page that sends back another one is sent every route kept,
-	// named by this one
-	Owners int `json:"owners"`
 }
 
 type routeJSON struct {
@@ -38,11 +31,6 @@ type routeJSON struct {
 	Cost         float64 `json:"cost"`
 	Priced       bool    `json:"priced"`
 	Unpriced     int     `json:"unpriced"`
-	// Alone is what the same calls would have cost on the priciest member
-	// of the routing group it asked for (routeAlone): the stage floats up
-	// what the route saved when it is more than Cost. 0 for a route of no
-	// such group, or one not priced whole
-	Alone float64 `json:"alone,omitempty"`
 }
 
 // Name polling reuses the history evidence already loaded by this view. Never
@@ -96,15 +84,7 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 	}
 	routes = gw.ResolveTitleParents(routes)
 	out := make([]routeJSON, 0, len(routes))
-	// when the settings can't be read, no route is priced (unknown), never
-	// at the defaults' prices, which leave out any price the user set. The
-	// pricer reads them itself: it is in usage's ledger.go, which
-	// requests-v1.bin's key hashes (rowSource)
-	var priceOf func([]usage.Record) usage.Totals
-	_, unread := settings.SharedChecked()
-	if unread == nil {
-		priceOf = usage.NewPricer()
-	}
+	priceOf := usage.NewPricer()
 	ids := make([]string, 0, len(routes))
 	for _, r := range routes {
 		if r.Agent == "codex" {
@@ -124,11 +104,6 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 	}
 	owners := routeSessions(need, loose)
 	pub := publicRefs()
-	// the agent each is drawn under: a client the user counts as an agent
-	// on the Usage page (Count as an agent…) is that agent here too, by the
-	// same reader. Set last: the titles and owners above go by the
-	// client's own name, as the gateway does
-	reported := usage.ReportingAs()
 	for _, r := range routes {
 		r = publicRoute(r, pub)
 		if looseRoute(r) {
@@ -140,12 +115,9 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 		r.Usage = cacheCounted(r.Usage)
 		recs := make([]usage.Record, len(r.Usage))
 		for i, u := range r.Usage {
-			recs[i] = u.PricingRecord(r.Time)
+			recs[i] = u.PricingRecord()
 		}
-		sum := usage.Totals{Calls: len(recs), Unpriced: len(recs)}
-		if unread == nil {
-			sum = priceOf(recs)
-		}
+		sum := priceOf(recs)
 		// Old history and calls without token counts stay unknown, not free.
 		priced := sum.Calls > sum.Unpriced && sum.Input+sum.Output > 0
 		name := ""
@@ -156,12 +128,7 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 			}
 			name = titles[id]
 		}
-		alone := 0.0
-		if priced {
-			alone = routeAlone(r.Model, recs, sum.Unpriced)
-		}
-		r.Agent = reported(r.Agent)
-		out = append(out, routeJSON{Route: r, SessionTitle: name, Cost: sum.Cost, Priced: priced, Unpriced: sum.Unpriced, Alone: alone})
+		out = append(out, routeJSON{Route: r, SessionTitle: name, Cost: sum.Cost, Priced: priced, Unpriced: sum.Unpriced})
 	}
 	return out
 }
@@ -170,9 +137,8 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 // gateway's reply and conversation ids are theirs (sessions' ResponseIDs
 // and Convs): dsh's, whose chat-completions and messages routes send no
 // session id (changqiu4890 on Discord: Routing put every dsh request under
-// "No session ID"), and Dim's, which sends none either (its first prompt,
-// sessions.DimConv; quentin_hsu on X: no title where OpenCode's had one).
-var convAgents = map[string]bool{"dsh": true, "dim": true}
+// "No session ID").
+var convAgents = map[string]bool{"dsh": true}
 
 // looseKeys are the agent and ids (ownerKey's) a route of such an agent
 // that names no session is to be found by, and whose absence from the
@@ -216,32 +182,13 @@ func looseRoute(r gateway.Route) bool {
 // Routing page polls: listing the sessions reads every agent's folder, so
 // it is made again only when it is convsKept old, or convsFresh old and a
 // route's id isn't in it (a reply or a session begun since).
-//
-// It is made in the background, never in the page's request: a first
-// listing reads every session file changed since magpie last did, and
-// after an upgrade that reads them again (minutes over a large history),
-// under the lock every other reader of sessions waits on. The Routing
-// page waited for it with nothing drawn (yyhhyyyyyy on X: Routing stuck
-// on its first frame once a Dim route was in the trace, from 0.1.5263).
-// A trace waits convsWait for it; past that its routes go out with the
-// owners already known, and the page is told the listing changed (gen)
-// to ask for its routes again, named.
 var routeConvs struct {
 	sync.Mutex
-	at     time.Time
-	of     map[string]string // replaced, never changed: read outside the lock
-	gen    int               // counts each change of of
-	listed chan struct{}     // closed when the listing under way is in; nil when none is
+	at time.Time
+	of map[string]string // replaced, never changed: read outside the lock
 }
 
 var convsFresh, convsKept = 2 * time.Second, time.Minute
-
-// convsWait is how long a trace waits for a listing under way before its
-// routes go out without it.
-var convsWait = time.Second
-
-// listForOwners lists the sessions routeOwners reads (a test's to hold).
-var listForOwners = func() []sessions.Session { return sessions.List(0) }
 
 // routeSessions is routeOwners for the routes of a page that has a route
 // that names no session (need), nil for one with none, so it lists
@@ -251,6 +198,7 @@ func routeSessions(need bool, keys []string) map[string]string {
 		return nil
 	}
 	routeConvs.Lock()
+	defer routeConvs.Unlock()
 	age := time.Since(routeConvs.at)
 	stale := routeConvs.of == nil || age >= convsKept
 	if !stale && age >= convsFresh {
@@ -261,48 +209,10 @@ func routeSessions(need bool, keys []string) map[string]string {
 			}
 		}
 	}
-	listed := routeConvs.listed
-	if stale && listed == nil {
-		listed = make(chan struct{})
-		routeConvs.listed = listed
-		go listOwners(listed)
+	if stale {
+		routeConvs.of, routeConvs.at = routeOwners(sessions.List(0)), time.Now()
 	}
-	of := routeConvs.of
-	routeConvs.Unlock()
-	if !stale {
-		return of
-	}
-	wait := time.NewTimer(convsWait)
-	defer wait.Stop()
-	select {
-	case <-listed:
-	case <-wait.C:
-		return of
-	}
-	routeConvs.Lock()
-	defer routeConvs.Unlock()
 	return routeConvs.of
-}
-
-// listOwners makes routeConvs again, and closes listed once it is in.
-func listOwners(listed chan struct{}) {
-	of := routeOwners(listForOwners())
-	routeConvs.Lock()
-	if !maps.Equal(of, routeConvs.of) {
-		routeConvs.gen++
-	}
-	routeConvs.of, routeConvs.at = of, time.Now()
-	routeConvs.listed = nil
-	routeConvs.Unlock()
-	close(listed)
-}
-
-// convsGen is routeConvs' gen, and the listing under way if one is (nil
-// if none).
-func convsGen() (int, chan struct{}) {
-	routeConvs.Lock()
-	defer routeConvs.Unlock()
-	return routeConvs.gen, routeConvs.listed
 }
 
 // cacheCounted marks the usage of a vendor that counts no cache as such,
@@ -404,12 +314,6 @@ func mainView(q url.Values) string {
 				s = f[0]
 			}
 			view += "&q=" + url.QueryEscape(s)
-		}
-	case "providers":
-		// the panel's agent model list opening a provider it names as
-		// left out (agentleft.js): the window opens on its editor
-		if id := q.Get("edit"); id != "" && mainName.MatchString(id) {
-			view += "&edit=" + url.QueryEscape(id)
 		}
 	case "routing":
 		if id, err := strconv.ParseInt(q.Get("req"), 10, 64); err == nil && id > 0 {
@@ -620,58 +524,21 @@ func traceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/gateway/trace", func(rw http.ResponseWriter, r *http.Request) {
 		gw := served.Load()
 		out := traceJSON{TraceState: gateway.TraceState{Routes: []gateway.Route{}}, Mine: gw != nil}
-		q := r.URL.Query()
-		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		var wait time.Duration
-		if q.Get("wait") != "" {
+		if r.URL.Query().Get("wait") != "" {
 			wait = 25 * time.Second
 		}
-		trace := func(ctx context.Context, after int64, wait time.Duration) {
-			if gw != nil {
-				out.TraceState = gw.Trace(ctx, after, wait)
-			} else if st, ok := gateway.OwnerTrace(ctx, after, wait); ok {
-				// another magpie on this computer serves the gateway: show the
-				// routing it decides here too, live, and let the page name the
-				// process that is routing (#2606)
-				out.TraceState = st
-				out.Mine = true
-			}
-		}
-		// the page's routes were named by another listing of the sessions
-		// than the one in now: every route kept is sent again, named by it
-		// (the listing came after them, or changed since)
-		had, asked := q.Get("owners"), q.Has("owners")
-		gen, listed := convsGen()
-		if asked && had != strconv.Itoa(gen) {
-			after = 0
-		}
-		ctx := r.Context()
-		if wait > 0 && listed != nil && asked {
-			// a page waiting hears of the listing as soon as it is in
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			defer cancel()
-			go func() {
-				select {
-				case <-listed:
-					cancel()
-				case <-ctx.Done():
-				}
-			}()
-		}
-		trace(ctx, after, wait)
-		if asked && after != 0 && r.Context().Err() == nil {
-			if g, _ := convsGen(); strconv.Itoa(g) != had {
-				gen = g
-				trace(r.Context(), 0, 0)
-			} else if ctx.Err() != nil {
-				// woken by a listing that named nothing new: the state as
-				// it is, whole (a cut wait's has no lifted rests)
-				trace(r.Context(), after, 0)
-			}
+		if gw != nil {
+			out.TraceState = gw.Trace(r.Context(), after, wait)
+		} else if st, ok := gateway.OwnerTrace(r.Context(), after, wait); ok {
+			// another magpie on this computer serves the gateway: show the
+			// routing it decides here too, live, and let the page name the
+			// process that is routing (#2606)
+			out.TraceState = st
+			out.Mine = true
 		}
 		out.Now = time.Now()
-		out.Owners = gen
 		out.Routes = pricedRoutes(out.TraceState.Routes)
 		writeJSON(rw, out)
 	})
@@ -709,27 +576,11 @@ func traceRoutes(mux *http.ServeMux) {
 		var in struct {
 			Key string `json:"key"`
 		}
-		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" {
+		gw := served.Load()
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" || gw == nil {
 			http.Error(rw, "nothing to lift", http.StatusBadRequest)
 			return
 		}
-		if gw := served.Load(); gw != nil {
-			writeJSON(rw, map[string]bool{"lifted": gw.Unrest(in.Key)})
-			return
-		}
-		// the rests shown are another magpie's, the one serving the
-		// gateway: lifted there, where requests are routed (mayne_wong on
-		// X: Try now answered "nothing to lift", and only a restart let the
-		// account be asked again)
-		lifted, err := ownerUnrest(r.Context(), in.Key, false)
-		if err != nil {
-			http.Error(rw, err.Error(), http.StatusBadGateway)
-			return
-		}
-		writeJSON(rw, map[string]bool{"lifted": lifted})
+		writeJSON(rw, map[string]bool{"lifted": gw.Unrest(in.Key)})
 	})
 }
-
-// ownerUnrest asks the magpie serving the gateway to lift a rest.
-// Swapped in tests.
-var ownerUnrest = gateway.OwnerUnrest

@@ -12,7 +12,6 @@ import (
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
-	"github.com/yetone/magpie/internal/testenv"
 	"github.com/yetone/magpie/internal/usage"
 	"gopkg.in/yaml.v3"
 )
@@ -22,7 +21,7 @@ import (
 // package.json naming it.
 func pluggedHome(t *testing.T, srcs ...string) string {
 	t.Helper()
-	home := testenv.TempDir(t)
+	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -170,7 +169,7 @@ export default {
 func TestPluggedRefused(t *testing.T) {
 	pluggedHome(t,
 		`export const agent = { id: "codex", config: "~/x.json", model: "m" };`,
-		`export const agent = { id: "bad", config: "~/x.ini", model: "m" };`,
+		`export const agent = { id: "bad", config: "~/x.toml", model: "m" };`,
 		`export const agent = { id: "boom", config: "~/.boom.json", model: "m" };
 export function connect() { throw new Error("no gateway for me"); }`,
 		`syntax error here (`,

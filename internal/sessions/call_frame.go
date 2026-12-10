@@ -48,11 +48,8 @@ var shardDecoders sync.Pool
 
 var errShardFrame = errors.New("bad call frame")
 
-// decodeFrame decodes a binary (\x00MC1) or legacy gob callFrame into frame.
+// decodeFrame decodes the gob stream data into frame.
 func decodeFrame(data []byte, frame *callFrame) error {
-	if hasBinMagic(data, binMagicCallFrame) {
-		return decodeCallFrameBin(data, frame)
-	}
 	types, ok := gobTypes(data)
 	if !ok {
 		return errShardFrame

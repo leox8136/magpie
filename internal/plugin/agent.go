@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -11,7 +12,7 @@ import (
 // path to a *.agent.js (or .mjs). only is whether it is nothing else: no
 // OpenCode plugin for the host to load (no main, no exports).
 func Agent(target string) (file string, only bool) {
-	st, err := statAt(target, target)
+	st, err := os.Stat(target)
 	if err != nil {
 		return "", false
 	}
@@ -22,7 +23,7 @@ func Agent(target string) (file string, only bool) {
 		}
 		return "", false
 	}
-	b, err := readAt(target, filepath.Join(target, "package.json"))
+	b, err := os.ReadFile(filepath.Join(target, "package.json"))
 	if err != nil {
 		return "", false
 	}
@@ -42,7 +43,7 @@ func Agent(target string) (file string, only bool) {
 
 // InMagpieOnly is whether everything a plugin at target has runs in
 // magpie's own process, its gateway middleware, its agent and what it adds
-// to the window, or a privacy model launcher, so the host has nothing of it to load.
+// to the window, so the host has nothing of it to load.
 func InMagpieOnly(target string) bool {
 	if Gateway(target) != "" {
 		return false
@@ -50,9 +51,8 @@ func InMagpieOnly(target string) bool {
 	mw, mwOnly := Middleware(target)
 	ag, agOnly := Agent(target)
 	pg, pgOnly := Window(target)
-	privacy, privacyOnly := PrivacyModels(target)
-	if mw == "" && ag == "" && pg == nil && privacy == nil {
+	if mw == "" && ag == "" && pg == nil {
 		return false
 	}
-	return (mw == "" || mwOnly) && (ag == "" || agOnly) && (pg == nil || pgOnly) && (privacy == nil || privacyOnly)
+	return (mw == "" || mwOnly) && (ag == "" || agOnly) && (pg == nil || pgOnly)
 }

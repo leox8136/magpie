@@ -36,8 +36,7 @@ func ForgetReorders() { reorderedAt.Clear() }
 
 // SetAccountOrder changes the order used by routing, not just its presentation.
 // The first enabled account becomes first through the same switch used by Make
-// first, unless the agent is kept signed in to another (KeepLoginAs) or is
-// Claude Code on the gateway (claudeOnGateway). Disabled accounts can be moved, but never silently enabled by a drag.
+// first, unless the agent is kept signed in to another (KeepLoginAs). Disabled accounts can be moved, but never silently enabled by a drag.
 func SetAccountOrder(id string, order []string) error {
 	err := setAccountOrder(id, order)
 	if err == nil {
@@ -129,10 +128,9 @@ func arrangeLoginsAs(agent, stored string, order []string) error {
 	}
 	err := writeLogins(ls)
 	loginsMu.Unlock()
-	// kept signed in to an account of the user's choosing, or Claude Code
-	// on the gateway, the order is the gateway's alone: the sign-in stays
-	// (#524, claudeOnGateway)
-	if err != nil || first.Active || keptAs(agent) != "" || claudeOnGateway(agent) {
+	// kept signed in to an account of the user's choosing, the order is
+	// the gateway's alone: the sign-in stays (#524)
+	if err != nil || first.Active || keptAs(agent) != "" {
 		return err
 	}
 	if err = SwitchLogin(agent, order[0]); err == nil {

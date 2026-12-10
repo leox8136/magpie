@@ -19,38 +19,13 @@ const (
 	AttributionCustom = "custom" // the user's own trailer text: magpie never writes over it
 )
 
-type ClaudeSettings struct {
-	path   string
-	distro *distro
-	// id is the install's agent id when it isn't this computer's Claude
-	// Code (claude@wsl:<distro>), which its stash keys go under
-	id string
-}
-
-func (a *Agent) ClaudeSettings() (*ClaudeSettings, error) {
-	if a.unreached != nil {
-		return nil, a.unreached
-	}
-	if a.WSL != "" && (a.claudeSettings == nil || a.claudeSettings.distro == nil || !a.claudeSettings.distro.live()) {
-		return nil, fmt.Errorf("Claude Code settings are unavailable in WSL %s", a.WSL)
-	}
-	if a.claudeSettings == nil {
-		return nil, fmt.Errorf("%s has no Claude Code settings", a.Name)
-	}
-	return a.claudeSettings, nil
-}
-
-func localClaudeSettings(home string) ClaudeSettings {
-	return ClaudeSettings{path: filepath.Join(here(tuneHome(home)).claudeDir(), "settings.json")}
+func attributionPath(home string) string {
+	return filepath.Join(here(tuneHome(home)).claudeDir(), "settings.json")
 }
 
 // ClaudeAttribution reads whether Claude Code adds its commit trailer.
 func ClaudeAttribution(home string) string {
-	return localClaudeSettings(home).Attribution()
-}
-
-func (settings ClaudeSettings) Attribution() string {
-	p := settings.path
+	p := attributionPath(home)
 	if raw, ok := edit.GetJSONRaw(p, "attribution"); ok && raw == "false" {
 		return AttributionOff
 	}
@@ -70,12 +45,8 @@ func (settings ClaudeSettings) Attribution() string {
 // own default: what hid it is taken out) or off (attribution.commit = "").
 // A trailer text the user wrote is left as it is, whatever is asked.
 func ClaudeAttributionSet(home string, on bool) error {
-	return localClaudeSettings(home).SetAttribution(on)
-}
-
-func (settings ClaudeSettings) SetAttribution(on bool) error {
-	p := settings.path
-	cur := settings.Attribution()
+	p := attributionPath(home)
+	cur := ClaudeAttribution(home)
 	if cur == AttributionCustom {
 		return fmt.Errorf("attribution.commit holds your own text in Claude Code's settings.json: change it there")
 	}

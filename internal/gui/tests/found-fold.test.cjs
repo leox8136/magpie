@@ -105,7 +105,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForTimeout(200);
       assert.equal(await rows(page).count(), 5);
       await page.locator("#view-library button.lib-importall").click();
-      await page.locator(".proto-menu .pm-go").click();
       await page.waitForTimeout(300);
       assert.equal(posts[0].length, 52);
     });
@@ -125,7 +124,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       found = [];
       foundServers = servers(20);
       const page = await open("en", [], "mcp");
-      const srows = page.locator("#view-library .lib-list:not(.lib-hublist) > .lib-row");
+      const srows = page.locator("#view-library .lib-list > .lib-row");
       await page.locator("#view-library button.lib-foundmore").waitFor();
       assert.equal(await srows.count(), 5);
       assert.equal((await page.locator("#view-library button.lib-foundmore").textContent()).trim(), "Show 15 more");

@@ -1,4 +1,4 @@
-//go:build darwin && arm64 && cgo
+//go:build darwin && cgo
 
 // Package coreml runs a compiled CoreML program with an input x
 // [1, s, h] and mask [1, 1, 1, s] and an output logits [1, s, k]: the
@@ -144,6 +144,7 @@ import "C"
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -164,14 +165,10 @@ func Compile(pkg, out string) error {
 }
 
 // Model is a compiled program, opened for the Neural Engine, the GPU or
-// the CPU, whichever CoreML picks; Close lets it go. A GC cleanup doesn't:
-// a native object is released when its owner says so, after any read on
-// it, never on the runtime's own goroutine at a time no one chose (#9335,
-// where Level Zero's cleanup crashed magpie on Windows).
+// the CPU, whichever CoreML picks; it is let go with the last reference.
 type Model struct {
-	mu     sync.Mutex // held by Run and Close
-	m      unsafe.Pointer
-	closed bool
+	mu sync.Mutex
+	m  unsafe.Pointer
 	// Device is where CoreML's plan runs most of the program, by its
 	// estimated cost: "Neural Engine", "GPU" or "CPU"; "" where the plan
 	// can't be read (before macOS 14.4), and DeviceErr says why.
@@ -228,26 +225,8 @@ func Open(path string) (*Model, error) {
 	} else if m.Device = Most(sh); m.Device == "" {
 		m.DeviceErr = errors.New("the compute plan places no operation")
 	}
+	runtime.AddCleanup(m, func(p unsafe.Pointer) { C.gmlClose(p) }, p)
 	return m, nil
-}
-
-// ErrClosed is Run's error on a Model that was closed.
-var ErrClosed = errors.New("the CoreML model was closed")
-
-// Close releases the program, once, after a Run in flight returns; Run
-// after it is ErrClosed.
-func (m *Model) Close() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
-	m.closed = true
-	p := m.m
-	m.m = nil
-	if p != nil {
-		C.gmlClose(p)
-	}
 }
 
 // Run is the logits [s, k] for x [s, h] and mask [s].
@@ -257,12 +236,9 @@ func (m *Model) Run(x, mask []float32, s, h, k int) ([]float32, error) {
 	}
 	out := make([]float32, s*k)
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, ErrClosed
-	}
 	ce := C.gmlRun(m.m, (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
 	m.mu.Unlock()
+	runtime.KeepAlive(m)
 	if ce != nil {
 		defer C.free(unsafe.Pointer(ce))
 		return nil, errors.New(C.GoString(ce))

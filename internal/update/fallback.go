@@ -26,15 +26,8 @@ import (
 // feed. The files themselves are on github.com (Asset.GitHub), which
 // download already takes, with its API route.
 //
-// The Stable and Daily channels are the site's choice (a release a week,
-// a release a day), which GitHub's own release list can't give. The site
-// makes the pick and .github/workflows/channels.yml copies it each hour to
-// GitHub, as <channel>.json on yetone/magpie's channels branch
-// (channelsRepo, channelsRef): on Stable or Daily the release GitHub gives
-// is that pick's tag, never the newest (coldin04 on X: GitHub only on
-// Daily still asked usemagpie.ai, and couldn't update without it). The
-// pick names a version and nothing else; what is installed is held to the
-// signature as any other release is.
+// The Stable channel is the site's choice (a release a week), which
+// GitHub can't give: on Stable a failed feed stays a failed feed.
 
 // releaseRepo is where releases are published.
 const releaseRepo = "yetone/magpie-releases"
@@ -50,39 +43,23 @@ var siteFeed = Site + "/api/latest"
 // maxSmall bounds SHA256SUMS and its signature.
 const maxSmall = 1 << 20
 
-// channelsRepo and channelsRef are where GitHub keeps each channel's pick:
-// <channel>.json ({"version": "0.1.5000", "urgent": false}) on that
-// branch. Vars for tests.
-var (
-	channelsRepo = "yetone/magpie"
-	channelsRef  = "channels"
-)
-
 // fallsBack says whether a failed feed goes on to GitHub: the default
-// feed, on every channel, and not an ask already cancelled.
+// feed, not the Stable or Daily channel, and not an ask already cancelled.
 func fallsBack(ctx context.Context) bool {
-	return ctx.Err() == nil && Feed() == siteFeed && Source() == ""
+	return ctx.Err() == nil && Feed() == siteFeed && !Picked() && Source() == ""
 }
 
 // githubOnly says whether the release is read from GitHub alone, with no
-// try at the feed: Settings' GitHub only, on the default feed, on every
-// channel (Stable's and Daily's pick read from GitHub too).
+// try at the feed: Settings' GitHub only, on the default feed and not on
+// Stable or Daily (whose release only the site knows; its files still come
+// from GitHub).
 func githubOnly() bool {
-	return Feed() == siteFeed && Source() == settings.UpdateSourceGitHub
+	return Feed() == siteFeed && !Picked() && Source() == settings.UpdateSourceGitHub
 }
 
-// githubLatest is channel's release as GitHub gives it, verified: the
-// newest on every version (""), the pick GitHub keeps on Stable or Daily.
-func githubLatest(ctx context.Context, lang, channel string) (*Release, error) {
-	want := ""
-	if channel != "" {
-		v, err := githubPick(ctx, channel)
-		if err != nil {
-			return nil, err
-		}
-		want = "v" + v
-	}
-	tag, notes, page, files, err := githubTag(ctx, want)
+// githubLatest is the newest release as GitHub gives it, verified.
+func githubLatest(ctx context.Context, lang string) (*Release, error) {
+	tag, notes, page, files, err := githubTag(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -130,42 +107,12 @@ type ghFile struct {
 	size int64
 }
 
-// githubPick is the version GitHub keeps as channel's pick (Stable or
-// Daily), read from the API, else from github.com (through the mirror the
-// user gave). A pick that can't be read is an error, never the newest
-// release: that would hand a week's releases to someone who chose one.
-func githubPick(ctx context.Context, channel string) (string, error) {
-	name := url.PathEscape(channel) + ".json"
-	b, err := githubSmall(ctx,
-		smallTry{u: fmt.Sprintf("%s/repos/%s/contents/%s?ref=%s", githubAPI, channelsRepo, name, url.QueryEscape(channelsRef)), accept: "application/vnd.github.raw"},
-		smallTry{u: mirrored(mirrorOf(ctx), fmt.Sprintf("%s/%s/raw/%s/%s", githubWeb, channelsRepo, channelsRef, name))})
-	if err != nil {
-		return "", fmt.Errorf("the %s channel's release on GitHub: %w", channel, err)
-	}
-	var pick struct {
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal([]byte(b), &pick); err != nil {
-		return "", fmt.Errorf("the %s channel's release on GitHub: %w", channel, err)
-	}
-	v := strings.TrimPrefix(strings.TrimSpace(pick.Version), "v")
-	if parse(v) == nil {
-		return "", fmt.Errorf("the %s channel's release on GitHub names no version (%q)", channel, pick.Version)
-	}
-	return v, nil
-}
-
-// githubTag is the release's tag, notes, page and the files the API
-// lists: want's ("v0.1.5000"), or the newest when want is "". The API is
-// asked first; limited or unreachable, want stands as it is, and the
-// newest comes from the release page's redirect, the tag alone.
-func githubTag(ctx context.Context, want string) (tag, notes, page string, files map[string]ghFile, err error) {
+// githubTag is the newest release's tag, notes, page and the files the
+// API lists. The API is asked first; limited or unreachable, the release
+// page's redirect gives the tag alone.
+func githubTag(ctx context.Context) (tag, notes, page string, files map[string]ghFile, err error) {
 	files = map[string]ghFile{}
-	which := "latest"
-	if want != "" {
-		which = "tags/" + url.PathEscape(want)
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/repos/%s/releases/%s", githubAPI, releaseRepo, which), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/repos/%s/releases/latest", githubAPI, releaseRepo), nil)
 	if err != nil {
 		return
 	}
@@ -184,7 +131,7 @@ func githubTag(ctx context.Context, want string) (tag, notes, page string, files
 					Size int64  `json:"size"`
 				} `json:"assets"`
 			}
-			if derr := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&gh); derr == nil && gh.Tag != "" && (want == "" || gh.Tag == want) {
+			if derr := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&gh); derr == nil && gh.Tag != "" {
 				for _, a := range gh.Assets {
 					if strings.HasPrefix(a.URL, githubAPI+"/") {
 						files[a.Name] = ghFile{api: a.URL, size: a.Size}
@@ -195,11 +142,6 @@ func githubTag(ctx context.Context, want string) (tag, notes, page string, files
 		} else {
 			aerr = fmt.Errorf("GitHub's API: %s", res.Status)
 		}
-	}
-	if want != "" {
-		// the tag is known: its files are fetched by their github.com
-		// address, and their names come from the signed list
-		return want, "", fmt.Sprintf("%s/%s/releases/tag/%s", githubWeb, releaseRepo, want), files, nil
 	}
 	// the release page: /releases/latest redirects to /releases/tag/<tag>
 	c := *client
@@ -236,17 +178,11 @@ func githubTag(ctx context.Context, want string) (tag, notes, page string, files
 // that is known. Its bytes are trusted for nothing until the signature
 // over them is checked.
 func githubFile(ctx context.Context, raw, api string) (string, error) {
-	return githubSmall(ctx, smallTry{u: mirrored(mirrorOf(ctx), raw)}, smallTry{u: api, accept: "application/octet-stream"})
-}
-
-// smallTry is one address githubSmall asks, with the Accept it asks in
-// ("" for none).
-type smallTry struct{ u, accept string }
-
-// githubSmall reads a small file from the first of tries that gives it;
-// an empty address is passed over.
-func githubSmall(ctx context.Context, tries ...smallTry) (string, error) {
 	var errs []error
+	tries := []struct {
+		u   string
+		api bool
+	}{{mirrored(mirrorOf(ctx), raw), false}, {api, true}}
 	for _, try := range tries {
 		if try.u == "" {
 			continue
@@ -255,8 +191,8 @@ func githubSmall(ctx context.Context, tries ...smallTry) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if try.accept != "" {
-			req.Header.Set("Accept", try.accept)
+		if try.api {
+			req.Header.Set("Accept", "application/octet-stream")
 		}
 		res, err := source.Do(client, req)
 		if err != nil {
@@ -271,7 +207,7 @@ func githubSmall(ctx context.Context, tries ...smallTry) (string, error) {
 		case err != nil:
 			errs = append(errs, err)
 		case len(b) > maxSmall:
-			errs = append(errs, fmt.Errorf("%s: too large", try.u))
+			errs = append(errs, fmt.Errorf("%s: too large", raw))
 		default:
 			return string(b), nil
 		}

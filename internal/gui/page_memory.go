@@ -30,11 +30,10 @@ const pageRest = 30 * time.Second
 
 var pageReads struct {
 	sync.Mutex
-	n         int         // reads in flight
-	completed uint64      // compare reads even when they end in the same clock tick
-	last      time.Time   // when the latest ended
-	due       *time.Timer // the release to come, or nil
-	rest      time.Duration
+	n    int         // reads in flight
+	last time.Time   // when the latest ended
+	due  *time.Timer // the release to come, or nil
+	rest time.Duration
 	// debug.FreeOSMemory, or a test's count
 	release func()
 }
@@ -49,7 +48,6 @@ func readingPage() (done func()) {
 		pageReads.Lock()
 		defer pageReads.Unlock()
 		pageReads.last = time.Now()
-		pageReads.completed++
 		if pageReads.n--; pageReads.n == 0 && pageReads.due == nil {
 			pageReads.due = time.AfterFunc(pageRestFor(), releaseIfPagesRest)
 		}
@@ -102,17 +100,15 @@ var pageAwayFor = 30 * time.Second
 
 var pageAway struct {
 	sync.Mutex
-	t         *time.Timer
-	completed uint64
+	t  *time.Timer
+	at time.Time
 }
 
 // awayPage arms forgetAwayPage for pageAwayFor from now.
 func awayPage() {
 	pageAway.Lock()
 	defer pageAway.Unlock()
-	pageReads.Lock()
-	pageAway.completed = pageReads.completed
-	pageReads.Unlock()
+	pageAway.at = time.Now()
 	if pageAway.t != nil {
 		pageAway.t.Reset(pageAwayFor)
 		return
@@ -124,11 +120,11 @@ func awayPage() {
 // read of theirs has been in flight, or ended, since the page went away.
 func forgetAwayPage() {
 	pageAway.Lock()
-	completed := pageAway.completed
+	at := pageAway.at
 	pageAway.t = nil
 	pageAway.Unlock()
 	pageReads.Lock()
-	asked := pageReads.n != 0 || pageReads.completed != completed
+	asked := pageReads.n != 0 || pageReads.last.After(at)
 	pageReads.Unlock()
 	if asked {
 		return

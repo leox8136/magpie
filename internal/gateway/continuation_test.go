@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -758,10 +757,9 @@ func TestBuildChatResumePrefillMarks(t *testing.T) {
 // which only the hangup said, and gives up first. held closes once the
 // reply is over and the connection held.
 type doneHold struct {
-	mu       sync.Mutex
-	n        int
-	held     chan struct{}
-	heldOnce sync.Once
+	mu   sync.Mutex
+	n    int
+	held chan struct{}
 }
 
 func (f *doneHold) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -780,7 +778,7 @@ func (f *doneHold) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	write(chatStop("glm-5.2"))
 	write("[DONE]")
 	if f.held != nil {
-		f.heldOnce.Do(func() { close(f.held) })
+		close(f.held)
 	}
 	<-r.Context().Done() // the hangup never comes while the client waits
 }
@@ -796,35 +794,6 @@ func (f *doneHold) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.n
-}
-
-func TestDoneHoldServesSecondRequest(t *testing.T) {
-	f := &doneHold{held: make(chan struct{})}
-	for want := 1; want <= 2; want++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
-		ctx, cancel := context.WithCancel(req.Context())
-		cancel()
-		rec := httptest.NewRecorder()
-		func() {
-			defer func() {
-				if v := recover(); v != nil {
-					t.Fatalf("request %d panicked: %v", want, v)
-				}
-			}()
-			f.serve(t, rec, req.WithContext(ctx))
-		}()
-		if got := f.calls(); got != want {
-			t.Errorf("after request %d, calls = %d", want, got)
-		}
-		if body := rec.Body.String(); !strings.Contains(body, "data: [DONE]\n\n") {
-			t.Errorf("request %d did not finish its reply: %q", want, body)
-		}
-	}
-	select {
-	case <-f.held:
-	default:
-		t.Error("the held signal was not closed")
-	}
 }
 
 // A Chat upstream that has said its reply over ([DONE]) and holds the

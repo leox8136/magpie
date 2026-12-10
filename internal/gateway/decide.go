@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -146,15 +145,11 @@ func jevBody(model string, intents []string, work map[string]string, prev before
 				levels[in] = w
 			}
 		}
-		redo := ""
-		if k := redoKind(intents, prev); k != "" {
-			redo = " A `message` that says `previous_assistant_reply` was wrong, didn't work or missed what was asked, or asks again for something already asked, is \"" + k + "\", even when it is short."
-		}
-		qs["intent"] = map[string]any{"type": "choice", "instructions": intentAsk(prev) + redo, "criteria": criteria}
+		qs["intent"] = map[string]any{"type": "choice", "instructions": intentAsk(prev), "criteria": criteria}
 		// One kind is no scale, and a choice of one option is no question:
 		// Clef turns it away, failing the whole call
 		if len(intents) > 1 {
-			qs["level"] = map[string]any{"type": "choice", "instructions": levelAsk(prev, work != nil) + redo, "criteria": levels}
+			qs["level"] = map[string]any{"type": "choice", "instructions": levelAsk(prev, work != nil), "criteria": levels}
 		}
 
 	}
@@ -189,32 +184,17 @@ func jevState(prev before, effort bool, text string) map[string]string {
 	if effort && prev.Effort != "" {
 		st["previous_message_reasoning"] = prev.Effort
 	}
-	if prev.Task != "" {
-		st["opening_task"] = prev.Task
-	}
 	if prev.User != "" {
 		st["previous_user_message"] = prev.User
 	}
 	if prev.Reply != "" {
 		st["previous_assistant_reply"] = prev.Reply
 	}
-	if prev.Tools != "" {
-		st["recent_tool_results"] = prev.Tools
-	}
-	if prev.Images > 0 {
-		st["message_images"] = strconv.Itoa(prev.Images) // how many, never the images
-	}
 	return st
 }
 
-// intentAsk is what Jev is asked of the kinds: magpie's question, or the
-// group's own instructions (before.Prompt) and which kind the message is
-// by them.
 func intentAsk(prev before) string {
-	q := "The `message` is what a user asked an AI assistant. Which kind of request fits it best?"
-	if p := strings.TrimSpace(prev.Prompt); p != "" {
-		q = p + "\n\nBy these instructions, which kind is the `message`?"
-	}
+	q := "The `message` is what a user asked a coding assistant. Which kind of request fits it best?"
 	if prev.Intent != "" {
 		q += " A message that only carries on from the user's message before it (go on, yes, do it, fix that) is of `previous_message_kind`; one that asks for something of its own is of the kind that fits it."
 	}
@@ -225,45 +205,30 @@ func intentAsk(prev before) string {
 // naming only the state's keys that are there.
 func priorAsk(prev before) string {
 	var keys []string
-	if prev.Task != "" {
-		keys = append(keys, "`opening_task` (the user's first message in the conversation, the task it began with)")
-	}
 	if prev.User != "" {
 		keys = append(keys, "`previous_user_message` (the user's message before it)")
 	}
 	if prev.Reply != "" {
 		keys = append(keys, "`previous_assistant_reply` (the assistant's last reply before it)")
 	}
-	if prev.Tools != "" {
-		keys = append(keys, "`recent_tool_results` (the assistant's latest tool calls, each with what it gave back)")
-	}
-	// the images themselves are never sent, only how many
-	img := ""
-	if prev.Images > 0 {
-		img = " `message_images` is how many images the `message` comes with, which are not shown."
-	}
 	if len(keys) == 0 {
-		return img
+		return ""
 	}
-	list := keys[0]
-	if n := len(keys); n > 1 {
-		list = strings.Join(keys[:n-1], ", ") + " and " + keys[n-1]
-	}
-	return " " + list + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context." + img
+	return " " + strings.Join(keys, " and ") + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context."
 }
 
 // levelAsk is intentAsk for levels, which, told what each is for, are
 // judged by the work asked for.
 func levelAsk(prev before, work bool) string {
 	q := intentAsk(prev)
-	if work && strings.TrimSpace(prev.Prompt) == "" { // the group's own words judge in place of magpie's
+	if work {
 		q += " The kinds are levels of how much work a request is: judge the work the message asks for, not how short it is — a few words can ask for a whole program."
 	}
 	return q
 }
 
 func effortAsk(prev before) string {
-	q := "How much reasoning does an AI assistant need to handle the `message` well?"
+	q := "How much reasoning does a coding assistant need to handle the `message` well?"
 	if prev.Effort != "" {
 		q += " A message that only carries on from the user's message before it (go on, yes, do it) needs what that one did, `previous_message_reasoning` (low, medium, high or xhigh)."
 	}
@@ -278,11 +243,10 @@ func effortAsk(prev before) string {
 // than a level every message is at, whose torn pick holds (the level half
 // below). Whether an intent came of it is decided where the group's own
 // sure is known, so the answer still tells why it went as it did.
-func readJev(b []byte, intents []string, levels bool, prev before, effort bool) (verdict, error) {
+func readJev(b []byte, intents []string, levels bool, prev before) (verdict, error) {
 	var out struct {
 		Model   string `json:"model"`
 		Answers map[string]struct {
-			Type          string         `json:"type"`
 			Choice        string         `json:"choice"`
 			Score         float64        `json:"score"`
 			Confidence    float64        `json:"confidence"`
@@ -295,48 +259,6 @@ func readJev(b []byte, intents []string, levels bool, prev before, effort bool) 
 	}
 	if err := decodeJSON(b, &out); err != nil {
 		return verdict{}, answerError{fmt.Errorf("not a System One answer")}
-	}
-	// a question the model declined (OpenAI's Decisions API answers it
-	// {"type":"refusal"}), or answered in no shape of the question's, is
-	// no answer: never "none of these" or the lowest effort, which its
-	// empty choice and zero score would read as
-	declined := map[string]string{}
-	for k, a := range out.Answers {
-		switch {
-		case a.Type == "refusal":
-			declined[k] = "declined to say"
-			delete(out.Answers, k)
-		case k != "effort" && (a.Type != "" && a.Type != "choice" || a.Choice == ""),
-			k == "effort" && a.Type != "" && a.Type != "score":
-			declined[k] = fmt.Sprintf("answered a %q, not saying", a.Type)
-			delete(out.Answers, k)
-		}
-	}
-	// what was asked and not answered is said, never read as an answer
-	// (zyh6036 on X: with gpt-6-luna on OpenAI's Decisions API, turns
-	// went to the group's first member, the route saying only that the
-	// classifier said none, while the effort it did answer came back)
-	why := func(k string) string {
-		if w, ok := declined[k]; ok {
-			return w
-		}
-		return "didn't say"
-	}
-	q := "intent"
-	if levels {
-		q = "level"
-	}
-	_, said := out.Answers[q]
-	_, rated := out.Answers["effort"]
-	switch kinds := len(intents) > 0; {
-	case kinds && !said && (!effort || !rated):
-		e := fmt.Errorf("%s %s which kind the message is", modelOr(out.Model), why(q))
-		if effort {
-			e = fmt.Errorf("%s %s which kind the message is, or %s how hard the turn is", modelOr(out.Model), why(q), why("effort"))
-		}
-		return verdict{}, answerError{e}
-	case !kinds && effort && !rated:
-		return verdict{}, answerError{fmt.Errorf("%s %s how hard the turn is", modelOr(out.Model), why("effort"))}
 	}
 	var v verdict
 	if a, ok := out.Answers["intent"]; ok && len(intents) > 0 && !levels {
@@ -364,24 +286,7 @@ func readJev(b []byte, intents []string, levels bool, prev before, effort bool) 
 		i = max(0, min(i, len(jevLevels)-1))
 		v.Effort, v.Score = jevLevels[i].effort, a.Score
 	}
-	switch {
-	case len(intents) > 0 && !said:
-		// the effort it rated holds; no intent came of the turn, and why
-		return v, intentFailed{fmt.Errorf("%s %s which kind the message is", modelOr(out.Model), why(q))}
-	case effort && !rated:
-		// the intent holds; the turn reasons as the agent asked
-		return v, effortFailed{fmt.Errorf("%s %s how hard the turn is", modelOr(out.Model), why("effort"))}
-	}
 	return v, nil
-}
-
-// modelOr is the model an answer names, or "the decision model" when it
-// names none.
-func modelOr(m string) string {
-	if m == "" {
-		return "the decision model"
-	}
-	return m
 }
 
 // sureNeeded is how sure a group asks its classifier to be of an intent:
@@ -444,10 +349,10 @@ func (s *Server) jevLevelled(ctx context.Context, p provider.Provider, model str
 		return l, nil
 	}
 	qs := map[string]any{"levels": map[string]any{"type": "noul",
-		"instructions": "Are these `kinds` levels of one scale that every request to an AI assistant is at, such as how hard, how big or how urgent it is — rather than topics or tasks that a request may be none of?"}}
+		"instructions": "Are these `kinds` levels of one scale that every request to a coding assistant is at, such as how hard, how big or how urgent it is — rather than topics or tasks that a request may be none of?"}}
 	for i := range intents {
 		qs[fmt.Sprintf("work%d", i)] = map[string]any{"type": "score",
-			"instructions": fmt.Sprintf("Taking `kinds` as levels of one scale for requests to an AI assistant, how much work is a request at the level `kinds[%d]`?", i),
+			"instructions": fmt.Sprintf("Taking `kinds` as levels of one scale for requests to a coding assistant, how much work is a request at the level `kinds[%d]`?", i),
 			"criteria":     levelWork}
 	}
 	body, _ := json.Marshal(map[string]any{"model": model, "state": map[string]any{"kinds": intents}, "questions": qs})
@@ -456,24 +361,13 @@ func (s *Server) jevLevelled(ctx context.Context, p provider.Provider, model str
 		return levelling{}, err
 	}
 	var out struct {
-		Model   string `json:"model"`
 		Answers map[string]struct {
-			Type  string   `json:"type"`
 			Noul  *float64 `json:"noul"`
 			Score *float64 `json:"score"`
 		} `json:"answers"`
 	}
-	if decodeJSON(b, &out) != nil {
+	if decodeJSON(b, &out) != nil || out.Answers["levels"].Noul == nil {
 		return levelling{}, answerError{fmt.Errorf("not a System One answer")}
-	}
-	if a := out.Answers["levels"]; a.Noul == nil {
-		// said as the turn's own questions are (readJev): the turn wasn't
-		// asked, as it is asked knowing whether its kinds are levels
-		why := "didn't say"
-		if a.Type == "refusal" {
-			why = "declined to say"
-		}
-		return levelling{}, answerError{fmt.Errorf("%s %s whether the group's kinds are levels of one scale, asked before the turn's own questions", modelOr(out.Model), why)}
 	}
 	l.levels = *out.Answers["levels"].Noul >= 0.5
 	if l.levels {
@@ -516,7 +410,7 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	// remote Jev is none of those members
 	if !p.SkipsRedaction() {
 		var err error
-		if text, prev.Task, prev.User, prev.Reply, prev.Tools, err = maskedState(ctx, text, prev.Task, prev.User, prev.Reply, prev.Tools); err != nil {
+		if text, prev.User, prev.Reply, err = maskedState(ctx, text, prev.User, prev.Reply); err != nil {
 			return verdict{}, err // fails closed: never sent unmasked
 		}
 	}
@@ -531,14 +425,12 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	if err != nil {
 		return verdict{}, err
 	}
-	return readJev(b, intents, l.levels, prev, effort)
+	return readJev(b, intents, l.levels, prev)
 }
 
-// maskedState masks what Jev is told of a turn, each as maskedText does:
-// the message, the turn before, and the latest tool calls with what they
-// gave back (a command's token, a printed .env).
-func maskedState(ctx context.Context, text, task, user, reply, tools string) (string, string, string, string, string, error) {
-	out := [5]string{text, task, user, reply, tools}
+// maskedState masks what Jev is told of a turn, each as maskedText does.
+func maskedState(ctx context.Context, text, user, reply string) (string, string, string, error) {
+	out := [3]string{text, user, reply}
 	var all maskHits
 	for i, v := range out {
 		if v == "" {
@@ -546,14 +438,13 @@ func maskedState(ctx context.Context, text, task, user, reply, tools string) (st
 		}
 		_, m, h, err := maskTextHits(ctx, v)
 		if err != nil {
-			return "", "", "", "", "", err
+			return "", "", "", err
 		}
 		out[i] = m
 		all.add(h)
 	}
 	noteMasked(nil, "decide", all, strings.Join(out[:], "\n"), 0, "", "")
-	noteRulesAlone(nil, all)
-	return out[0], out[1], out[2], out[3], out[4], nil
+	return out[0], out[1], out[2], nil
 }
 
 // systemOne posts body to p's System One API and returns the answer,
@@ -561,87 +452,47 @@ func maskedState(ctx context.Context, text, task, user, reply, tools string) (st
 // and answers in its own way (decideAsk, decideAnswer). With the request
 // archive on it keeps the call as it keeps one a client sent (wangb on
 // Discord: 请求存档开启, 但是 systemone 的请求没有记录下来), its usage row
-// naming it. Each call is on the Routing page and in Recent calls too
-// (keepDecide), as a chat classifier's call is.
+// naming it.
 func (s *Server) systemOne(ctx context.Context, p provider.Provider, model string, body []byte) ([]byte, error) {
 	start := time.Now()
 	d, err := s.postDecideSent(ctx, p, model, body)
 	status, b, header := d.status, d.answer, d.header
-	rec := usage.Record{Time: start, Agent: usage.AgentOf(RouterAgent), Kind: "routing", Provider: p.ID, Host: p.Where(), Model: model, Requested: model,
-		ProviderAccount: accountOf(p), Status: status}
-	if p.Account == nil && p.Key != "" {
-		rec.ProviderKeyID, rec.ProviderKeyName = provider.KeyID(p.Key), p.KeyName
-	}
-	// a call that failed is the classifier's record too, with why: the
-	// turn's route says the classifier couldn't, and Recent calls shows
-	// the call it made (zyh6036 on X: OpenAI's Decisions API turning
-	// gpt-6-luna's calls away left no record of them anywhere)
-	var out error
-	switch {
-	case err != nil && ctx.Err() != nil:
-		rec.Status, rec.Error, out = http.StatusGatewayTimeout, errNoAnswer.Error(), errNoAnswer
-	case err != nil:
-		rec.Status, rec.Error, out = http.StatusBadGateway, err.Error(), err
-	case status >= 300:
-		rec.Error = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
-		out = decideRefused{errors.New(nameOnce(p, rec.Error)), status, header, b}
-	default:
-		var use struct {
-			Model string `json:"model"` // the one that answered, when the reply says
-			Usage struct {
-				Input  int `json:"input_tokens"`
-				Output int `json:"output_tokens"`
-			} `json:"usage"`
-		}
-		_ = decodeJSON(b, &use)
-		rec.Served, rec.Input, rec.Output = use.Model, use.Usage.Input, use.Usage.Output
-	}
-	rec.Millis = time.Since(start).Milliseconds()
-	s.keepDecide(ctx, p, &rec, d)
-	usage.Append(rec)
-	if out != nil {
-		return nil, out
-	}
-	return b, nil
-}
-
-// decideSeat carries the key or account askDecideTries asks a decision
-// model on to systemOne, for the Routing page to name it (keepDecide).
-type decideSeat struct{}
-
-// keepDecide puts a classifier's call to a decision model, rec its usage
-// row as systemOne made it, on the Routing page and in Recent calls, as
-// a chat classifier's call is (it goes through serve, Kind "routing"),
-// and with the request archive on keeps its exchange there; the row gets
-// the route and the archive's name. zyh6036 on X: with gpt-6-luna on
-// OpenAI's Decisions API, the tray's list and the Routing page never
-// showed the classifier's calls, which a chat model's showed every turn.
-func (s *Server) keepDecide(ctx context.Context, p provider.Provider, rec *usage.Record, d decided) {
-	c, ok := ctx.Value(decideSeat{}).(candidate)
-	if !ok {
-		c = candidate{p: p, model: rec.Model, rest: p.ID}
-	}
-	seat := weighed(c, p, weighing{}, false, provider.Chat)
-	model := p.ID + "/" + rec.Model
-	rt := Route{Time: rec.Time, Agent: rec.Agent, Kind: "routing", Model: model, Provider: p.ID, Order: []Weighed{seat},
-		Tries: []Try{{ID: seat.ID, Model: rec.Model, Start: rec.Time, Done: true, Status: rec.Status, Millis: rec.Millis, Error: rec.Error, Served: rec.Served}}}
-	rt.CallerKey, rt.CallerKeyName = callerKeyOf(ctx)
-	tr := s.trace.begin(rt)
-	rec.RouteID = tr.ID
-	call := Call{Route: tr.ID, Time: rec.Time, From: provider.Chat, To: provider.Chat, Model: model, Provider: p.ID,
-		Agent: rec.Agent, Kind: "routing", Status: rec.Status, Millis: rec.Millis, Error: rec.Error,
-		Usage: Usage{Input: rec.Input, Output: rec.Output}}
+	archived := ""
 	if d.sent != nil {
-		rec.Archive = archiveOwn(call, d.sent, d.body, d.status, d.header, d.answer)
-		call.Archive = rec.Archive
-		call.RequestBody, call.RequestTruncated = captureRequestBody(d.body)
-		call.ResponseBody, call.ResponseTruncated = captureRequestBody(d.answer)
+		c := Call{Time: start, From: provider.Chat, To: provider.Chat, Model: p.ID + "/" + model, Provider: p.ID,
+			Agent: usage.AgentOf(RouterAgent), Kind: "routing", Millis: time.Since(start).Milliseconds()}
+		if err != nil {
+			c.Error = err.Error()
+		} else if status >= 300 {
+			c.Error = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
+		}
+		archived = archiveOwn(c, d.sent, d.body, status, header, b)
 	}
-	s.record(call)
-	s.trace.update(tr, func(r *Route) {
-		r.Done, r.Status, r.Error, r.Millis, r.Archive = true, rec.Status, rec.Error, rec.Millis, rec.Archive
-		r.Served, r.Tokens, r.Output = rec.Served, rec.Input+rec.Output, rec.Output
-	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errNoAnswer
+		}
+		return nil, err
+	}
+	if status >= 300 {
+		return nil, decideRefused{fmt.Errorf("%s: %s", p.Name, provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))), status, header, b}
+	}
+	var use struct {
+		Model string `json:"model"` // the one that answered, when the reply says
+		Usage struct {
+			Input  int `json:"input_tokens"`
+			Output int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	_ = decodeJSON(b, &use)
+	var keyID, keyName string
+	if p.Account == nil && p.Key != "" {
+		keyID, keyName = provider.KeyID(p.Key), p.KeyName
+	}
+	usage.Append(usage.Record{Time: start, Agent: usage.AgentOf(RouterAgent), Kind: "routing", Provider: p.ID, Host: p.Where(), Model: model, Requested: model, Served: use.Model,
+		ProviderKeyID: keyID, ProviderKeyName: keyName, ProviderAccount: accountOf(p),
+		Input: use.Usage.Input, Output: use.Usage.Output, Millis: time.Since(start).Milliseconds(), Status: status, Archive: archived})
+	return b, nil
 }
 
 // decided is a decision call as it went and came back: the request magpie
@@ -674,11 +525,7 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 		return decided{}, err
 	}
 	via := p.DecideVia()
-	// a key the vendor turns away (Google's option ids of at most 128
-	// characters) goes renamed, and its answer comes back under it
-	body, names := provider.DecideAskNamed(via, model, body)
-	// a Mistral Vibe key's ask billed to its Vibe month (mistral_vibe.go)
-	body = p.VibeAttributed(ctx, u, body)
+	body = provider.DecideAsk(via, model, body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return decided{}, err
@@ -688,9 +535,6 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 	if p.IsRemoteMagpie() {
 		req.Header.Set("User-Agent", "magpie/"+Version)
 		passOnCaller(ctx, req)
-		if err := passOnHold(ctx, req, p); err != nil {
-			return decided{}, err
-		}
 	}
 	p.DecideHeaders(req.Header)
 	if via == provider.ViaVercelEval {
@@ -700,7 +544,7 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 		req.Header.Set("ai-model-id", model)
 		req.Header.Set("ai-evaluation-model-specification-version", "4")
 	}
-	if err := p.Sign(ctx, req, p.DecideProtocol(), body); err != nil {
+	if err := p.Sign(ctx, req, provider.Chat, body); err != nil {
 		return decided{}, err
 	}
 	res, err := p.Do(s.client, req)
@@ -709,11 +553,10 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	status, b := provider.DecideResult(via, res.StatusCode, b)
-	if status < 300 {
-		b = names.Answer(b)
+	if res.StatusCode < 300 {
+		b = provider.DecideAnswer(via, b)
 	}
-	return decided{sent: req, body: body, status: status, answer: b, header: res.Header}, nil
+	return decided{sent: req, body: body, status: res.StatusCode, answer: b, header: res.Header}, nil
 }
 
 // maxSystemOneBody is the most a System One request may be; larger is 413
@@ -748,16 +591,12 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 	}
 	// a decision model the user disabled (#1867), or a group of them all
 	// disabled, is refused as a chat model is
-	if refuseOff(w, r, provider.Chat, q.Model) {
+	if refuseOff(w, provider.Chat, q.Model) {
 		return
 	}
 	// a routing group of decision models: each of them in turn
 	// (decide_group.go)
 	if g, ms, ok, status, err := decisionGroupOf(q.Model); err != nil {
-		if !decideTold(r, q.Model) {
-			writeError(w, provider.Chat, http.StatusNotFound, unknownModel(r, q.Model, ""))
-			return
-		}
 		writeError(w, provider.Chat, status, err.Error())
 		return
 	} else if ok {
@@ -772,10 +611,6 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		if st := provider.DecideRouteStatus(err); st == http.StatusNotFound && s.systemOneByDecisions(w, r, body, q.Model) {
 			return
 		}
-		if !decideTold(r, q.Model) {
-			writeError(w, provider.Chat, http.StatusNotFound, unknownModel(r, q.Model, ""))
-			return
-		}
 		writeError(w, provider.Chat, provider.DecideRouteStatus(err), err.Error())
 		return
 	}
@@ -786,26 +621,14 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		asked = p.ID + "/" + model
 	}
 	if msg, off := modelOff(p, model, asked); off {
-		writeError(w, provider.Chat, http.StatusForbidden, toldOff(r, asked, msg))
+		writeError(w, provider.Chat, http.StatusForbidden, msg)
 		return
 	}
 	// a gateway key held to some models (#882) is refused another; a
 	// decision model is a model, and System One asks one directly
 	if keyWho, held := keyHolds(r); held && !modelAllowed(keyWho, p, model) {
 		st, msg := keyModelRefusal(w, keyWho, p.ID+"/"+model)
-		if st == http.StatusForbidden && asked != p.ID+"/"+model {
-			msg = keyModelError(keyWho, asked) // as asked: where magpie found it is not the key's to learn
-		}
 		writeError(w, provider.Chat, st, msg)
-		return
-	}
-	// audio goes only to a model that reads it (#7790): any other is
-	// told so, never asked the question without what it was about
-	if audio, msg := systemOneAudio(body); msg != "" {
-		writeError(w, provider.Chat, http.StatusBadRequest, msg)
-		return
-	} else if audio && !(systemOneTarget{p, model}).takesAudio() {
-		writeError(w, provider.Chat, http.StatusBadRequest, noAudioError(asked))
 		return
 	}
 	// its keys or accounts in its routing's order, each asked until one
@@ -899,8 +722,6 @@ func withEffort(proto provider.Protocol, body []byte, effort string) []byte {
 			if oc := v.OutputConfig; oc != nil && oc["effort"] != nil {
 				oc["effort"] = effort
 				fields["output_config"] = oc
-			} else if oc := levelBeside(body, v.OutputConfig, effort); oc != nil {
-				fields["output_config"] = oc
 			}
 			return withFields(body, fields)
 		}
@@ -980,16 +801,6 @@ func sentEffort(proto provider.Protocol, body []byte, p provider.Provider, model
 	return fitFor(p, model, e)
 }
 
-// sentEffortIf is sentEffort for a model that goes out by the effort it
-// is asked at, a relay's effort family (provider.SentIDAt): for any other
-// the body is not read for it.
-func sentEffortIf(p provider.Provider, model string, proto provider.Protocol, body []byte) string {
-	if p.SentIDAt(model, "") == model {
-		return ""
-	}
-	return sentEffort(proto, body, p, model)
-}
-
 // fitFor is the effort a request asking for want goes to model at, at p:
 // the level of its own nearest (fitEffort), and for a model known to have
 // none to pick from — a thinking switch alone, as Xiaomi's mimo-v2.6-flash
@@ -1013,32 +824,6 @@ func fitLevel(want string, levels []string) string {
 		level = "high"
 	}
 	return level
-}
-
-// levelBeside is the output_config an Anthropic request asked to think at
-// level with a budget alone is sent with, naming level, when that budget
-// reads back as another level: budgetOf gives xhigh and max the same
-// 32000, so max went on as xhigh wherever the request was read back into a
-// level (parseAnthropicRequest's effortOfBudget) — a Codex account's
-// gpt-6-luna, which takes max, was sent xhigh for Memory's Max (xMopf7RF
-// on X). output_config.effort is read before the budget. A Claude before
-// adaptive thinking is sent the budget alone, as the searcher asks one
-// (searchBody): that effort isn't its. nil when nothing is to be added;
-// oc is the request's own output_config, kept beside it.
-func levelBeside(body []byte, oc map[string]any, level string) map[string]any {
-	if effortOfBudget(budgetOf(level)) == level {
-		return nil
-	}
-	if model := topGet(body, "model").String(); !adaptiveOnly(model) {
-		if _, _, claude := claudeVersionOf(model); claude {
-			return nil
-		}
-	}
-	if oc == nil {
-		oc = map[string]any{}
-	}
-	oc["effort"] = level
-	return oc
 }
 
 // withFixedEffort asks a request, in the client's own API, for reasoning
@@ -1091,11 +876,7 @@ func withFixedEffort(proto provider.Protocol, body []byte, effort string) []byte
 		if budget < 1024 {
 			return body
 		}
-		fields := map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": budget}}
-		if oc := levelBeside(body, nil, level); oc != nil {
-			fields["output_config"] = oc
-		}
-		return withFields(body, fields)
+		return withFields(body, map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": budget}})
 	case provider.Gemini:
 		var v struct {
 			Model string `json:"model"`
@@ -1138,11 +919,11 @@ func agyLevelAsked(agent string, proto provider.Protocol, body []byte) bool {
 }
 
 // withModelEffort is withFixedEffort for a request going to model: a
-// Gemini request's thinkingConfig is the one model takes (withGeminiEffortFor),
-// using efforts when the provider declares them before the static catalog.
-func withModelEffort(proto provider.Protocol, body []byte, model, effort string, efforts []string) []byte {
+// Gemini request's thinkingConfig is the one model takes (withGeminiEffort),
+// which the model the client named needn't tell.
+func withModelEffort(proto provider.Protocol, body []byte, model, effort string) []byte {
 	if proto == provider.Gemini && effort != "" {
-		return withGeminiEffortFor(body, model, effort, efforts)
+		return withGeminiEffort(body, model, effort)
 	}
 	return withFixedEffort(proto, body, effort)
 }
@@ -1151,17 +932,13 @@ func withModelEffort(proto provider.Protocol, body []byte, model, effort string,
 // for effort, as model takes it, keeping includeThoughts as asked: a
 // Gemini 2.5 a budget in its range (vertexBudgets; it turns a level away),
 // a Gemini 3 a level of low..high (none takes xhigh or max, and it can't
-// stop thinking, so none is low; above high only where the model or catalog
-// lists it, Gemini 4 Hydrogen's xhigh), a Gemini before 2.5 nothing, as it
+// stop thinking, so none is low; above high only where the catalog lists
+// it, Gemini 4 Hydrogen's xhigh), a Gemini before 2.5 nothing, as it
 // doesn't think. Another model (agy asking an OpenAI one on Gemini's API)
 // is asked the level itself, which the translation reads, and none as a
 // budget of 0. Antigravity CLI's own request sends thinkingBudget -1, or
 // an upper-case level with --effort, which agy allows only per session.
 func withGeminiEffort(body []byte, model, effort string) []byte {
-	return withGeminiEffortFor(body, model, effort, nil)
-}
-
-func withGeminiEffortFor(body []byte, model, effort string, efforts []string) []byte {
 	if effort == "" {
 		return body
 	}
@@ -1223,15 +1000,10 @@ func withGeminiEffortFor(body []byte, model, effort string, efforts []string) []
 				level = "low"
 			}
 		case at > slices.Index(effortRank, "high"):
-			// above high only where the provider or catalog lists such a
-			// level: Gemini 4 Hydrogen takes xhigh, every Gemini before it
-			// high at most
+			// above high only where the model lists such a level: Gemini
+			// 4 Hydrogen takes xhigh, every Gemini before it high at most
 			fit := "high"
-			ls := efforts
-			if len(ls) == 0 {
-				ls = catalog.EffortsOf(m)
-			}
-			if len(ls) > 0 {
+			if ls := catalog.EffortsOf(m); len(ls) > 0 {
 				if l := catalog.NearestEffort(level, ls); slices.Index(effortRank, l) > slices.Index(effortRank, "high") {
 					fit = l
 				}

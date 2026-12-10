@@ -49,12 +49,9 @@ func RenameProvider(from, to string) ([]string, error) {
 func RenameGroup(from, to string) ([]string, error) {
 	from = strings.ToLower(strings.TrimSpace(from))
 	to = strings.ToLower(strings.TrimSpace(to))
-	now := provider.GroupPrefix + to
-	// a found group's agents may be on its auto/<model>, which the group
-	// made the user's under to no longer answers to
-	old := append([]string{provider.GroupPrefix + from}, provider.GroupRefs(from)...)
+	old, now := provider.GroupPrefix+from, provider.GroupPrefix+to
 	moved, err := renameRefs(func(ref string) (string, bool) {
-		if slices.Contains(old, ref) && from != to {
+		if ref == old && from != to {
 			return now, true
 		}
 		return "", false
@@ -76,15 +73,11 @@ func renameRefs(renamed func(ref string) (string, bool), rename func() error) ([
 		key, val string
 	}
 	var moves []move
-	var kept []*Agent
 	for _, a := range Detected() {
 		// a provider named magpie written by hand is the user's, the
 		// models it names too (handWired)
 		if a.handWired() {
 			continue
-		}
-		if a.renameKept != nil {
-			kept = append(kept, a)
 		}
 		vals := a.Values()
 		for _, f := range a.Fields {
@@ -131,10 +124,6 @@ func renameRefs(renamed func(ref string) (string, bool), rename func() error) ([
 	}
 	if err := rename(); err != nil {
 		return nil, err
-	}
-	// what magpie remembers moves first: a field's Set reads it
-	for _, a := range kept {
-		a.renameKept(renamed)
 	}
 	var moved []string
 	for _, m := range moves {

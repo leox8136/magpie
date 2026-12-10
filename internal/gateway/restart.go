@@ -33,10 +33,6 @@ type RestartReply struct {
 	// finishes its requests (Busy is then the Claude subscription's turns)
 	Handover bool  `json:"handover,omitempty"`
 	Busy     *Busy `json:"busy,omitempty"`
-	// Using: waiting, the user is using one of its windows, which a
-	// restart nobody clicked waits out too (T3tzuu on X: with nothing in
-	// flight, the wait was told as one for requests)
-	Using bool `json:"using,omitempty"`
 	// Forced: asked with force, restarting at once whatever is in flight
 	Forced bool `json:"forced,omitempty"`
 	// Drain is the seconds a waiting restart waits at most; past it the
@@ -89,7 +85,7 @@ func restartRefused(r *http.Request) string {
 
 func (s *Server) restartToUpdate(w http.ResponseWriter, r *http.Request) {
 	if why := restartRefused(r); why != "" {
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), why)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, why)
 		writeError(w, provider.Chat, http.StatusForbidden, why)
 		return
 	}
@@ -109,6 +105,6 @@ func (s *Server) restartToUpdate(w http.ResponseWriter, r *http.Request) {
 		reply = (*f)(in.Version)
 		reply.Version = Version
 	}
-	log.Printf("restart to update to %q asked from %s: %s", in.Version, PeerText(r), reply.State)
+	log.Printf("restart to update to %q asked from %s: %s", in.Version, r.RemoteAddr, reply.State)
 	writeJSON(w, http.StatusOK, reply)
 }

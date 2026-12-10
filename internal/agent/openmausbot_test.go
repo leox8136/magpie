@@ -91,7 +91,6 @@ func ombRelay(t *testing.T) {
 // file back with none.
 func TestOpenMausBotEngine(t *testing.T) {
 	home := syncHome(t)
-	ombHasClaude(t, true)
 	stashHome(t)
 	ombRelay(t)
 	dir := filepath.Join(home, ".openmausbot")
@@ -128,9 +127,7 @@ func TestOpenMausBotEngine(t *testing.T) {
 	}
 	insts := ombRead(t, path)
 	e := ombFormat(t, insts[magpieID])
-	if e.Environment["ANTHROPIC_BASE_URL"] != gateway.URL() || e.Environment["ANTHROPIC_AUTH_TOKEN"] != gateway.TokenFor("openmausbot") || e.Environment["ANTHROPIC_API_KEY"] != gateway.TokenFor("openmausbot") {
-		// a key naming OpenMausBot: the Claude Code it runs sends nothing
-		// else of it, and was counted as Claude Code (huangfuyafei on X)
+	if e.Environment["ANTHROPIC_BASE_URL"] != gateway.URL() || e.Environment["ANTHROPIC_AUTH_TOKEN"] != gateway.Token || e.Environment["ANTHROPIC_API_KEY"] != gateway.Token {
 		t.Errorf("environment: %v", e.Environment)
 	}
 	if e.Config.ConfigDir != filepath.Join(dir, "providers", magpieID) {
@@ -204,7 +201,6 @@ func TestOpenMausBotEngine(t *testing.T) {
 // but for the routing, which is magpie's.
 func TestOpenMausBotKeepsTheUsers(t *testing.T) {
 	home := syncHome(t)
-	ombHasClaude(t, true)
 	stashHome(t)
 	ombRelay(t)
 	path := filepath.Join(home, ".openmausbot", "config.json")
@@ -237,8 +233,6 @@ func TestOpenMausBotKeepsTheUsers(t *testing.T) {
 	env["HTTPS_PROXY"] = "http://proxy:8080"
 	env["CLAUDE_CODE_USE_BEDROCK"] = "1"
 	env["ANTHROPIC_AUTH_TOKEN"] = "sk-elsewhere"
-	// an engine magpie wrote before it named OpenMausBot in the key
-	env["ANTHROPIC_API_KEY"] = gateway.Token
 	env["ANTHROPIC_MODEL"] = "gone/old"
 	edit.SetJSON(path, edit.KV{Path: ombInstance, Value: mine})
 	for range 2 {
@@ -263,7 +257,7 @@ func TestOpenMausBotKeepsTheUsers(t *testing.T) {
 	if got.Environment["HTTPS_PROXY"] != "http://proxy:8080" {
 		t.Errorf("the user's environment not kept: %v", got.Environment)
 	}
-	if _, ok := got.Environment["CLAUDE_CODE_USE_BEDROCK"]; ok || got.Environment["ANTHROPIC_AUTH_TOKEN"] != gateway.TokenFor("openmausbot") || got.Environment["ANTHROPIC_API_KEY"] != gateway.TokenFor("openmausbot") {
+	if _, ok := got.Environment["CLAUDE_CODE_USE_BEDROCK"]; ok || got.Environment["ANTHROPIC_AUTH_TOKEN"] != gateway.Token {
 		t.Errorf("the routing is the user's: %v", got.Environment)
 	}
 	if slices.Contains(got.Config.EndpointModels, "gone/old") || got.Environment["ANTHROPIC_MODEL"] != got.Config.EndpointModels[0] {
@@ -292,7 +286,6 @@ func TestOpenMausBotKeepsTheUsers(t *testing.T) {
 // off takes magpie's engine out and leaves the rest.
 func TestOpenMausBotFleetChanged(t *testing.T) {
 	home := syncHome(t)
-	ombHasClaude(t, true)
 	stashHome(t)
 	ombRelay(t)
 	path := filepath.Join(home, ".openmausbot", "config.json")
@@ -445,7 +438,6 @@ func ombSaves(t *testing.T, path string, engine json.RawMessage) {
 func TestOpenMausBotListWrittenAgain(t *testing.T) {
 	t.Cleanup(provider.AntigravityBuiltinForTest()) // the retired built-in route
 	home := syncHome(t)
-	ombHasClaude(t, true)
 	stashHome(t)
 	ombRelay(t)
 	a := openMausBot(home)
@@ -553,7 +545,6 @@ func TestOpenMausBotListWrittenAgain(t *testing.T) {
 // after it started doesn't.
 func TestOpenMausBotRestartOnMac(t *testing.T) {
 	home := restartSandbox(t)
-	ombHasClaude(t, true)
 	ombRelay(t)
 	apps := filepath.Join(home, "Applications")
 	bundle := macApp(t, apps, "OpenMausBot.app", "com.openmausbot.app", "OpenMausBot")

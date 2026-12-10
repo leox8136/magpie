@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
@@ -118,10 +117,6 @@ func TestRestartToUpdateWaitsForTheGateway(t *testing.T) {
 // tools and the last request ended idleSettle ago — not in the gap of a
 // tool chain, between one request and the next.
 func TestRestartWhenIdle(t *testing.T) {
-	synctest.Test(t, restartWhenIdle)
-}
-
-func restartWhenIdle(t *testing.T) {
 	busy := &fakeBusy{}
 	busy.set(gateway.Busy{Requests: 1})
 	u := &updater{state: "ready", latest: &update.Release{Version: "0.1.999"}}

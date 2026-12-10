@@ -32,23 +32,6 @@ func isVideo(p Part) bool {
 	return p.Kind == File && strings.HasPrefix(strings.ToLower(p.MediaType), "video/")
 }
 
-// isAudio is whether p is a sound the client gave.
-func isAudio(p Part) bool {
-	return p.Kind == File && strings.HasPrefix(strings.ToLower(p.MediaType), "audio/")
-}
-
-// takesAudio is whether the model p serves as model is one its source
-// says takes audio (Entry.Inputs, as videoInput reads it): only such a
-// model is sent a sound as itself (Request.audioOn).
-func takesAudio(id, model string) bool {
-	for _, e := range provider.Served() {
-		if e.Group == "" && e.Provider.ID == id && e.Model == model {
-			return slices.Contains(e.Inputs, "audio")
-		}
-	}
-	return false
-}
-
 // videoPart is a video by its data: URL, bare base64 or address, with the
 // media type the client named, else the one its data: URL or its name's
 // extension says, else video/mp4; false for one with nothing in it.
@@ -118,8 +101,8 @@ func hasCurrentVideo(from provider.Protocol, body []byte) bool {
 	if !bodyHas(body, "video") {
 		return false
 	}
-	f := parsedOf(from, body, false, false)
-	return f.ok && f.video
+	req, err := parse(from, body)
+	return err == nil && currentVideo(req)
 }
 
 // videoRefused is what the agent is told of a video for a model, or a
@@ -174,11 +157,10 @@ func videoFileType(src, name string) string {
 	return videoByName(name)
 }
 
-// anyPart is whether any message of the request has a part that
-// `is` holds for (isVideo, isAudio).
-func anyPart(r *Request, is func(Part) bool) bool {
+// anyVideo is whether any message of the request gives a video.
+func anyVideo(r *Request) bool {
 	for _, m := range r.Messages {
-		if slices.ContainsFunc(m.Parts, is) {
+		if slices.ContainsFunc(m.Parts, isVideo) {
 			return true
 		}
 	}

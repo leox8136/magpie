@@ -92,16 +92,6 @@ type BiliAgent struct {
 	// Status is what bili plugin list says of it when that isn't simply
 	// installed or not: partly installed, broken, an error
 	Status string `json:"status,omitempty"`
-	// WSL is the distro of an agent in WSL, whose plugin is the distro's
-	// bili's (BiliView.WSL)
-	WSL string `json:"wsl,omitempty"`
-	// Asleep: its distro isn't running, so On is unknown and it can't be
-	// switched
-	Asleep bool `json:"asleep,omitempty"`
-	// NoLane: an agent in WSL whose billion-context goes through the
-	// prefix of the bili start magpie runs here, which it doesn't reach
-	// the same way: shown, never switched (biliURLWSLSaid)
-	NoLane bool `json:"noLane,omitempty"`
 }
 
 // BiliView is the billion-context part of the Library page.
@@ -119,100 +109,16 @@ type BiliView struct {
 	// Saved is what bili says it saved (bili_saved.go), nil when no bili
 	// has answered here yet
 	Saved *BiliSaved `json:"saved,omitempty"`
-	// PanelURL is the live bili instance that answered Saved, "" when only
-	// cached savings are available.
-	PanelURL string `json:"panelUrl,omitempty"`
-	// Latest is npm's latest billion-context (CheckLatest, bili_update.go),
-	// "" when it isn't known
-	Latest string `json:"latest,omitempty"`
-	// WSL is the bili of each WSL distro an agent listed lives in
-	// (bili_wsl.go)
-	WSL []BiliDistro `json:"wsl,omitempty"`
 }
 
 var biliMu sync.Mutex
 
-// biliPath is bili's, "" when it isn't installed: on PATH, or in a folder a
-// user's tools are installed in (proc.FindTools: npm -g's, with ~/.local as
-// its prefix where the documented install puts it, bun's including a
-// BUN_INSTALL), which may not be on magpie's PATH yet. On Windows npm's shim
-// is bili.cmd and bun's is bili.exe.
-//
-// A program named bili isn't bili: bilibili-cli installs one too, and that
-// one answered `bili plugin list` "No such command 'plugin'", so the card
-// read "magpie couldn't read which agents have it" (0.1.3960). Only the one
-// whose --version is bili's is taken (biliOwn).
-var biliPath = func() string {
-	unknown := ""
-	tried := map[string]bool{}
-	pick := func(p string) bool {
-		// FindTool's answer is among FindTools' too: a --version that
-		// failed isn't kept, so asking twice ran it twice
-		if tried[p] {
-			return false
-		}
-		tried[p] = true
-		own, known := biliOwn(p)
-		if !known && unknown == "" {
-			unknown = p
-		}
-		return own
-	}
-	if p := biliFindTool("bili"); p != "" && pick(p) {
-		return p
-	}
-	for _, p := range biliFindTools("bili") {
-		if pick(p) {
-			return p
-		}
-	}
-	// A bili whose --version failed may be bili all the same (a slow or
-	// broken start): unknown, so it is kept rather than offered again as
-	// not installed, and its card says what went wrong.
-	return unknown
-}
-
-var biliFindTool, biliFindTools = proc.FindTool, proc.FindTools
-
-// biliOwn is whether the program at p is billion-context's bili: its
-// --version says a version where bili's does ("0.1.215 (4d2382bd5)"), and
-// another tool's says its own ("bili, version 0.6.2" is bilibili-cli's).
-// Kept by the program's size and time, as proc keeps a version. known is
-// false when --version failed: that isn't kept, so the next read asks again.
-func biliOwn(p string) (own, known bool) {
-	st, err := os.Stat(p)
-	if err != nil {
-		return false, true
-	}
-	biliOwned.Lock()
-	prev, ok := biliOwned.m[p]
-	biliOwned.Unlock()
-	if ok && prev.size == st.Size() && prev.mtime == st.ModTime().UnixNano() {
-		return prev.own, true
-	}
-	out, err := biliRun(p, nil, 10*time.Second, "--version")
-	if err != nil {
-		return false, false
-	}
-	own = biliVersion(out) != ""
-	biliOwned.Lock()
-	if biliOwned.m == nil {
-		biliOwned.m = map[string]biliIdentity{}
-	}
-	biliOwned.m[p] = biliIdentity{st.Size(), st.ModTime().UnixNano(), own}
-	biliOwned.Unlock()
-	return own, true
-}
-
-type biliIdentity struct {
-	size, mtime int64
-	own         bool
-}
-
-var biliOwned = struct {
-	sync.Mutex
-	m map[string]biliIdentity
-}{}
+// biliPath is bili's, "" when it isn't installed: on PATH, or in a folder
+// a user's tools are installed in (proc.FindTool: npm -g's, with ~/.local
+// as its prefix where the documented install puts it, bun's including a
+// BUN_INSTALL), which may not be on magpie's PATH yet. On Windows npm's
+// shim is bili.cmd and bun's is bili.exe.
+var biliPath = func() string { return proc.FindTool("bili") }
 
 // biliInstaller is billion-context's documented install: npm's global
 // install with ~/.local as the prefix, so it needs no administrator; on
@@ -231,16 +137,11 @@ var biliInstaller = func() []string {
 // biliRun runs bili with nothing to answer it. tools are the programs it
 // runs by name (biliTool), whose folders go on its PATH.
 var biliRun = func(bin string, tools []string, timeout time.Duration, args ...string) (string, error) {
-	return biliRunEnv(bin, tools, timeout, nil, args...)
-}
-
-// biliRunEnv is biliRun with env over magpie's environment.
-func biliRunEnv(bin string, tools []string, timeout time.Duration, env []string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := proc.CommandContext(ctx, bin, args...)
 	cmd.Stdin = nil
-	cmd.Env = append(append(os.Environ(), env...), "PATH="+biliPATH(bin, tools, os.Getenv("PATH")))
+	cmd.Env = append(os.Environ(), "PATH="+biliPATH(bin, tools, os.Getenv("PATH")))
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
@@ -296,17 +197,16 @@ func biliTool(a *agent.Agent) string {
 	return ""
 }
 
-// biliAgents are the agents here bili's plugin can be given to, those in
-// a WSL distro included: their plugin is the distro's bili's
-// (bili_wsl.go).
+// biliAgents are the agents here bili's plugin can be given to. One in
+// WSL isn't: bili there is the distro's, and magpie runs this machine's.
 func biliAgents(agents []*agent.Agent) []*agent.Agent {
 	if agents == nil {
 		agents = detected()
 	}
 	var out []*agent.Agent
 	for _, a := range agents {
-		_, plugin := biliLanes[rtkKind(a.ID)]
-		if _, url := biliURLLanes[rtkKind(a.ID)]; (plugin || url) && !a.CLIMissing() {
+		_, plugin := biliLanes[a.ID]
+		if _, url := biliURLLanes[a.ID]; (plugin || url) && a.WSL == "" && !a.CLIMissing() {
 			out = append(out, a)
 		}
 	}
@@ -353,18 +253,10 @@ func biliVersion(out string) string {
 var biliVersionRe = lazyre.New(`^v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]*)?$`)
 
 func ReadBili() *BiliView {
-	return readBiliUp(detected(), biliWSLUp)
+	return readBili(detected())
 }
 
-// readBili is the view after something the user did (an install, a
-// switch): whether a WSL distro runs waits for wsl.exe's answer, so a
-// busy Windows doesn't show the distro just used as stopped.
 func readBili(agents []*agent.Agent) *BiliView {
-	return readBiliUp(agents, agent.WSLRunsAsked)
-}
-
-// readBiliUp is the view with up saying whether a WSL distro runs.
-func readBiliUp(agents []*agent.Agent, up func(string) bool) *BiliView {
 	v := &BiliView{Agents: []BiliAgent{}, URL: BiliURL, Path: biliPath()}
 	var st map[string]string
 	if v.Path == "" {
@@ -375,7 +267,7 @@ func readBiliUp(agents []*agent.Agent, up func(string) bool) *BiliView {
 		if out, err := biliRun(v.Path, nil, 30*time.Second, "--version"); err == nil {
 			v.Version = biliVersion(out)
 		}
-		v.Saved, v.PanelURL = readBiliSaved()
+		v.Saved = readBiliSaved()
 		out, err := biliRun(v.Path, nil, 30*time.Second, "plugin", "list")
 		if st = parseBiliList(out); err != nil || len(st) == 0 {
 			v.ListErr = lastLines(out, 2)
@@ -384,33 +276,9 @@ func readBiliUp(agents []*agent.Agent, up func(string) bool) *BiliView {
 			}
 		}
 	}
-	// each distro is asked once a read, so its rows and its card agree:
-	// wsl.exe slow to say which distros run (a busy machine) reads as not
-	// running, and a second ask moments later could differ from the first
-	seen := map[string]BiliDistro{}
-	distroOf := func(n string) BiliDistro {
-		d, ok := seen[n]
-		if !ok {
-			d = biliDistroUp(n, false, up)
-			seen[n] = d
-		}
-		return d
-	}
 	for _, a := range biliAgents(agents) {
-		ba := BiliAgent{ID: a.ID, Name: a.Name, Icon: a.Icon, WSL: a.WSL}
-		if a.WSL != "" {
-			_, ba.NoLane = biliURLLanes[rtkKind(a.ID)]
-			if !ba.NoLane {
-				d := distroOf(a.WSL)
-				ba.Asleep = d.Asleep
-				if s, ok := d.list[biliLane(rtkKind(a.ID))]; ok {
-					ba.On = biliOn(s)
-					if !ba.On && s != "not installed" {
-						ba.Status = s
-					}
-				}
-			}
-		} else if l, ok := biliURLLanes[a.ID]; ok {
+		ba := BiliAgent{ID: a.ID, Name: a.Name, Icon: a.Icon}
+		if l, ok := biliURLLanes[a.ID]; ok {
 			ba.On = l.on(a)
 		} else if s, ok := st[a.ID]; ok {
 			ba.On = biliOn(s)
@@ -420,7 +288,6 @@ func readBiliUp(agents []*agent.Agent, up func(string) bool) *BiliView {
 		}
 		v.Agents = append(v.Agents, ba)
 	}
-	v.WSL = biliDistros(v.Agents, distroOf)
 	return v
 }
 
@@ -485,17 +352,13 @@ func SetBili(id string, on bool) (*BiliView, error) {
 			a = x
 		}
 	}
-	files, ok := biliLanes[rtkKind(id)]
-	_, url := biliURLLanes[rtkKind(id)]
+	files, ok := biliLanes[id]
+	_, url := biliURLLanes[id]
 	switch {
 	case !ok && !url:
 		return nil, fmt.Errorf("billion-context isn't offered for %s", id)
 	case a == nil:
 		return nil, fmt.Errorf("%s isn't installed", id)
-	case a.WSL != "" && url:
-		return nil, fmt.Errorf("%s", biliURLWSLSaid(a))
-	case a.WSL != "":
-		return setBiliWSL(a, agents, files, on)
 	}
 	bin := biliPath()
 	if bin == "" {
@@ -504,31 +367,13 @@ func SetBili(id string, on bool) (*BiliView, error) {
 	if url {
 		return setBiliURL(a, agents, bin, on)
 	}
-	var extra []string
-	if id == "claude" {
-		extra = []string{claudeJSON()}
-	}
-	run := func(args ...string) (string, error) {
-		return biliRun(bin, []string{biliTool(a)}, 2*time.Minute, args...)
-	}
-	listed := func() (*BiliView, bool) {
-		v := readBili(agents)
-		return v, slices.ContainsFunc(v.Agents, func(x BiliAgent) bool { return x.ID == id && x.On })
-	}
-	return biliSwitch(a, agents, files(a), extra, biliLane(id), on, run, listed)
-}
-
-// biliSwitch installs bili's plugin for a (lane, its name to bili) with
-// run, which runs bili, keeping each of paths as it was before and as the
-// install left it, or removes it and puts back what the install changed.
-// extra are files the install may write that are only backed up. listed
-// reads the page again after the install, and whether bili lists the
-// plugin as installed there.
-func biliSwitch(a *agent.Agent, agents []*agent.Agent, paths, extra []string, lane string, on bool, run func(args ...string) (string, error), listed func() (*BiliView, bool)) (*BiliView, error) {
-	id := a.ID
+	paths := files(a)
 	b := newBackups()
-	for _, p := range append(slices.Clone(paths), extra...) {
-		if err := b.keep(id, p); err != nil {
+	for _, p := range append(slices.Clone(paths), claudeJSON()) {
+		if a.ID != "claude" && p == claudeJSON() {
+			continue
+		}
+		if err := b.keep(a.ID, p); err != nil {
 			return nil, err
 		}
 	}
@@ -544,11 +389,11 @@ func biliSwitch(a *agent.Agent, agents []*agent.Agent, paths, extra []string, la
 			}
 			snap = append(snap, f)
 		}
-		out, err := run("plugin", "install", lane)
+		out, err := biliRun(bin, []string{biliTool(a)}, 2*time.Minute, "plugin", "install", biliLane(id))
 		if err != nil {
 			return nil, err
 		}
-		if rtkKind(id) == "claude" {
+		if id == "claude" {
 			if err := biliKeepCompact(snap[0].Path, snap[0].Before); err != nil {
 				return nil, err
 			}
@@ -560,9 +405,9 @@ func biliSwitch(a *agent.Agent, agents []*agent.Agent, paths, extra []string, la
 		if err := writeBiliState(state); err != nil {
 			return nil, err
 		}
-		v, ok := listed()
-		if !ok {
-			return nil, fmt.Errorf("bili plugin install %s ran, but bili doesn't list it as installed: %s", lane, lastLines(out, 3))
+		v := readBili(agents)
+		if !slices.ContainsFunc(v.Agents, func(x BiliAgent) bool { return x.ID == id && x.On }) {
+			return nil, fmt.Errorf("bili plugin install %s ran, but bili doesn't list it as installed: %s", biliLane(id), lastLines(out, 3))
 		}
 		v.Restart, v.Backup = []string{id}, b.dir
 		if b.dir != "" {
@@ -574,7 +419,7 @@ func biliSwitch(a *agent.Agent, agents []*agent.Agent, paths, extra []string, la
 	for _, p := range paths {
 		cur[p] = biliRead(p)
 	}
-	if _, err := run("plugin", "remove", lane); err != nil {
+	if _, err := biliRun(bin, []string{biliTool(a)}, 2*time.Minute, "plugin", "remove", biliLane(id)); err != nil {
 		return nil, err
 	}
 	snap := state[id]
@@ -899,19 +744,18 @@ func InstallBili() (*BiliView, error) {
 	biliMu.Lock()
 	defer biliMu.Unlock()
 	if biliPath() != "" {
-		return readBili(detected()), nil
+		return ReadBili(), nil
 	}
 	c := biliInstaller()
 	if c == nil {
 		return nil, fmt.Errorf("npm isn't installed — install Node.js first, or see %s", BiliURL)
 	}
-	// with the npm registry in use and plugin downloads' proxy (#8233)
-	out, err := runPlain(c, 5*time.Minute, npmOver(os.Environ())...)
+	out, err := runPlain(c, 5*time.Minute)
 	if err != nil {
 		return nil, err
 	}
 	proc.Forget()
-	v := readBili(detected())
+	v := ReadBili()
 	if v.Path == "" {
 		return nil, fmt.Errorf("%s ran, but bili still isn't found: %s", biliShown(c), lastLines(out, 3))
 	}

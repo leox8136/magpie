@@ -20,10 +20,9 @@ import (
 // Codex asks the turn's own model instead only under its provider named
 // "OpenAI": the refusal was the turn's. Compacted locally, the thread goes
 // on on the model it was switched to. A compaction for the thread's own
-// model running out of room (context_limit) still says the refusal. On
-// CodexPath the old model's compaction is compacted locally too: Codex's
-// "OpenAI" provider asks the turn's model again only on some paths
-// (canlee886 on X).
+// model running out of room (context_limit) still says the refusal, and
+// so does the old model's compaction on CodexPath, where Codex's "OpenAI"
+// provider asks the turn's model itself.
 func TestCodexLeavingModelCompactsLocally(t *testing.T) {
 	codexSignedIn(t)
 	old := codexHeldKnown
@@ -103,12 +102,8 @@ func TestCodexLeavingModelCompactsLocally(t *testing.T) {
 	if code, out := post("/v1/responses", "context_limit", true); code != 429 || !strings.Contains(out, "usage limit") {
 		t.Fatalf("context_limit: %d %s", code, out)
 	}
-	// on CodexPath too: Codex's own provider asking the turn's model
-	// again is no sure thing (canlee886 on X)
-	if code, out := post(CodexPath+"/responses", "model_downshift", true); code != 200 || !strings.Contains(summary(out), "build the parser") {
+	// Codex's own provider asks the turn's model by itself
+	if code, out := post(CodexPath+"/responses", "model_downshift", true); code != 429 || !strings.Contains(out, "usage limit") {
 		t.Fatalf("CodexPath model_downshift: %d %s", code, out)
-	}
-	if code, out := post(CodexPath+"/responses", "context_limit", true); code != 429 || !strings.Contains(out, "usage limit") {
-		t.Fatalf("CodexPath context_limit: %d %s", code, out)
 	}
 }

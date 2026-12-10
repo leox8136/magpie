@@ -47,11 +47,11 @@ func OffCheckins() []SubscriptionQuota {
 				st = shownCheckins(c.path)
 			}
 			if r, ok := st[a.key]; ok {
-				r.User, r.By, r.Name = a.User, c.by, checkinName(a.provider, a.User)
+				r.User, r.By = a.User, c.by
 				q.Checkin = &r
 			}
 			qs = append(qs, q)
 		}
 	}
-	return withAccountNames(InProviderOrder(qs))
+	return InProviderOrder(qs)
 }

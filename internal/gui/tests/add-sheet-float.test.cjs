@@ -81,7 +81,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const context = await browser.newContext({ viewport: { width, height: 700 } });
           const page = await context.newPage();
           page.setDefaultTimeout(8000);
-          page.setDefaultNavigationTimeout(60000);
           const errors = [];
           page.on("pageerror", (e) => errors.push(e.message));
           await page.route("**/*", server(lang));
@@ -89,7 +88,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.locator("#addProvider").click();
           const sheet = page.locator("#addSheet");
           await sheet.locator(".tile").first().waitFor();
-          await sheet.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => {}))));
+          await sheet.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
           const side = await page.evaluate(() => document.body.classList.contains("side-nav"));
           assert.equal(side, width >= 1024, "the layout");
 

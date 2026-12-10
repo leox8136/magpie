@@ -18,7 +18,6 @@ package agent
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -27,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 
+	toml "github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -42,44 +42,29 @@ var grokEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", 
 // grokModelTable is the header prefix of every table magpie writes.
 var grokModelTable = `model."` + magpieID + "/"
 
-// grokModelTables are magpie's model tables for agent (Grok Build, or Kigi,
-// which reads the same tables), for one that reaches the gateway's /v1 at
-// v1, with the context_window and the auto_compact_threshold_percent magpie
-// gives each model (by its catalog id), which the caller stashes. A value
-// the user set in a table themselves (grokOwnWindow, grokOwnPercent: had is
-// what the tables hold now, wrote and wrotePct what magpie last gave them)
-// stays as they set it.
-//
-// Each table's key names agent (agentKeyAt). Grok Build 2.0's unified
-// channel runs its turns in an agent host of Cursor's local loop
-// (xai-grok-agent-host.cjs --local-loop), which reaches the gateway with a
-// User-Agent beginning "Cursor" and Cursor's tool names; on magpie's plain
-// key the gateway took those turns for Cursor Private Inference's (#8838,
-// xxm459259 on X). The key is read before the User-Agent (agentOf).
-func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[string]int) ([]edit.Table, map[string]int, map[string]int) {
+// grokModelTables are magpie's model tables, for a Grok that reaches the
+// gateway's /v1 at v1, and the context_window magpie gives each model (by
+// its catalog id), which the caller stashes. A context_window the user set
+// in a table themselves (grokOwnWindow: had is what the tables hold now,
+// wrote what magpie last gave them, nil before magpie kept a record) stays
+// as they set it.
+func grokModelTables(v1 string, had, wrote map[string]int) ([]edit.Table, map[string]int) {
 	var out []edit.Table
-	st, gave, gavePct := settings.Load().ForAgent(agent), map[string]int{}, map[string]int{}
-	for _, m := range sharedModels(agent) {
+	st, gave := settings.Load().ForAgent("grok"), map[string]int{}
+	for _, m := range sharedModels("grok") {
 		kvs := []edit.KV{
 			{Path: "model", Value: m.ID},
 			{Path: "name", Value: m.Name},
-			{Path: "base_url", Value: prefix + v1},
-			{Path: "api_key", Value: agentKeyAt(agent, v1)},
+			{Path: "base_url", Value: v1},
+			{Path: "api_key", Value: keyAt(v1)},
 			{Path: "api_backend", Value: grokBackend(m)},
 		}
-		window := 0
-		if c := m.Context; c > 0 {
-			gave[m.ID], window = c, c
-			if n, ok := grokOwnWindow(m, c, had.windows, wrote); ok {
-				window = n
+		if w := grokWindow(st, m); w > 0 {
+			gave[m.ID] = w
+			if n, ok := grokOwnWindow(m, w, had, wrote); ok {
+				w = n
 			}
-			kvs = append(kvs, edit.KV{Path: "context_window", Value: window})
-		}
-		if p, ok := grokOwnPercent(m, had.percents, wrotePct); ok {
-			kvs = append(kvs, edit.KV{Path: "auto_compact_threshold_percent", Value: p})
-		} else if p := grokPercentAt(grokCompactAt(st, m), window, st.CompactPercent(agent)); p > 0 && !had.sessionPercent {
-			gavePct[m.ID] = p
-			kvs = append(kvs, edit.KV{Path: "auto_compact_threshold_percent", Value: p})
+			kvs = append(kvs, edit.KV{Path: "context_window", Value: w})
 		}
 		var efforts []string
 		for _, e := range grokEfforts { // in Grok's order
@@ -92,16 +77,17 @@ func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[
 		}
 		out = append(out, edit.Table{Name: "model." + strconv.Quote(magpieID+"/"+m.ID), KVs: kvs})
 	}
-	return out, gave, gavePct
+	return out, gave
 }
 
-// grokCompactAt is where Long conversations has Grok Build compact m, as
-// it has Codex and Claude Code (codexcat's rule): the threshold set on the
-// model or its provider, else settings' working window on a longer one,
-// and the whole window under Full window (uk.jent on Discord: dozens of
-// models told 1M, each set to 300K by hand). 0 when m's window isn't
-// known.
-func grokCompactAt(st settings.Settings, m catalog.Model) int {
+// grokWindow is the context_window Grok Build is told for m. Grok Build
+// auto-compacts by it ("drives auto-compact timing", its config reference),
+// so it is where Long conversations has Codex and Claude Code compact
+// (codexcat's rule): the threshold set on the model or its provider, else
+// settings' working window on a longer one, and the whole window under
+// Full window (uk.jent on Discord: dozens of models told 1M, each set to
+// 300K by hand). 0 when m's window isn't known.
+func grokWindow(st settings.Settings, m catalog.Model) int {
 	c := m.Context
 	if c <= 0 {
 		return 0
@@ -110,33 +96,6 @@ func grokCompactAt(st settings.Settings, m catalog.Model) int {
 		return min(c, m.Compact)
 	}
 	return st.Working(c)
-}
-
-// grokPercent is the auto_compact_threshold_percent that has Grok Build
-// compact at tokens on a window of window: 0 (Grok's own default) when it
-// compacts at none of it. Grok Build's context_window is the model's
-// window, sent to the model and shown as such, and it compacts at a
-// percent of it, 85 unless [model.<id>] or [session]
-// auto_compact_threshold_percent says otherwise (grok-build's
-// resolve_auto_compact_threshold_percent). magpie once wrote the
-// threshold as the window, so a 1M model told 300K compacted at 255K and
-// never reached 300K (@xiancrong on X). Rounded down, so it never
-// compacts later than tokens.
-func grokPercent(tokens, window int) int {
-	if tokens <= 0 || window <= 0 || tokens >= window {
-		return 0
-	}
-	return max(1, tokens*100/window)
-}
-
-// grokPercentAt is grokPercent with the percent of that threshold the
-// user picked for the agent (settings.AgentCompactPcts), 0 for none: 65
-// under Full window, where the threshold is the whole window, is 65.
-func grokPercentAt(tokens, window, pct int) int {
-	if pct <= 0 || pct >= 100 || tokens <= 0 || window <= 0 {
-		return grokPercent(tokens, window)
-	}
-	return max(1, min(tokens, window)*pct/window)
 }
 
 // grokOwnWindow is a context_window the user set in magpie's table for m
@@ -155,81 +114,34 @@ func grokOwnWindow(m catalog.Model, w int, had, wrote map[string]int) (int, bool
 	return n, n != m.Context
 }
 
-// grokOwnPercent is an auto_compact_threshold_percent the user set in
-// magpie's table for m themselves: one other than magpie last gave it, or
-// one magpie gave none (a magpie before this one never wrote the key).
-func grokOwnPercent(m catalog.Model, had, wrote map[string]int) (int, bool) {
-	n, ok := had[m.ID]
-	if !ok || n < 0 || n > 100 {
-		return 0, false
-	}
-	if prev, ok := wrote[m.ID]; ok && prev == n {
-		return 0, false
-	}
-	return n, true
-}
-
-// grokHad is what the config holds now: each of magpie's model tables'
-// context_window and auto_compact_threshold_percent by catalog id, and
-// whether [session] sets auto_compact_threshold_percent, the user's for
-// every model, which magpie's per-model one would win over.
-type grokHad struct {
-	windows, percents map[string]int
-	urls              map[string]string
-	sessionPercent    bool
-}
-
 // grokWindowsIn is the context_window of each of magpie's model tables in
-// the config at path, by catalog id.
+// the config at path, by catalog id. A config that isn't there has none; one
+// that doesn't parse is an error, so a sync writes nothing over it.
 func grokWindowsIn(path string) (map[string]int, error) {
-	had, err := grokHadIn(path)
-	return had.windows, err
-}
-
-// grokHadIn reads grokHad from the config at path. A config that isn't
-// there has none; one that doesn't parse is an error, so a sync writes
-// nothing over it.
-func grokHadIn(path string) (grokHad, error) {
-	var had grokHad
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return had, nil
+		return nil, nil
 	}
 	if err != nil {
-		return had, err
+		return nil, err
 	}
-	return grokHadOf(b)
-}
-
-// grokHadOf is grokHad of a config's bytes.
-func grokHadOf(b []byte) (grokHad, error) {
-	var had grokHad
 	var doc struct {
-		Model   map[string]map[string]any `toml:"model"`
-		Session map[string]any            `toml:"session"`
+		Model map[string]map[string]any `toml:"model"`
 	}
-	if err := edit.UnmarshalTOML(b, &doc); err != nil {
-		return had, err
+	if err := toml.Unmarshal(b, &doc); err != nil {
+		return nil, err
 	}
-	_, had.sessionPercent = doc.Session["auto_compact_threshold_percent"]
-	had.windows, had.percents = map[string]int{}, map[string]int{}
-	had.urls = map[string]string{}
+	out := map[string]int{}
 	for name, t := range doc.Model {
 		id, ok := strings.CutPrefix(name, magpieID+"/")
 		if !ok {
 			continue
 		}
-		if u, ok := t["base_url"].(string); ok {
-			had.urls[id] = u
-		}
 		if n, ok := t["context_window"].(int64); ok {
-			had.windows[id] = int(n)
-		}
-		if n, ok := t["auto_compact_threshold_percent"].(int64); ok {
-			had.percents[id] = int(n)
+			out[id] = int(n)
 		}
 	}
-	return had, nil
+	return out, nil
 }
 
 // grokBackend is the api_backend a model of magpie's is asked on: the API
@@ -255,43 +167,9 @@ func grok(home string) *Agent { return grokIn(here(home)) }
 // (see wsl.go), where GROK_HOME isn't read and its models name the gateway
 // as the distro reaches it.
 func grokIn(at place) *Agent {
-	return grokLikeIn(grokBuild, at)
-}
-
-// grokKind is an agent that keeps Grok Build's config.toml: Grok Build
-// itself, or a fork of it (Kigi) with a home and a name of its own.
-type grokKind struct {
-	id, name, icon string
-	aliases, ua    []string
-	// env names the home it is moved to, else dir under the user's home
-	env, dir string
-	// proc is the pattern of its running process (Running), and notice
-	// what it says after a change while one runs
-	proc   string
-	notice notice
-	// options are its own models and magpie's, for the model field
-	options func(dir, path, cur string) []Option
-}
-
-var grokBuild = grokKind{
-	id: "grok", name: "Grok Build", icon: "xai",
-	aliases: []string{"grok-build", "grok-cli"},
-	ua:      []string{"grok-shell", "grok-pager", "xai-grok-build"}, // grok-pager: its terminal front end
-	env:     "GROK_HOME", dir: ".grok",
-	proc: `(^|/)grok( |$)`, notice: noticeGrok,
-	options: func(dir, path, cur string) []Option {
-		// magpie's rows for the account Grok Build is signed in
-		// to are its own models a second time: they fold into
-		// one row (Fate on Discord: grokbuild 在登录态下会加载重复的模型)
-		return joinedVia(grokOwnOptions(dir, path, cur), grokVia(), [2]string{"grok same", dir + "\x00" + path})
-	},
-}
-
-// grokLikeIn is the agent of kind k at a place.
-func grokLikeIn(k grokKind, at place) *Agent {
-	dir := at.getenv(k.env)
+	dir := at.getenv("GROK_HOME")
 	if dir == "" {
-		dir = at.join(k.dir)
+		dir = at.join(".grok")
 	}
 	path := filepath.Join(dir, "config.toml")
 	get := func(k string) (string, error) {
@@ -310,39 +188,26 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		}
 		return false, nil
 	}
-	// keyWindows and keyPercents are the context_window and
-	// auto_compact_threshold_percent magpie last gave each of its models, so
-	// one the user set by hand since is told from it and kept
-	keyWindows, keyPercents := k.id+":"+path+":windows", k.id+":"+path+":percents"
+	// keyWindows is the context_window magpie last gave each of its models,
+	// so one the user set by hand since is told from it and kept
+	keyWindows := "grok:" + path + ":windows"
 	writeMagpie := func() error {
-		had, err := grokHadIn(path)
+		had, err := grokWindowsIn(path)
 		if err != nil {
 			return err
 		}
-		var wrote, wrotePct map[string]int
-		shared := stashShared()
-		saved, savedPct := shared[keyWindows], shared[keyPercents]
+		var wrote map[string]int
+		saved := stashShared()[keyWindows]
 		if saved != "" {
 			json.Unmarshal([]byte(saved), &wrote)
 		}
-		if savedPct != "" {
-			json.Unmarshal([]byte(savedPct), &wrotePct)
-		}
-		tables, gave, gavePct := grokModelTables(k.id, at.v1(), grokPrefix(at, had), had, wrote, wrotePct)
+		tables, gave := grokModelTables(at.v1(), had, wrote)
 		if err := edit.SetTOMLTables(path, []string{grokModelTable}, tables); err != nil {
 			return err
 		}
-		put := map[string]string{}
 		if !maps.Equal(gave, wrote) || saved == "" {
 			b, _ := json.Marshal(gave)
-			put[keyWindows] = string(b)
-		}
-		if !maps.Equal(gavePct, wrotePct) || savedPct == "" {
-			b, _ := json.Marshal(gavePct)
-			put[keyPercents] = string(b)
-		}
-		if len(put) > 0 {
-			stash(put)
+			stash(map[string]string{keyWindows: string(b)})
 		}
 		return nil
 	}
@@ -350,7 +215,7 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		if err := edit.SetTOMLTables(path, []string{grokModelTable}, nil); err != nil {
 			return err
 		}
-		forget(keyWindows, keyPercents)
+		forget(keyWindows)
 		return nil
 	}
 	// the default model is the user's, not a campaign's
@@ -366,11 +231,11 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		if !ok {
 			return nil
 		}
-		return catalog.Efforts(sharedModels(k.id), ref) // only read
+		return catalog.Efforts(sharedModels("grok"), ref) // only read
 	}
-	a := atomic(&Agent{
-		ID: k.id, Name: k.name, Icon: k.icon, Aliases: k.aliases, Spelled: prefixed,
-		UA:  k.ua,
+	return atomic(&Agent{
+		ID: "grok", Name: "Grok Build", Icon: "xai", Aliases: []string{"grok-build", "grok-cli"}, Spelled: prefixed,
+		UA:  []string{"grok-shell", "grok-pager", "xai-grok-build"}, // grok-pager: its terminal front end
 		Dir: dir, Path: path,
 		Sync: func() error {
 			ok, err := wired()
@@ -393,8 +258,8 @@ func grokLikeIn(k grokKind, at place) *Agent {
 			return writeMagpie()
 		},
 		Notice: func() string {
-			if Running(k.proc) {
-				return k.notice.String()
+			if Running(`(^|/)grok( |$)`) {
+				return noticeGrok.String()
 			}
 			return ""
 		},
@@ -411,16 +276,10 @@ func grokLikeIn(k grokKind, at place) *Agent {
 				return err.Error()
 			}
 			if t == nil {
-				return k.name + "'s [model." + strconv.Quote(v) + "] (config.toml) is gone, so it no longer reaches magpie"
+				return "Grok Build's [model." + strconv.Quote(v) + "] (config.toml) is gone, so it no longer reaches magpie"
 			}
-			// the plain key an older magpie wrote still reaches it; the
-			// next sync (magpie's start) writes the one naming the agent
-			key := agentKeyAt(k.id, at.gw())
-			if t["api_key"] == at.gwKey() {
-				key = at.gwKey()
-			}
-			return wiringOff(k.name, path, func(k string) (string, bool) { v, ok := t[k]; return v, ok },
-				"base_url", at.v1(), "api_key", key)
+			return wiringOff("Grok Build", path, func(k string) (string, bool) { v, ok := t[k]; return v, ok },
+				"base_url", at.v1(), "api_key", at.gwKey())
 		},
 		Fields: []Field{
 			{
@@ -472,7 +331,10 @@ func grokLikeIn(k grokKind, at place) *Agent {
 					return edit.SetTOMLKey(path, "models", "default", v)
 				},
 				Options: func(cur map[string]string) []Option {
-					return k.options(dir, path, cur["model"])
+					// magpie's rows for the account Grok Build is signed in
+					// to are its own models a second time: they fold into
+					// one row (Fate on Discord: grokbuild 在登录态下会加载重复的模型)
+					return joinedVia(grokOwnOptions(dir, path, cur["model"]), grokVia(), [2]string{"grok same", dir + "\x00" + path})
 				},
 			},
 			{
@@ -483,12 +345,6 @@ func grokLikeIn(k grokKind, at place) *Agent {
 				Set: func(v string) error {
 					if v == "" {
 						return edit.DelTOMLKey(path, "models", "default_reasoning_effort")
-					}
-					// any other word stops the agent at start-up ("invalid
-					// reasoning effort", kigi 0.1.22 on `magpie kigi effort
-					// ultra`), so it is refused here instead
-					if !slices.Contains(grokEfforts, v) {
-						return fmt.Errorf("%s takes no effort %q: %s", k.name, v, strings.Join(grokEfforts, ", "))
 					}
 					return edit.SetTOMLKey(path, "models", "default_reasoning_effort", v)
 				},
@@ -501,79 +357,6 @@ func grokLikeIn(k grokKind, at place) *Agent {
 			},
 		},
 	}, path)
-	a.through = func(prefix string) error {
-		had, err := grokHadIn(path)
-		if err != nil {
-			return err
-		}
-		if len(had.urls) == 0 {
-			return fmt.Errorf("connect %s to magpie first: pick one of magpie's models for it on the Agents page", k.name)
-		}
-		return edit.Atomically(func() error {
-			for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-				if err := edit.SetTOMLKey(path, "model."+strconv.Quote(magpieID+"/"+id), "base_url", prefix+at.v1()); err != nil {
-					return err
-				}
-			}
-			return nil
-		}, path)
-	}
-	return a
-}
-
-// GrokThrough points the base_url of Grok Build's magpie model tables (a,
-// Grok Build) at the gateway through prefix, an address a local proxy takes
-// the gateway's after (billion-context's http://127.0.0.1:8787/bili/), or
-// back at the gateway with "". Grok Build must be on magpie already. A model
-// pick and a sync keep the prefix (grokPrefix, #8369).
-func GrokThrough(a *Agent, prefix string) error {
-	if a == nil || a.ID != "grok" || a.through == nil {
-		return fmt.Errorf("not Grok Build")
-	}
-	return a.through(prefix)
-}
-
-// GrokURL is the base_url of Grok Build's first magpie model table (a, Grok
-// Build), "" without one.
-func GrokURL(a *Agent) string {
-	if a == nil {
-		return ""
-	}
-	// read again only when the config changes: billion-context's keeper
-	// asks every 30 s, and a parse of the whole config is ~0.8 MB
-	u, err := filememo.Read("grok url", a.Path, grokURLOf)
-	if err != nil {
-		return ""
-	}
-	return u
-}
-
-// grokURLOf is the base_url of magpie's first model table, by catalog id,
-// in a config's bytes.
-func grokURLOf(b []byte) (string, error) {
-	had, err := grokHadOf(b)
-	if err != nil {
-		return "", err
-	}
-	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-		return had.urls[id], nil
-	}
-	return "", nil
-}
-
-// grokPrefix keeps a loopback proxy prefix across model picks and syncs,
-// also when a billion-context lane still names the gateway's previous port.
-func grokPrefix(at place, had grokHad) string {
-	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-		v := strings.TrimSuffix(strings.TrimSpace(had.urls[id]), "/")
-		if p, ok := strings.CutSuffix(v, at.v1()); ok && p != "" && loopbackWithPath(strings.TrimSuffix(p, "/")) {
-			return p
-		}
-		if p := biliToMagpie(v); p != "" {
-			return p
-		}
-	}
-	return ""
 }
 
 // grokOwnOptions are the models Grok Build offers its signed-in account: as
