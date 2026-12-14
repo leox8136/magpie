@@ -991,7 +991,10 @@ held to Claude's models read `limited: false` there and 403 on the line).
 It names no account. `TestStatuslineHeldKeyScope`. A key may hold up to five
 limits at once, each in its own window, and a request needs every one
 (#2227, `budget.Reserve`: one reservation per window, and a refusal names
-the spent limit that resets last).
+the spent limit that resets last). Resetting a limit starts a separate
+reservation window even within the same second. An older request releases
+only its own hold; rereading an account's window with slight timestamp
+drift within that second does not start a new one.
 
 When a cost window has no historical rate yet, a bare model name uses the
 resolved model's input price for the request size. A routing group uses its
