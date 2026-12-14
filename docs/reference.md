@@ -770,6 +770,9 @@ counts are read from the usage log, so they survive a restart. A request in
 flight holds a reservation (its body's size in tokens plus the key's mean
 output per call), so requests sent at once overshoot by about one call; a
 streamed reply is settled when it ends with the usage its vendor reported.
+When the window has a historical cost per token, the gateway uses it to
+estimate the reservation in dollars. That average includes cache reads even
+when **Count cache reads too** is off; the switch controls the token cap only.
 **Reset usage** in the key's limit editor (or `magpie gateway-key limit
 <id> reset`) counts the key's tokens and cost from 0 together, from now: the
 editor's resets the limit it is open on, the CLI's every limit, or the nth
