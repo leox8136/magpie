@@ -7,6 +7,12 @@ stability. Evaluate upstream changes by their value to request forwarding,
 throughput, latency, resource usage, caller-key isolation, budget enforcement,
 concurrency, streaming, failover and account-state correctness.
 
+Backport upstream changes selectively. Start from the code actually present
+on this branch: a reverted release can still appear in its Git ancestry.
+For each candidate, identify the gateway problem it solves, its prerequisites
+and its interaction with local changes. Prefer the smallest complete fix;
+merge a whole release only when explicitly requested.
+
 Usage/Sessions page polling and desktop UI optimizations are low priority
 unless they also improve the gateway workload or address a concrete need.
 Do not assume a page benchmark demonstrates a gain in gateway performance.
