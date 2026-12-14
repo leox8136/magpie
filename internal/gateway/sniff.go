@@ -8,16 +8,24 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
+// A Responses completion can echo megabytes of tool definitions before its
+// usage. Use the same budget as a whole reply: this buffer is per stream
+// and several large completions can arrive together.
+const sniffEventMost = 8 << 20
+
 // usageSniffer picks the usage block out of a provider reply that is being
 // copied to the client untouched. Streams are read line by line as they
 // pass; a plain JSON body is kept and parsed at the end.
 type usageSniffer struct {
-	proto provider.Protocol
-	sse   bool
-	buf   []byte
-	data  []byte // SSE data lines of the event in progress
-	over  bool   // the JSON body outgrew the cap; give up on it
-	u     Usage
+	proto     provider.Protocol
+	sse       bool
+	buf       []byte
+	data      []byte  // SSE data lines of the event in progress
+	end       jsonEnd // tracks incomplete multiline JSON without rescanning its prefix
+	skipLine  bool    // discarding the rest of an oversized physical line
+	skipEvent bool    // discard this event through its terminating blank line
+	over      bool    // the JSON body outgrew the cap; give up on it
+	u         Usage
 	// served: the model the reply says answered it, the last it named
 	served string
 	// ended: the stream's last event went by (message_stop, [DONE],
@@ -64,24 +72,48 @@ func (s *usageSniffer) write(b []byte) {
 		s.buf = append(s.buf, b...)
 		return
 	}
-	s.buf = append(s.buf, b...)
-	for {
-		i := bytes.IndexByte(s.buf, '\n')
-		if i < 0 {
-			break
+	// Complete lines can be consumed from the caller's buffer, but a tail
+	// spanning writes must be owned. Search only the new bytes for a newline.
+	for len(b) > 0 {
+		part, rest, complete := bytes.Cut(b, []byte{'\n'})
+		limit := sniffEventMost + len("data: \r") - len(s.data)
+		switch {
+		case s.skipLine || len(part) > limit-len(s.buf):
+			s.buf, s.data, s.end = nil, nil, jsonEnd{}
+			s.skipLine, s.skipEvent = !complete, true
+		case s.skipEvent && len(part) > 1:
+			// Only an empty or CR-only line can end the discarded event.
+			s.buf, s.skipLine = nil, !complete
+		case !complete:
+			s.buf = appendSniff(s.buf, part, limit)
+		case len(s.buf) != 0:
+			line := appendSniff(s.buf, part, len(s.buf)+len(part))
+			s.buf = nil
+			s.line(bytes.TrimSuffix(line, []byte{'\r'}))
+		default:
+			s.line(bytes.TrimSuffix(part, []byte{'\r'}))
 		}
-		s.line(bytes.TrimSuffix(s.buf[:i], []byte{'\r'}))
-		s.buf = s.buf[i+1:]
+		b = rest
 	}
-	if len(s.buf) > 1<<20 { // a runaway line is not one we can use
-		s.buf = nil
-		s.data = nil
+}
+
+// Grow geometrically for fragmented lines without allocating past the cap.
+func appendSniff(dst, part []byte, limit int) []byte {
+	if n := len(dst) + len(part); n > cap(dst) {
+		b := make([]byte, len(dst), min(limit, max(n, 2*cap(dst))))
+		copy(b, dst)
+		dst = b
 	}
+	return append(dst, part...)
 }
 
 func (s *usageSniffer) line(line []byte) {
 	if len(line) == 0 {
+		s.skipEvent = false
 		s.flushEvent()
+		return
+	}
+	if s.skipEvent {
 		return
 	}
 	if rest, ok := bytes.CutPrefix(line, []byte("event:")); ok && lastEvent(string(bytes.TrimSpace(rest))) {
@@ -93,27 +125,111 @@ func (s *usageSniffer) line(line []byte) {
 	}
 	if rest, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 		rest = bytes.TrimPrefix(rest, []byte{' '})
-		if len(s.data)+len(rest)+1 > 1<<20 {
-			s.data = nil // never let an unbounded event accumulate
+		if len(s.data) == 0 {
+			if len(rest) > sniffEventMost {
+				s.skipEvent = true
+			} else if jsonCheck(rest) {
+				s.parse(s.withoutEchoedTools(bytes.TrimSpace(rest)))
+			} else {
+				s.data = appendSniff(nil, rest, sniffEventMost)
+				s.end.feed(rest)
+			}
 			return
 		}
-		if len(s.data) > 0 {
-			s.data = append(s.data, '\n')
+		if len(s.data)+1+len(rest) > sniffEventMost {
+			s.data, s.end, s.skipEvent = nil, jsonEnd{}, true
+			return
 		}
-		s.data = append(s.data, rest...)
-		// Relays also send one JSON event per data line without blank separators.
-		// Parse a complete value now, but keep incomplete multiline JSON.
-		if json.Valid(bytes.TrimSpace(s.data)) {
-			s.flushEvent()
+		s.data = appendSniff(s.data, []byte{'\n'}, sniffEventMost)
+		s.data = appendSniff(s.data, rest, sniffEventMost)
+		s.end.feed([]byte{'\n'})
+		s.end.feed(rest)
+		if s.end.may() {
+			if jsonCheck(s.data) {
+				s.parse(s.withoutEchoedTools(bytes.TrimSpace(s.data)))
+				s.data, s.end = nil, jsonEnd{}
+			} else {
+				s.end.bad = true
+			}
 		}
 	}
 }
 
+// jsonEnd follows an event's data lines as they come: the
+// brackets they opened outside strings and not closed yet.
+type jsonEnd struct {
+	open     int
+	some     bool // a byte other than white space
+	str, esc bool // in a string; after its backslash
+	// bad: the lines closed what they opened and were not one value, and
+	// nothing after makes them one
+	bad bool
+}
+
+func (j *jsonEnd) feed(b []byte) {
+	for _, c := range b {
+		switch {
+		case j.esc:
+			j.esc = false
+		case j.str:
+			switch c {
+			case '\\':
+				j.esc = true
+			case '"':
+				j.str = false
+			}
+		case c == '"':
+			j.str, j.some = true, true
+		case c == '{' || c == '[':
+			j.open++
+			j.some = true
+		case c == '}' || c == ']':
+			j.open--
+			j.some = true
+		case c != ' ' && c != '\t' && c != '\n' && c != '\r':
+			j.some = true
+		}
+	}
+}
+
+// may says whether the data may be one whole value now
+func (j *jsonEnd) may() bool { return !j.bad && j.some && !j.str && j.open <= 0 }
+
 func (s *usageSniffer) flushEvent() {
 	if len(s.data) > 0 {
 		s.parse(bytes.TrimSpace(s.data))
-		s.data = nil
 	}
+	s.data, s.end = nil, jsonEnd{}
+}
+
+// Only called on validated JSON. Echoed tool definitions aren't reply
+// metadata. Leave them out of the accounting copy when they dominate the
+// event, so the independent usage, stop and error readers don't rescan them.
+// The client still gets the original wire bytes.
+func (s *usageSniffer) withoutEchoedTools(b []byte) []byte {
+	if s.proto != provider.Responses || len(b) < 256<<10 || b[0] != '{' {
+		return b
+	}
+	var start, end int
+	eachMemberAt(b, func(k, ke, v, ve int) bool {
+		if b[v] == '{' && keyIs(b[k:ke], "response") {
+			r := b[v:ve]
+			eachMemberAt(r, func(k, ke, a, z int) bool {
+				if z-a > len(b)/2 && r[a] == '[' && keyIs(r[k:ke], "tools") {
+					start, end = v+a+1, v+z-1
+					return false
+				}
+				return true
+			})
+		}
+		return end == 0
+	})
+	if end == 0 {
+		return b
+	}
+	out := make([]byte, 0, len(b)-(end-start))
+	out = append(out, b[:start]...)
+	return append(out, b[end:]...)
 }
 
 func (s *usageSniffer) parse(b []byte) {
