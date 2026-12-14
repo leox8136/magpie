@@ -71,7 +71,13 @@ func keyLimited(next http.Handler) http.Handler {
 				writeError(w, protoOfPath(r.URL.Path), status, err.Error())
 				return
 			}
-			size, model = int64(len(b)), budget.ModelOf(b)
+			size = int64(len(b))
+			// Gemini routes by the path even when the body also names a model.
+			if m, ok := geminiPathModel(r.URL.Path); ok {
+				model = m
+			} else {
+				model = budget.ModelOf(b)
+			}
 		}
 		now := limitClock()
 		if scoped {
@@ -144,6 +150,21 @@ func reserveFor(who access.Identity, size int64, model string, now time.Time) (r
 		return nil, refused
 	}
 	return release, nil
+}
+
+// geminiPathModel is the model of a call to /v1beta/models/{model}:{method},
+// as gemini reads it: up to the last colon, since a model's id may hold one
+// (an ollama tag) and a method never does.
+func geminiPathModel(path string) (string, bool) {
+	call, ok := strings.CutPrefix(path, "/v1beta/models/")
+	if !ok {
+		return "", false
+	}
+	i := strings.LastIndex(call, ":")
+	if i <= 0 {
+		return "", false
+	}
+	return call[:i], true
 }
 
 // protoOfPath is the API a path is of, for an error said its way.

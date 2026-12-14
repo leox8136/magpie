@@ -991,7 +991,15 @@ held to Claude's models read `limited: false` there and 403 on the line).
 It names no account. `TestStatuslineHeldKeyScope`. A key may hold up to five
 limits at once, each in its own window, and a request needs every one
 (#2227, `budget.Reserve`: one reservation per window, and a refusal names
-the spent limit that resets last). The saved key keeps the first limit in
+the spent limit that resets last).
+
+When a cost window has no historical rate yet, a bare model name uses the
+resolved model's input price for the request size. A routing group uses its
+most expensive member; an unknown price uses the highest known input price
+among served models, or $30 per million input tokens if none is known.
+This estimates an in-flight hold only; settlement still uses recorded usage.
+Gemini requests use the model in the path, as the forwarding handler does.
+The saved key keeps the first limit in
 `limit`, which older magpie reads, and the rest in `moreLimits`. The answer's
 `limit` is the one holding the key most (`budget.Binding`), what older
 clients read, and `limits` is each of them (`budget.All`). A limit's period `total` (@Cyrus_4433 on X) never resets by the clock: `access.Limit.Window` counts it from its `Since` (when it was set, or last reset; the epoch if hand-written without one) to a reset a hundred years off, so only the key's Reset moves it; its 429 says it stays refused until reset or raised. `TestTotalLimit*` in [`internal/budget`](../../internal/budget). A limit's period `account` (ljayic on X) follows one subscription account's window (`Account` "<provider>/<user>", `AccountWindow` its name): `access.Limit.Window` asks `provider.AccountWindow`, which reads the account's last good reading (quotas.json, never the vendor on the request's path) for that window's start and reset. When it isn't known (no reading, no such window, or the reset passed with no reading since) the reset is zero and the start is the latest time the window can't have begun before (the reset that passed, else `Since`), so the limit counts at least the window's calls and is never lifted on a guess; `budget` then says `resetUnknown`, its 429 retries after 5 minutes, and the accounts are read again in the background at most once a minute. `TestAccountWindowLimit` in [`internal/budget`](../../internal/budget), `TestAccountWindowFromLastReading` in [`internal/provider`](../../internal/provider). Holding a
